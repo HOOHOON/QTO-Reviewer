@@ -1,5 +1,9 @@
 # 변경 이력 (CHANGELOG)
 
+## v2.3.1
+- **단일 배포 ZIP 통일 (`QTO_Reviewer_v2.3.1.zip`)**: GitHub Releases에 Python 무설치 포터블 ZIP 파일 1개만 게시해 다운로드 혼동 제거 (앱 내 `[⚡ 업데이트하기]`는 약 120KB 태그 소스만 1초 만에 갱신)
+- **배포 폴더 정리**: 구버전 `실행하기.bat`을 배포 ZIP에서 제외해 `QTO_Reviewer.exe` 하나만 바로 실행하도록 단순화
+
 ## v2.3.0
 - **무콘솔 전용 실행 파일(`QTO_Reviewer.exe`) 추가**: 배치파일 없이 검은 커맨드 창이 전혀 뜨지 않는 Windows GUI 런처 + 전용 아이콘 적용
 - **Python 무설치 포터블 배포판(`QTO_Reviewer_v2.3.0_Portable.zip`) 자동 빌드**: 공식 포터블 Python 3.12 + 필수 패키지를 `runtime/`에 동봉해 동료 PC에 Python 설치 없이 압축 해제 후 즉시 실행 (기존 `[⚡ 업데이트하기]`는 130KB 코드만 빠르게 갱신)

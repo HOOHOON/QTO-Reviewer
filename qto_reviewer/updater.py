@@ -207,8 +207,9 @@ def _check_github_release_redirect(gh_repo: str, timeout: int) -> Optional[Tuple
         return None
     raw_tag = m.group(1)
     ver = raw_tag.lstrip("vV")
-    # Prefer packaged Release ZIP (includes compiled QTO_Reviewer.exe); falls back to tag source ZIP on 404
-    dl_url = f"https://github.com/{gh_repo}/releases/download/{raw_tag}/QTO_Reviewer_{raw_tag}.zip"
+    # Use lightweight tag source ZIP (~120KB) for fast 1-second in-app code updates
+    # (preserves bundled runtime/ & QTO_Reviewer.exe without re-downloading 126MB!)
+    dl_url = f"https://github.com/{gh_repo}/archive/refs/tags/{raw_tag}.zip"
     return ver, final_url, dl_url
 
 
@@ -360,20 +361,9 @@ def apply_release_zip_update(download_url: Optional[str] = None, commit_sha: str
         headers = {"User-Agent": "QTO-Reviewer-Updater/2.3"}
         if token:
             headers["Authorization"] = f"Bearer {token}"
-        try:
-            req = urllib.request.Request(url, headers=headers)
-            with urllib.request.urlopen(req, timeout=60) as resp:
-                raw_zip = resp.read()
-        except urllib.error.HTTPError as he:
-            # Fallback to tag source archive if custom release asset ZIP is absent
-            m_rel = re.match(r"^(https://github\.com/[^/]+/[^/]+)/releases/download/([^/]+)/[^/]+\.zip$", url, re.I)
-            if he.code == 404 and m_rel:
-                fallback_url = f"{m_rel.group(1)}/archive/refs/tags/{m_rel.group(2)}.zip"
-                req2 = urllib.request.Request(fallback_url, headers=headers)
-                with urllib.request.urlopen(req2, timeout=60) as resp2:
-                    raw_zip = resp2.read()
-            else:
-                raise
+        req = urllib.request.Request(url, headers=headers)
+        with urllib.request.urlopen(req, timeout=60) as resp:
+            raw_zip = resp.read()
     else:
         with open(url, "rb") as fp:
             raw_zip = fp.read()
