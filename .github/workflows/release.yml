@@ -45,8 +45,7 @@ jobs:
             "CHANGELOG.md",
             "README.md",
             "README_사용법.md",
-            "update_config.json",
-            "서버모드_실행.bat"
+            "update_config.json"
           )
           foreach ($f in $files) {
             if (Test-Path $f) { Copy-Item -Path $f -Destination $pkgDir }

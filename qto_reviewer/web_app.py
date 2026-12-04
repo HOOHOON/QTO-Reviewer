@@ -51,8 +51,45 @@ _SESSIONS: Dict[str, Dict[str, Any]] = {}
 _SHARED_RUNS: Dict[int, ReviewReport] = {}
 _DOWNLOAD_TOKENS: Dict[str, Dict[str, Any]] = {}
 _ACTIVE_WEBVIEW_WINDOW: Any = None
+_LAN_SERVER: Optional[ThreadingHTTPServer] = None
+_LAN_PORT: int = 0
 _LOCK = threading.Lock()
 _COM_LOCK = threading.Lock()
+
+
+def _ensure_lan_server_running() -> int:
+    """Start an on-demand 0.0.0.0 LAN listener sharing the same in-memory runs & DB (zero .bat needed!)."""
+    global _LAN_SERVER, _LAN_PORT
+    with _LOCK:
+        if _LAN_SERVER is not None and _LAN_PORT > 0:
+            return _LAN_PORT
+        srv = None
+        for p in (8766, 8767, 8768, 0):
+            try:
+                srv = ThreadingHTTPServer(("0.0.0.0", p), WorkbenchHandler)
+                break
+            except OSError:
+                continue
+        if srv is None:
+            raise RuntimeError("사내 협업 서버 포트를 열 수 없습니다.")
+        _LAN_SERVER = srv
+        _LAN_PORT = int(srv.server_address[1])
+        threading.Thread(target=srv.serve_forever, daemon=True).start()
+        return _LAN_PORT
+
+
+def _stop_lan_server() -> None:
+    global _LAN_SERVER, _LAN_PORT
+    with _LOCK:
+        srv = _LAN_SERVER
+        _LAN_SERVER = None
+        _LAN_PORT = 0
+    if srv is not None:
+        try:
+            srv.shutdown()
+            srv.server_close()
+        except Exception:
+            pass
 
 
 def _pick_folder_native() -> str:
@@ -956,20 +993,29 @@ async function syncSharedRun() {
   document.getElementById('statusPill').textContent = `공유 건 #${ACTIVE_RUN_ID} 최신 동기화 완료`;
 }
 
-function copyCollabLink() {
+async function copyCollabLink() {
   if (!ACTIVE_RUN_ID) return alert('먼저 검토를 실행하거나 이력을 불러오세요.');
-  const port = window.location.port || '8765';
-  const host = (window.location.hostname === '127.0.0.1' || window.location.hostname === 'localhost')
-    ? (HEALTH.lan_ip || '127.0.0.1')
-    : window.location.hostname;
+  let host = window.location.hostname;
+  let port = window.location.port || '8765';
+  if (HEALTH.is_local_client) {
+    try {
+      const res = await apiFetch('/api/collab_enable', { method: 'POST' });
+      const data = await res.json();
+      if (res.ok && data.port) {
+        host = data.lan_ip || HEALTH.lan_ip || '127.0.0.1';
+        port = String(data.port);
+      }
+    } catch (e) {}
+  }
   const link = `http://${host}:${port}/?run=${ACTIVE_RUN_ID}`;
   if (navigator.clipboard && navigator.clipboard.writeText) {
-    navigator.clipboard.writeText(link);
+    try { await navigator.clipboard.writeText(link); } catch (e) {}
   }
+  document.getElementById('statusPill').textContent = `사내 협업 활성화 (${host}:${port})`;
   alert(
-    `팀원 실시간 협업 링크가 준비되었습니다:\n\n${link}\n\n` +
-    `※ [서버모드_실행.bat]으로 실행 중일 때 같은 사내망 팀원에게 이 주소를 보내면 설치 없이 바로 접속해 함께 검수할 수 있습니다.\n` +
-    `※ 개인 로컬 실행 중이라면 [🌐 공유 리포트(.html)] 또는 [💾 검수저장] 파일을 전달하세요.`
+    `팀원 실시간 협업 서버가 켜졌고 링크가 복사되었습니다:\n\n${link}\n\n` +
+    `• 같은 사내망 팀원에게 이 주소를 메신저로 보내면 설치 없이 브라우저로 바로 접속해 함께 검수할 수 있습니다.\n` +
+    `• 이 프로그램을 닫으면 사내 협업 서버도 자동으로 종료됩니다.`
   );
 }
 
@@ -1971,6 +2017,16 @@ class WorkbenchHandler(BaseHTTPRequestHandler):
             except Exception as exc:
                 self._send_json({"error": str(exc)}, 400)
 
+        elif parsed.path == "/api/collab_enable":
+            client_ip = self.client_address[0] if self.client_address else ""
+            if client_ip not in ("127.0.0.1", "::1", "localhost"):
+                return self._send_json({"error": "로컬 실행 환경에서만 활성화할 수 있습니다."}, 403)
+            try:
+                lan_port = _ensure_lan_server_running()
+                self._send_json({"ok": True, "lan_ip": _get_local_lan_ip(), "port": lan_port})
+            except Exception as exc:
+                self._send_json({"error": str(exc)}, 500)
+
         elif parsed.path == "/api/open_external":
             client_ip = self.client_address[0] if self.client_address else ""
             if client_ip not in ("127.0.0.1", "::1", "localhost"):
@@ -2063,6 +2119,7 @@ def launch_workbench(host: str = "127.0.0.1", port: int = 8765, open_browser: bo
             )
             webview.start()
             _ACTIVE_WEBVIEW_WINDOW = None
+            _stop_lan_server()
             server.shutdown()
             server.server_close()
             return
