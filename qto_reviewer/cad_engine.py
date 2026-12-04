@@ -1,0 +1,616 @@
+import glob
+import hashlib
+import json
+import os
+import re
+import shutil
+import subprocess
+from collections import Counter, defaultdict
+from typing import Any, Dict, List, Optional, Tuple
+
+from .models import AuditIssue, RebarRowSummary
+
+REBAR_DIA_RE = re.compile(r"\b(?:SHD|UHD|HD|SD|H|D)(10|13|16|19|22|25|29|32|35)\b", re.IGNORECASE)
+STEEL_SPEC_RE = re.compile(r"\b(H|LS|L|S)\s*-?\s*(\d+(?:\.\d+)?)\s*[x×\*]\s*(\d+(?:\.\d+)?)(?:\s*[x×\*]\s*(\d+(?:\.\d+)?))?(?:\s*[x×\*]\s*(\d+(?:\.\d+)?))?", re.IGNORECASE)
+BARE_HBEAM_RE = re.compile(r"\b(\d{3})\s*[x×\*]\s*(\d{3})\s*[x×\*]\s*(\d+(?:\.\d+)?)\s*[x×\*]\s*(\d+(?:\.\d+)?)\b", re.IGNORECASE)
+SUBTITLE_TAG_RE = re.compile(r"(#\d+|A\d+|P\d+|발진|도달|분기구|환기구|집수정)")
+NUM_RE = re.compile(r"^-?\d{1,3}(?:,\d{3})*(?:\.\d+)?$|^-?\d+(?:\.\d+)?$")
+
+
+def load_common_rules() -> Dict[str, Any]:
+    rule_path = os.path.join(os.path.dirname(__file__), "rules", "common_ks.json")
+    with open(rule_path, "r", encoding="utf-8") as fp:
+        return json.load(fp)
+
+
+def find_oda_converter() -> Optional[str]:
+    candidates = glob.glob(r"C:\Program Files\ODA\*\ODAFileConverter.exe") + \
+                 glob.glob(r"C:\Program Files (x86)\ODA\*\ODAFileConverter.exe")
+    if candidates:
+        candidates.sort(reverse=True)
+        return candidates[0]
+    return shutil.which("ODAFileConverter")
+
+
+def batch_convert_dwgs_to_dxf(dwg_files: List[str], cache_dir: str) -> Dict[str, str]:
+    """
+    Batch-convert DWG files to ACAD2018 ASCII DXF using ODAFileConverter,
+    caching by (path, size, mtime) so repeat runs are instant.
+    Returns {original_dwg_path: dxf_path}.
+    """
+    os.makedirs(cache_dir, exist_ok=True)
+    result: Dict[str, str] = {}
+    need_convert: List[Tuple[str, str, str]] = []  # (src, staged_name, final_dxf_path)
+
+    for src in dwg_files:
+        if src.lower().endswith(".dxf"):
+            result[src] = src
+            continue
+        st = os.stat(src)
+        sig = hashlib.md5(f"{src}|{st.st_size}|{st.st_mtime}".encode("utf-8")).hexdigest()[:12]
+        base = os.path.splitext(os.path.basename(src))[0]
+        safe_base = re.sub(r'[<>:"/\\|?*]', "_", base)[:60]
+        final_dxf = os.path.join(cache_dir, f"{safe_base}_{sig}.dxf")
+        if os.path.exists(final_dxf) and os.path.getsize(final_dxf) > 100:
+            result[src] = final_dxf
+        else:
+            need_convert.append((src, f"{safe_base}_{sig}.dwg", final_dxf))
+
+    if not need_convert:
+        return result
+
+    oda = find_oda_converter()
+    if not oda:
+        return result
+
+    stage_in = os.path.join(cache_dir, "_stage_in")
+    stage_out = os.path.join(cache_dir, "_stage_out")
+    if os.path.exists(stage_in):
+        shutil.rmtree(stage_in, ignore_errors=True)
+    if os.path.exists(stage_out):
+        shutil.rmtree(stage_out, ignore_errors=True)
+    os.makedirs(stage_in, exist_ok=True)
+    os.makedirs(stage_out, exist_ok=True)
+
+    for src, staged_dwg, _ in need_convert:
+        shutil.copy2(src, os.path.join(stage_in, staged_dwg))
+
+    try:
+        subprocess.run(
+            [oda, stage_in, stage_out, "ACAD2018", "DXF", "0", "1", "*.dwg"],
+            check=False,
+            timeout=300,
+        )
+    except Exception:
+        pass
+
+    for src, staged_dwg, final_dxf in need_convert:
+        out_name = os.path.splitext(staged_dwg)[0] + ".dxf"
+        out_path = os.path.join(stage_out, out_name)
+        if os.path.exists(out_path) and os.path.getsize(out_path) > 100:
+            shutil.move(out_path, final_dxf)
+            result[src] = final_dxf
+
+    shutil.rmtree(stage_in, ignore_errors=True)
+    shutil.rmtree(stage_out, ignore_errors=True)
+    return result
+
+
+def _clean_dxf_text(s: str) -> str:
+    if not s:
+        return ""
+    s = s.replace("\\P", " ").replace("\\~", " ").replace("%%C", "Ø").replace("%%c", "Ø").replace("%%D", "°")
+    s = re.sub(r"\\[A-Za-z][^;]*;", "", s)
+    s = s.replace("{", "").replace("}", "")
+    return re.sub(r"\s+", " ", s).strip()
+
+
+def _parse_float(s: str) -> Optional[float]:
+    if not s:
+        return None
+    t = s.strip().replace(",", "")
+    if NUM_RE.fullmatch(t):
+        try:
+            return float(t)
+        except Exception:
+            return None
+    return None
+
+
+def fast_stream_dxf_texts_and_inserts(dxf_path: str) -> Tuple[List[Tuple[str, float, float]], List[Tuple[float, float, str, float]]]:
+    """
+    Ultra-fast streaming parser for ASCII DXF ENTITIES section (~1s for 150MB DXF!).
+    Returns:
+      inserts: [(block_name, x, y)]
+      texts:   [(x, y, clean_text, height)]
+    """
+    inserts: List[Tuple[str, float, float]] = []
+    texts: List[Tuple[float, float, str, float]] = []
+    in_entities = False
+    cur_type: Optional[str] = None
+    cur_data: Dict[str, str] = {}
+
+    with open(dxf_path, "r", encoding="utf-8", errors="replace") as fp:
+        while True:
+            cl = fp.readline()
+            if not cl:
+                break
+            vl = fp.readline()
+            if not vl:
+                break
+            code = cl.strip()
+            val = vl.rstrip("\r\n")
+
+            if code == "0":
+                if cur_type == "INSERT":
+                    try:
+                        inserts.append((cur_data.get("2", ""), float(cur_data.get("10", 0)), float(cur_data.get("20", 0))))
+                    except Exception:
+                        pass
+                elif cur_type in ("TEXT", "MTEXT"):
+                    raw_t = (cur_data.get("3", "") + cur_data.get("1", "")).strip()
+                    clean_t = _clean_dxf_text(raw_t)
+                    if clean_t:
+                        try:
+                            texts.append((
+                                float(cur_data.get("10", 0)),
+                                float(cur_data.get("20", 0)),
+                                clean_t,
+                                float(cur_data.get("40", 150)),
+                            ))
+                        except Exception:
+                            pass
+                cur_type = None
+                cur_data = {}
+
+                if val == "SECTION":
+                    c2 = fp.readline().strip()
+                    v2 = fp.readline().strip()
+                    if c2 == "2" and v2 == "ENTITIES":
+                        in_entities = True
+                elif val == "ENDSEC" and in_entities:
+                    break
+                elif in_entities and val in ("INSERT", "TEXT", "MTEXT"):
+                    cur_type = val
+            elif cur_type is not None:
+                if code == "3" and cur_type == "MTEXT":
+                    cur_data["3"] = cur_data.get("3", "") + val
+                elif code in ("1", "2", "10", "20", "40"):
+                    cur_data[code] = val
+
+    return inserts, texts
+
+
+def _normalize_steel_spec(txt: str, allow_bare_h: bool = False) -> Optional[str]:
+    clean = txt.upper().replace(" ", "")
+    m = STEEL_SPEC_RE.search(clean)
+    if m:
+        prefix = m.group(1).upper()
+        dims = [g for g in m.groups()[1:] if g]
+        return f"{prefix}-{'X'.join(dims)}"
+    if allow_bare_h:
+        m2 = BARE_HBEAM_RE.search(clean)
+        if m2:
+            return f"H-{'X'.join(m2.groups())}"
+    return None
+
+
+class CADAuditor:
+    """
+    Universal CAD material-table & geometry auditor.
+    Works across power tunnels, bridges, culverts, and exploded title-block drawings.
+    """
+
+    def __init__(self):
+        self.common_rules = load_common_rules()
+        self.ks_rebar: Dict[str, float] = self.common_rules["ks_rebar_unit_weight_kg_per_m"]
+        self.ks_steel: Dict[str, float] = {
+            k.upper(): v for k, v in self.common_rules["ks_steel_section_unit_weight_kg_per_m"].items()
+        }
+        self._issue_seq = 0
+
+    def _next_id(self) -> str:
+        self._issue_seq += 1
+        return f"CAD-{self._issue_seq:04d}"
+
+    def audit_dxf_file(self, original_dwg_path: str, dxf_path: str) -> Tuple[List[AuditIssue], List[RebarRowSummary], Dict[str, Any]]:
+        fname = os.path.basename(original_dwg_path)
+        inserts, texts = fast_stream_dxf_texts_and_inserts(dxf_path)
+
+        # Count title blocks generically
+        tb_count = sum(1 for blk, _, _ in inserts if any(k in blk.upper() for k in ("도각", "도곽", "TITLE", "BORDER", "FRAME")))
+        meta = {
+            "file": fname,
+            "inserts": len(inserts),
+            "texts": len(texts),
+            "title_blocks": tb_count,
+        }
+
+        issues: List[AuditIssue] = []
+        summaries: List[RebarRowSummary] = []
+
+        # Anchor-based detection of ALL rebar & steel material tables in the DXF!
+        # Works even when 57 drawings are in one DWG OR when title blocks are exploded!
+        uw_anchors = [
+            t for t in texts
+            if any(k in t[2].replace(" ", "") for k in ("단위중량", "단위무게"))
+        ]
+
+        if not uw_anchors:
+            return issues, summaries, meta
+
+        # Estimate fallback median text height
+        heights = sorted(t[3] for t in texts if 0.5 <= t[3] <= 2000)
+        med_h = heights[len(heights) // 2] if heights else 150.0
+
+        # Scale-invariant anchor deduplication (using each anchor's OWN text height ah!)
+        dedup_anchors: List[Tuple[float, float, str, float]] = []
+        for a in sorted(uw_anchors, key=lambda x: (-x[1], x[0])):
+            ah_eff = a[3] if 0.5 <= a[3] <= 2000 else med_h
+            if not any(abs(a[0] - b[0]) < ah_eff * 5.0 and abs(a[1] - b[1]) < ah_eff * 2.8 for b in dedup_anchors):
+                dedup_anchors.append((a[0], a[1], a[2], ah_eff))
+
+        # Pass 1: Extract each table's scale-invariant header columns & horizontal span
+        table_specs: List[Dict[str, Any]] = []
+        for ax, ay, atxt, ah in dedup_anchors:
+            hdr_band = [
+                t for t in texts
+                if abs(t[1] - ay) <= ah * 2.8 and (ax - ah * 62.0) <= t[0] <= (ax + ah * 42.0)
+            ]
+            col_x: Dict[str, float] = {"uw": ax}
+            len_header_is_mm = False
+            for hx, hy, htxt, _ in hdr_band:
+                hc = htxt.replace(" ", "")
+                if any(k in hc for k in ("직경", "규격")):
+                    if "spec" not in col_x or abs(hx - ax) < abs(col_x["spec"] - ax):
+                        col_x["spec"] = hx
+                elif "총길이" in hc:
+                    if "tot_len" not in col_x or abs(hx - ax) < abs(col_x["tot_len"] - ax):
+                        col_x["tot_len"] = hx
+                elif any(k in hc for k in ("총중량", "총무게")):
+                    if "tot_w" not in col_x or abs(hx - ax) < abs(col_x["tot_w"] - ax):
+                        col_x["tot_w"] = hx
+                elif any(k in hc for k in ("할증수량", "비고")):
+                    if "add_w" not in col_x or abs(hx - ax) < abs(col_x["add_w"] - ax):
+                        col_x["add_w"] = hx
+                elif hc.startswith("길이"):
+                    if "len" not in col_x or abs(hx - ax) < abs(col_x["len"] - ax):
+                        col_x["len"] = hx
+                    if "mm" in hc.lower():
+                        len_header_is_mm = True
+                elif any(k in hc for k in ("개수", "갯수", "수량")):
+                    if "qty" not in col_x or abs(hx - ax) < abs(col_x["qty"] - ax):
+                        col_x["qty"] = hx
+
+            xs_hdr = list(col_x.values())
+            hdr_min = min(xs_hdr)
+            hdr_max = max(xs_hdr)
+            # Estimate single column pitch from adjacent headers
+            sorted_xs = sorted(xs_hdr)
+            pitches = [sorted_xs[i + 1] - sorted_xs[i] for i in range(len(sorted_xs) - 1) if sorted_xs[i + 1] - sorted_xs[i] > ah * 1.5]
+            col_pitch = (sum(pitches) / len(pitches)) if pitches else ah * 8.5
+
+            raw_xmin = hdr_min - col_pitch * 1.6
+            raw_xmax = hdr_max + col_pitch * 1.4
+            if "spec" in col_x:
+                raw_xmin = min(col_x["spec"] - col_pitch * 1.6, raw_xmin)
+            if "add_w" in col_x:
+                raw_xmax = col_x["add_w"] + col_pitch * 0.9
+            elif "tot_w" in col_x:
+                raw_xmax = col_x["tot_w"] + col_pitch * 1.6
+
+            table_specs.append({
+                "ax": ax, "ay": ay, "atxt": atxt, "ah": ah,
+                "hdr_band": hdr_band, "col_x": col_x,
+                "hdr_min": hdr_min, "hdr_max": hdr_max, "col_pitch": col_pitch,
+                "x_min": raw_xmin, "x_max": raw_xmax,
+                "len_header_is_mm": len_header_is_mm,
+            })
+
+        # Pass 2: Strictly clip adjacent side-by-side tables at midpoint between their outer header edges (zero cross-table bleed!)
+        for i, ts in enumerate(table_specs):
+            ax, ay, ah = ts["ax"], ts["ay"], ts["ah"]
+            for j, ospec in enumerate(table_specs):
+                if i == j:
+                    continue
+                ox, oy = ospec["ax"], ospec["ay"]
+                if abs(oy - ay) < ah * 38.0:
+                    if ox > ax:
+                        mid_edge = (ts["hdr_max"] + ospec["hdr_min"]) / 2.0
+                        ts["x_max"] = min(ts["x_max"], mid_edge)
+                    elif ox < ax:
+                        mid_edge = (ospec["hdr_max"] + ts["hdr_min"]) / 2.0
+                        ts["x_min"] = max(ts["x_min"], mid_edge)
+
+        for t_idx, ts in enumerate(table_specs, 1):
+            ax, ay, ah = ts["ax"], ts["ay"], ts["ah"]
+            hdr_band = ts["hdr_band"]
+            col_x = ts["col_x"]
+            col_pitch = ts["col_pitch"]
+            x_min, x_max = ts["x_min"], ts["x_max"]
+            len_header_is_mm = ts["len_header_is_mm"]
+            y_tol = max(ah * 0.58, 0.4)
+
+            # Collect table body texts below header (scale-invariant vertical window!)
+            y_floor = ay - ah * 130.0
+            for ospec in table_specs:
+                ox, oy = ospec["ax"], ospec["ay"]
+                if abs(ox - ax) < ah * 28.0 and oy < ay - ah * 4.0:
+                    y_floor = max(y_floor, oy + ah * 3.0)
+
+            body = [
+                t for t in texts
+                if x_min <= t[0] <= x_max and y_floor <= t[1] < ay - ah * 0.8
+            ]
+            if not body:
+                continue
+
+            # Find closest drawing title + optional structure-tag subtitle (e.g. '수직전력구 구조도 (수직전력구#4_발진)')
+            title_cands = [
+                t for t in texts
+                if (x_min - ah * 110.0) <= t[0] <= (x_max + ah * 80.0) and (ay - ah * 150.0) <= t[1] <= (ay + ah * 110.0)
+                and not re.match(r"^\d+\.\s", t[2])
+                and "시방규정" not in t[2]
+                and len(t[2]) <= 45
+                and any(k in t[2] for k in ("구조도", "상세도", "재료표", "수직구", "수직전력구", "교대", "교각", "거더", "슬래브", "안전벽", "GUIDE", "CAP"))
+            ]
+            title_cands.sort(key=lambda t: abs(t[0] - ax) + abs(t[1] - ay))
+            if title_cands:
+                mt = title_cands[0]
+                drawing_title = mt[2][:45]
+                # If main title lacks a tag (#4, A1, P1), look for a nearby subtitle in the same title block!
+                if not SUBTITLE_TAG_RE.search(drawing_title):
+                    sub_cands = [
+                        t for t in texts
+                        if abs(t[0] - mt[0]) <= ah * 35.0 and abs(t[1] - mt[1]) <= ah * 25.0
+                        and t[2] != mt[2] and len(t[2]) <= 32
+                        and SUBTITLE_TAG_RE.search(t[2])
+                    ]
+                    if sub_cands:
+                        sub_cands.sort(key=lambda t: abs(t[0] - mt[0]) + abs(t[1] - mt[1]))
+                        drawing_title = f"{drawing_title} {sub_cands[0][2]}"[:60]
+            else:
+                drawing_title = fname
+
+            # Group body texts into visual rows by scale-invariant Y tolerance
+            body.sort(key=lambda t: (-t[1], t[0]))
+            rows: List[List[Tuple[float, float, str, float]]] = []
+            for it in body:
+                if not rows or abs(it[1] - rows[-1][0][1]) > y_tol:
+                    rows.append([it])
+                else:
+                    rows[-1].append(it)
+            for r in rows:
+                r.sort(key=lambda x: x[0])
+
+            # Detect whether this table is kgf-based steel table vs ton-based rebar table
+            hdr_blob = " ".join(t[2] for t in hdr_band)
+            body_blob_top = " ".join(t[2] for t in body[:40])
+            is_hbeam_table = ("H-형강" in body_blob_top) or ("H형강" in body_blob_top) or ("RING BEAM" in drawing_title.upper())
+            m_sur = re.search(r"(?:ADD|할증)\s*(\d+(?:\.\d+)?)\s*%|(\d+(?:\.\d+)?)\s*%\s*(?:할증|ADD)", hdr_blob + " " + body_blob_top, re.I)
+            table_surcharge_pct = float(m_sur.group(1) or m_sur.group(2)) if m_sur else None
+
+            current_rebar_dia: Optional[str] = None
+            seen_total = False
+            spec_tol = max(col_pitch * 0.65, ah * 4.5)
+            table_mm_mix_hits: List[Tuple[str, float, float]] = []  # (raw_mm_str, row_y, tot_len)
+
+            for r_cells in rows:
+                if seen_total:
+                    break
+                row_y = r_cells[0][1]
+                row_line = " | ".join(c[2] for c in r_cells)
+                if "NOTE" in row_line.upper() or "시방규정" in row_line:
+                    break
+
+                # Track active rebar diameter strictly inside THIS table's spec column
+                for cx, cy, ctxt, _ in r_cells:
+                    if "spec" in col_x and abs(cx - col_x["spec"]) <= spec_tol:
+                        md = REBAR_DIA_RE.search(ctxt)
+                        if md:
+                            current_rebar_dia = md.group(1)
+                    elif "spec" not in col_x and cx < ax - col_pitch * 1.2:
+                        md = REBAR_DIA_RE.search(ctxt)
+                        if md:
+                            current_rebar_dia = md.group(1)
+
+                # Stop after "총 계" row
+                if re.search(r"총\s*계", row_line):
+                    seen_total = True
+                    continue
+
+                # Helper: assign each numeric cell in row to its NEAREST header column (scale-invariant!)
+                col_nums: Dict[str, Tuple[float, str]] = {}
+                max_col_gap = max(col_pitch * 0.75, ah * 4.5)
+                for cx, _, ctxt, _ in r_cells:
+                    fv = _parse_float(ctxt)
+                    if fv is None:
+                        continue
+                    best_k, best_hx = min(col_x.items(), key=lambda kv: abs(cx - kv[1]))
+                    if abs(cx - best_hx) <= max_col_gap:
+                        if best_k not in col_nums:
+                            col_nums[best_k] = (fv, ctxt)
+
+                # 1) Check individual rebar detail row: len * qty == tot_len (only when header is in meters, NOT mm!)
+                if not len_header_is_mm and "len" in col_nums and "qty" in col_nums and "tot_len" in col_nums:
+                    v_len, raw_len_s = col_nums["len"]
+                    v_qty, _ = col_nums["qty"]
+                    v_tlen, _ = col_nums["tot_len"]
+                    if v_tlen > 0 and v_qty > 0:
+                        prod = v_len * v_qty
+                        if abs(prod / 1000.0 - v_tlen) / v_tlen < 0.01 and abs(prod - v_tlen) / v_tlen > 0.5:
+                            if v_len < 1000 and "." not in raw_len_s:
+                                table_mm_mix_hits.append((raw_len_s, row_y, v_tlen))
+                        elif abs(prod - v_tlen) > max(0.2, v_tlen * 0.02) and abs(prod / 1000.0 - v_tlen) > max(0.2, v_tlen * 0.02):
+                            if 0.05 <= v_len <= 25.0 and 1 <= v_qty <= 50000 and v_qty == int(v_qty):
+                                issues.append(AuditIssue(
+                                    issue_id=self._next_id(),
+                                    severity="확정오류", source="CAD", category="CAD표총길이계산오류",
+                                    file_name=fname, file_path=original_dwg_path,
+                                    sheet_or_drawing=drawing_title, location=f"표#{t_idx} (Y={row_y:.0f})",
+                                    item_name=f"철근(H{current_rebar_dia or '?'}) 총길이 검산",
+                                    current_value=v_tlen, expected_value=round(prod, 3),
+                                    diff_value=round(prod - v_tlen, 3), unit="m",
+                                    formula_or_expr=f"{v_len}m × {int(v_qty)} = {round(prod,3)}m ≠ 표기 {v_tlen}m",
+                                    detail=f"도면 재료표에서 길이({v_len}m)×개수({int(v_qty)})={round(prod,3)}m이나 표기 총길이가 {v_tlen}m로 불일치.",
+                                    instruction=f"도면 재료표 해당 행의 길이·개수·총길이({v_tlen}m vs {round(prod,3)}m)를 검산 정정할 것.",
+                                    rule_ref="CAD 재료표 사칙연산 검산",
+                                    meta={"dxf_path": dxf_path, "cx": (x_min + x_max) / 2.0, "cy": row_y, "half_w": (x_max - x_min) * 0.65, "half_h": max(ah * 22.0, 2200.0), "row_y": row_y},
+                                ))
+
+                # 2) Check Steel section row (e.g. LS-90x90x10, H-300x305x15x15) using ordered arithmetic triple!
+                #    Guard: middle number 'b' MUST be aligned with the unit-weight header column (prevents len*qty=tot_len match!)
+                row_nums = [(cx, fv, ctxt) for cx, _, ctxt, _ in r_cells for fv in [_parse_float(ctxt)] if fv is not None]
+                steel_spec = _normalize_steel_spec(row_line, allow_bare_h=is_hbeam_table)
+                if steel_spec and steel_spec in self.ks_steel:
+                    ks_uw = self.ks_steel[steel_spec]
+                    cad_uw = cad_tlen = cad_w = cad_add = None
+                    qty_x_s = col_x.get("qty", -1e9)
+                    for i in range(len(row_nums) - 2):
+                        bx = row_nums[i + 1][0]
+                        if abs(bx - col_x["uw"]) > abs(bx - qty_x_s):
+                            continue
+                        if abs(bx - col_x["uw"]) > max_col_gap * 1.2:
+                            continue
+                        a, b, c = row_nums[i][1], row_nums[i + 1][1], row_nums[i + 2][1]
+                        if a > 0 and b >= 5.0 and c > 0:
+                            if abs(a * b - c) <= max(0.5, c * 0.02):
+                                cad_tlen, cad_uw, cad_w = a, b, c
+                                is_kgf_row = True
+                                if i + 3 < len(row_nums):
+                                    cad_add = row_nums[i + 3][1]
+                                break
+                            elif abs(a * b / 1000.0 - c) <= max(0.05, c * 0.02):
+                                cad_tlen, cad_uw, cad_w = a, b, c
+                                is_kgf_row = False
+                                if i + 3 < len(row_nums):
+                                    cad_add = row_nums[i + 3][1]
+                                break
+                    if cad_uw is not None:
+                        exp_w = round(cad_tlen * ks_uw, 3) if is_kgf_row else round(cad_tlen * ks_uw / 1000.0, 3)
+                        summaries.append(RebarRowSummary(
+                            drawing_file=fname, drawing_path=original_dwg_path,
+                            table_id=f"T{t_idx}", drawing_title=drawing_title,
+                            material_type="STEEL", spec=steel_spec,
+                            total_length=cad_tlen, cad_unit_weight=cad_uw, ks_unit_weight=ks_uw,
+                            cad_weight=cad_w, ks_expected_weight=exp_w, cad_add_weight=cad_add,
+                            unit="kgf" if is_kgf_row else "ton", y_coord=row_y, x_coord=ax,
+                        ))
+                        if abs(cad_uw - ks_uw) / ks_uw > 0.03:
+                            issues.append(AuditIssue(
+                                issue_id=self._next_id(),
+                                severity="확정오류", source="CAD", category="CAD단위중량오기",
+                                file_name=fname, file_path=original_dwg_path,
+                                sheet_or_drawing=drawing_title, location=f"표#{t_idx} {steel_spec}",
+                                item_name=f"형강 {steel_spec}",
+                                current_value=cad_w, expected_value=exp_w,
+                                diff_value=round(exp_w - cad_w, 3),
+                                unit="kgf" if is_kgf_row else "ton",
+                                formula_or_expr=f"총길이 {cad_tlen}m × 단위중량 {cad_uw} (KS={ks_uw})",
+                                detail=f"도면 재료표에서 {steel_spec} 단위중량을 KS 표준({ks_uw} kg/m)이 아닌 {cad_uw} kg/m로 오기입하여 중량이 왜곡됨.",
+                                instruction=f"도면 재료표의 {steel_spec} 단위중량을 {ks_uw} kg/m로 정정(적정 중량 {exp_w}).",
+                                rule_ref="KS D 3502 형강 표준단위중량",
+                                meta={"dxf_path": dxf_path, "cx": (x_min + x_max) / 2.0, "cy": row_y, "half_w": (x_max - x_min) * 0.65, "half_h": max(ah * 22.0, 2200.0), "row_y": row_y},
+                            ))
+                    continue
+
+                # 3) Check Rebar Subtotal Row using scale- & alignment-invariant ordered arithmetic triple:
+                #    [tot_len, unit_weight (0.4..9.0), tot_weight (ton), optional add_weight]
+                #    Guard: middle number 'b' MUST be closer to 'uw' header than to 'qty' header (prevents mm_len * qty / 1000 = tot_len false match!)
+                cad_uw = cad_tlen = cad_w = cad_add = None
+                qty_x = col_x.get("qty", -1e9)
+                for i in range(len(row_nums) - 2):
+                    bx = row_nums[i + 1][0]
+                    a, b, c = row_nums[i][1], row_nums[i + 1][1], row_nums[i + 2][1]
+                    b_raw = row_nums[i + 1][2]
+                    # Unit weight is always a decimal string (e.g. 0.995, 3.980) and closer to uw column than qty column
+                    if "." not in b_raw:
+                        continue
+                    if abs(bx - col_x["uw"]) > abs(bx - qty_x):
+                        continue
+                    if a > 0 and 0.4 <= b <= 9.0 and c > 0:
+                        if abs(a * b / 1000.0 - c) <= max(0.05, c * 0.03):
+                            cad_tlen, cad_uw, cad_w = a, b, c
+                            if i + 3 < len(row_nums) and row_nums[i + 3][1] >= c * 0.99:
+                                cad_add = row_nums[i + 3][1]
+                            break
+
+                # Validate this is truly a rebar subtotal row (unit weight in 0.4..9.0 kg/m and total length > 0)
+                if cad_uw is not None and 0.4 <= cad_uw <= 9.0 and cad_tlen is not None and cad_tlen > 0 and cad_w is not None:
+                    # Verify total_length * cad_uw / 1000 ~= cad_w (confirms this row IS a subtotal row!)
+                    calc_from_cad_uw = cad_tlen * cad_uw / 1000.0
+                    if abs(calc_from_cad_uw - cad_w) <= max(0.05, cad_w * 0.03):
+                        dia_key = current_rebar_dia
+                        ks_uw = self.ks_rebar.get(dia_key) if dia_key else None
+                        ks_exp_w = round(cad_tlen * ks_uw / 1000.0, 3) if ks_uw else None
+
+                        summaries.append(RebarRowSummary(
+                            drawing_file=fname, drawing_path=original_dwg_path,
+                            table_id=f"T{t_idx}", drawing_title=drawing_title,
+                            material_type="REBAR", spec=f"H{dia_key}" if dia_key else "H?",
+                            total_length=cad_tlen, cad_unit_weight=cad_uw, ks_unit_weight=ks_uw,
+                            cad_weight=cad_w, ks_expected_weight=ks_exp_w, cad_add_weight=cad_add,
+                            unit="ton", y_coord=row_y, x_coord=ax,
+                        ))
+
+                        # Check KS rebar unit weight mismatch! (Catches 06-083 H13 using 3.980 instead of 0.995!)
+                        if ks_uw is not None and abs(cad_uw - ks_uw) > 0.02:
+                            issues.append(AuditIssue(
+                                issue_id=self._next_id(),
+                                severity="확정오류", source="CAD", category="CAD단위중량오기",
+                                file_name=fname, file_path=original_dwg_path,
+                                sheet_or_drawing=drawing_title, location=f"표#{t_idx} H{dia_key} 소계",
+                                item_name=f"철근 H{dia_key} 단위중량",
+                                current_value=cad_w, expected_value=ks_exp_w,
+                                diff_value=round(ks_exp_w - cad_w, 3), unit="ton",
+                                formula_or_expr=f"총길이 {cad_tlen}m × CAD단위중량 {cad_uw} (KS H{dia_key}={ks_uw})",
+                                detail=f"도면 철근재료표에서 H{dia_key} 총길이 {cad_tlen}m에 KS 표준 단위중량({ks_uw} kg/m) 대신 {cad_uw} kg/m를 잘못 적용 (표기 {cad_w}t vs 적정 {ks_exp_w}t).",
+                                instruction=f"도면 철근재료표 H{dia_key} 단위중량을 {ks_uw} kg/m로 정정(NET {ks_exp_w}t, 3% 할증 {round(ks_exp_w*1.03,3)}t).",
+                                rule_ref="KS D 3504 이형철근 표준단위중량",
+                                meta={"dxf_path": dxf_path, "cx": (x_min + x_max) / 2.0, "cy": row_y, "half_w": (x_max - x_min) * 0.65, "half_h": max(ah * 22.0, 2200.0), "row_y": row_y},
+                            ))
+
+                        # Check surcharge arithmetic if cad_add is present (Korean bridge tables often mix 3% for <=H19 and 6% for >=H22 in one table!)
+                        if cad_add is not None and cad_w > 0:
+                            allowed_rates = [3.0, 5.0, 6.0]
+                            if table_surcharge_pct is not None and table_surcharge_pct not in allowed_rates:
+                                allowed_rates.append(table_surcharge_pct)
+                            best_rate = min(allowed_rates, key=lambda rt: abs(cad_w * (1 + rt / 100.0) - cad_add))
+                            exp_add = round(cad_w * (1 + best_rate / 100.0), 3)
+                            if abs(cad_add - exp_add) > max(0.015, cad_w * 0.005):
+                                issues.append(AuditIssue(
+                                    issue_id=self._next_id(),
+                                    severity="검토필요", source="CAD", category="CAD할증계산오류",
+                                    file_name=fname, file_path=original_dwg_path,
+                                    sheet_or_drawing=drawing_title, location=f"표#{t_idx} H{dia_key or '?'} 소계",
+                                    item_name=f"철근 H{dia_key or '?'} {best_rate:g}% 할증",
+                                    current_value=cad_add, expected_value=exp_add,
+                                    diff_value=round(exp_add - cad_add, 3), unit="ton",
+                                    formula_or_expr=f"{cad_w} × {1 + best_rate/100.0:.2f} = {exp_add} ≠ {cad_add}",
+                                    detail=f"도면 철근재료표 할증수량({cad_add}t)이 NET({cad_w}t)×{1+best_rate/100.0:.2f}({exp_add}t)과 불일치.",
+                                    instruction=f"도면 철근재료표 할증수량을 {exp_add}t로 검산 정정할 것.",
+                                    rule_ref=f"철근 {best_rate:g}% 할증 기준",
+                                    meta={"dxf_path": dxf_path, "cx": (x_min + x_max) / 2.0, "cy": row_y, "half_w": (x_max - x_min) * 0.65, "half_h": max(ah * 22.0, 2200.0), "row_y": row_y},
+                                ))
+
+            # Emit 1 grouped 참고알림 per table for <1m mm-in-m-column cosmetic unit notation
+            if table_mm_mix_hits:
+                ex_vals = ", ".join(h[0] for h in table_mm_mix_hits[:4])
+                first_y = table_mm_mix_hits[0][1]
+                issues.append(AuditIssue(
+                    issue_id=self._next_id(),
+                    severity="참고알림", source="CAD", category="CAD표단위혼용",
+                    file_name=fname, file_path=original_dwg_path,
+                    sheet_or_drawing=drawing_title, location=f"표#{t_idx} ({len(table_mm_mix_hits)}행)",
+                    item_name=f"1m미만 철근길이 mm혼용 표기 ({len(table_mm_mix_hits)}행)",
+                    current_value=f"{ex_vals}{' 등' if len(table_mm_mix_hits) > 4 else ''}",
+                    expected_value="m 단위 통일 권장",
+                    diff_value=0, unit="m",
+                    formula_or_expr=f"총길이 계산 정상 (mm 혼용 {len(table_mm_mix_hits)}행)",
+                    detail=f"m 단위 길이 열에 1m 미만 철근({ex_vals} 등 {len(table_mm_mix_hits)}행)을 mm로 혼용 표기함 (총길이 계산 자체는 정상).",
+                    instruction="도면 표기 통일 시 소수 m 단위(예: 0.621)로 정리 권장 (수량 변동 없음).",
+                    rule_ref="CAD 재료표 단위 표기 통일",
+                    meta={"dxf_path": dxf_path, "cx": (x_min + x_max) / 2.0, "cy": first_y, "half_w": (x_max - x_min) * 0.65, "half_h": max(ah * 22.0, 2200.0), "row_y": first_y},
+                ))
+
+        return issues, summaries, meta

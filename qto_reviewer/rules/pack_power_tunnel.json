@@ -1,0 +1,246 @@
+{
+  "pack_id": "pack_power_tunnel",
+  "pack_name": "전력구 설계·시공 편람 기준 팩",
+  "priority": 2,
+  "structure_types": [
+    "수직전력구",
+    "개착전력구",
+    "PC전력구",
+    "터널전력구",
+    "관로"
+  ],
+  "reference_docs": [
+    "01_전력구 설계·시공 편람 (939p)",
+    "##합본_부록 1 표준단면도 및 부대도면",
+    "붙임1_2025년 하반기 건설공사 자체 표준시장단가"
+  ],
+  "sanity_ratios": {
+    "rc_shaft": {
+      "label": "수직전력구 RC 본체",
+      "rebar_kg_per_m3": [
+        110.0,
+        230.0
+      ],
+      "formwork_m2_per_m3": [
+        1.3,
+        3.5
+      ]
+    },
+    "box_culvert": {
+      "label": "개착박스 전력구",
+      "rebar_kg_per_m3": [
+        90.0,
+        200.0
+      ],
+      "formwork_m2_per_m3": [
+        1.5,
+        4.0
+      ]
+    }
+  },
+  "companion_checks": [
+    {
+      "trigger_keywords": [
+        "방수SHEET",
+        "방수시트",
+        "터널용"
+      ],
+      "expected_keywords": [
+        "보호재",
+        "부직포",
+        "란델",
+        "지수재"
+      ],
+      "message": "방수시트 공종 반영 시 방수층 보호재(부직포/폼보드) 및 수팽창지수재 누락 여부 확인"
+    },
+    {
+      "trigger_keywords": [
+        "SHOTCRETE",
+        "숏크리트"
+      ],
+      "expected_keywords": [
+        "반발재",
+        "와이어메쉬",
+        "WIRE-MESH",
+        "록볼트",
+        "ROCK BOLT"
+      ],
+      "message": "숏크리트 타설 시 반발재 폐기물 처리 및 와이어메쉬/록볼트 연계 수량 확인"
+    },
+    {
+      "trigger_keywords": [
+        "지하연속벽",
+        "SLURRY WALL",
+        "슬러리월"
+      ],
+      "expected_keywords": [
+        "안정액",
+        "벤토나이트",
+        "가이드월",
+        "GUIDE WALL",
+        "트레미",
+        "슬라임"
+      ],
+      "message": "지하연속벽 공종 반영 시 가이드월·안정액(벤토나이트)·슬라임처리·콘크리트 할증 연계 확인",
+      "source_ref": "01_전력구 설계·시공 편람_part_3.pdf p.43"
+    },
+    {
+      "trigger_keywords": [
+        "PC전력구",
+        "프리캐스트",
+        "PC 세그먼트",
+        "PC세그먼트"
+      ],
+      "expected_keywords": [
+        "가스켓",
+        "지수가스켓",
+        "긴장",
+        "PS강봉",
+        "강연선",
+        "접합",
+        "몰탈",
+        "모르타르"
+      ],
+      "message": "PC 전력구/세그먼트 공종 반영 시 지수가스켓·접합부 충전모르타르·긴장재 연계 수량 확인",
+      "source_ref": "01_전력구 설계·시공 편람_part_1.pdf p.86"
+    }
+  ],
+  "verified_pdf_citations": [
+    {
+      "rule_key": "concrete_strength",
+      "label": "콘크리트 설계기준강도",
+      "pdf_file": "01_전력구 설계·시공 편람_part_3.pdf",
+      "page": 43,
+      "citation": "01_전력구 설계·시공 편람_part_3.pdf p.43",
+      "snippet": "fck=21MPa"
+    },
+    {
+      "rule_key": "concrete_strength",
+      "label": "콘크리트 설계기준강도",
+      "pdf_file": "01_전력구 설계·시공 편람_part_3.pdf",
+      "page": 45,
+      "citation": "01_전력구 설계·시공 편람_part_3.pdf p.45",
+      "snippet": "fck = 21MPa"
+    },
+    {
+      "rule_key": "concrete_strength",
+      "label": "콘크리트 설계기준강도",
+      "pdf_file": "01_전력구 설계·시공 편람_part_3.pdf",
+      "page": 125,
+      "citation": "01_전력구 설계·시공 편람_part_3.pdf p.125",
+      "snippet": "fck=27MPa"
+    },
+    {
+      "rule_key": "cover_depth",
+      "label": "철근 최소 피복두께",
+      "pdf_file": "01_전력구 설계·시공 편람_part_3.pdf",
+      "page": 174,
+      "citation": "01_전력구 설계·시공 편람_part_3.pdf p.174",
+      "snippet": "피복두께 예시(주철근 : 25mm"
+    },
+    {
+      "rule_key": "waterproof_spec",
+      "label": "방수시트·지수재 기준",
+      "pdf_file": "01_전력구 설계·시공 편람_part_1.pdf",
+      "page": 86,
+      "citation": "01_전력구 설계·시공 편람_part_1.pdf p.86",
+      "snippet": "지수판"
+    },
+    {
+      "rule_key": "waterproof_spec",
+      "label": "방수시트·지수재 기준",
+      "pdf_file": "01_전력구 설계·시공 편람_part_2.pdf",
+      "page": 33,
+      "citation": "01_전력구 설계·시공 편람_part_2.pdf p.33",
+      "snippet": "방수시트의 재질 및 규격"
+    },
+    {
+      "rule_key": "waterproof_spec",
+      "label": "방수시트·지수재 기준",
+      "pdf_file": "01_전력구 설계·시공 편람_part_2.pdf",
+      "page": 34,
+      "citation": "01_전력구 설계·시공 편람_part_2.pdf p.34",
+      "snippet": "방수시트 부착"
+    },
+    {
+      "rule_key": "waterproof_spec",
+      "label": "방수시트·지수재 기준",
+      "pdf_file": "01_전력구 설계·시공 편람_part_2.pdf",
+      "page": 37,
+      "citation": "01_전력구 설계·시공 편람_part_2.pdf p.37",
+      "snippet": "방수재으로 지수처리한다"
+    },
+    {
+      "rule_key": "waterproof_spec",
+      "label": "방수시트·지수재 기준",
+      "pdf_file": "01_전력구 설계·시공 편람_part_2.pdf",
+      "page": 38,
+      "citation": "01_전력구 설계·시공 편람_part_2.pdf p.38",
+      "snippet": "방수재"
+    },
+    {
+      "rule_key": "waterproof_spec",
+      "label": "방수시트·지수재 기준",
+      "pdf_file": "01_전력구 설계·시공 편람_part_2.pdf",
+      "page": 39,
+      "citation": "01_전력구 설계·시공 편람_part_2.pdf p.39",
+      "snippet": "방수재이다"
+    },
+    {
+      "rule_key": "rebar_work_grade",
+      "label": "철근가공조립 복잡도 등급",
+      "pdf_file": "01_전력구 설계·시공 편람_part_5.pdf",
+      "page": 179,
+      "citation": "01_전력구 설계·시공 편람_part_5.pdf p.179",
+      "snippet": "보통) × 1.959ton"
+    },
+    {
+      "rule_key": "market_unit_conc",
+      "label": "표준시장단가 콘크리트·철근·거푸집",
+      "pdf_file": "01_전력구 설계·시공 편람_part_1.pdf",
+      "page": 27,
+      "citation": "01_전력구 설계·시공 편람_part_1.pdf p.27",
+      "snippet": "콘크리트 타설 개소"
+    },
+    {
+      "rule_key": "market_unit_conc",
+      "label": "표준시장단가 콘크리트·철근·거푸집",
+      "pdf_file": "01_전력구 설계·시공 편람_part_1.pdf",
+      "page": 29,
+      "citation": "01_전력구 설계·시공 편람_part_1.pdf p.29",
+      "snippet": "콘크리트 타설시 관의 변형이 발생되지 않도록 하고 관내에 콘크리트가 유입되"
+    },
+    {
+      "rule_key": "market_unit_conc",
+      "label": "표준시장단가 콘크리트·철근·거푸집",
+      "pdf_file": "01_전력구 설계·시공 편람_part_1.pdf",
+      "page": 64,
+      "citation": "01_전력구 설계·시공 편람_part_1.pdf p.64",
+      "snippet": "콘크리트 타설시 콘크리트 펌프차의 붐타설은"
+    },
+    {
+      "rule_key": "market_unit_conc",
+      "label": "표준시장단가 콘크리트·철근·거푸집",
+      "pdf_file": "01_전력구 설계·시공 편람_part_1.pdf",
+      "page": 82,
+      "citation": "01_전력구 설계·시공 편람_part_1.pdf p.82",
+      "snippet": "철근가공"
+    },
+    {
+      "rule_key": "market_unit_conc",
+      "label": "표준시장단가 콘크리트·철근·거푸집",
+      "pdf_file": "01_전력구 설계·시공 편람_part_1.pdf",
+      "page": 183,
+      "citation": "01_전력구 설계·시공 편람_part_1.pdf p.183",
+      "snippet": "철근가공 조립도를 작성하여 승인하도록 한다"
+    },
+    {
+      "rule_key": "market_unit_conc",
+      "label": "표준시장단가 콘크리트·철근·거푸집",
+      "pdf_file": "01_전력구 설계·시공 편람_part_1.pdf",
+      "page": 184,
+      "citation": "01_전력구 설계·시공 편람_part_1.pdf p.184",
+      "snippet": "콘크리트 타설 시공순서 및 시공법 등을 도면상에 표시한다"
+    }
+  ]
+}

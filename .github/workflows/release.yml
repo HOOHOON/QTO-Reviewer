@@ -1,0 +1,34 @@
+name: Build & Publish QTO Reviewer Release
+
+on:
+  push:
+    tags:
+      - "v*"
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Package clean distribution ZIP (zero samples/caches/secrets)
+        run: |
+          TAG="${GITHUB_REF_NAME}"
+          PKG_DIR="QTO_Reviewer_${TAG}"
+          mkdir -p "${PKG_DIR}"
+          cp -r qto_reviewer docs "${PKG_DIR}/"
+          cp run_review.py requirements.txt VERSION CHANGELOG.md update_config.json 실행하기.bat 서버모드_실행.bat "${PKG_DIR}/"
+          if [ -f README_사용법.md ]; then cp README_사용법.md "${PKG_DIR}/"; fi
+          # Remove any __pycache__ inside package
+          find "${PKG_DIR}" -name "__pycache__" -type d -exec rm -rf {} +
+          zip -r "QTO_Reviewer_${TAG}.zip" "${PKG_DIR}"
+
+      - name: Publish GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          files: QTO_Reviewer_*.zip
+          generate_release_notes: true

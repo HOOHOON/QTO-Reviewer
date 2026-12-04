@@ -1,0 +1,2013 @@
+import io
+import json
+import os
+import re
+import shutil
+import socket
+import sqlite3
+import subprocess
+import threading
+import time
+import urllib.parse
+import uuid
+import webbrowser
+import zipfile
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from typing import Any, Dict, List, Optional
+
+from .ai_client import AIClient, load_ai_settings, mask_ai_settings, resolve_model, save_ai_settings
+from .cad_engine import find_oda_converter
+from .cad_geometry import extract_dxf_geometry_summary, render_dxf_region_svg
+from .cross_auditor import list_available_rule_packs
+from .exporter import (
+    export_annotated_excels_com,
+    export_revision_order_excel,
+    export_standalone_html_report,
+    merge_review_decisions,
+)
+from .models import AuditIssue, RebarRowSummary, ReviewReport, ScopeConfig
+from .rule_builder import delete_custom_rule_pack, save_custom_rule_pack
+from .runner import load_report_sqlite, run_project_review, update_report_sqlite
+from .updater import (
+    apply_release_zip_update,
+    check_for_updates,
+    get_current_version,
+    get_startup_update_status,
+    load_update_config,
+    mask_update_config,
+    run_startup_auto_update_once,
+    save_update_config,
+)
+
+WORKSPACE_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+OUTPUT_ROOT = os.path.join(WORKSPACE_ROOT, "output")
+CACHE_ROOT = os.path.join(WORKSPACE_ROOT, ".qto_cache")
+UPLOAD_ROOT = os.path.join(CACHE_ROOT, "uploads")
+HISTORY_DB = os.path.join(CACHE_ROOT, "review_history.db")
+
+# Multi-user isolated session store + shared run cache (for ?run=<id> real-time team collaboration!)
+_SESSIONS: Dict[str, Dict[str, Any]] = {}
+_SHARED_RUNS: Dict[int, ReviewReport] = {}
+_DOWNLOAD_TOKENS: Dict[str, Dict[str, Any]] = {}
+_LOCK = threading.Lock()
+_COM_LOCK = threading.Lock()
+
+
+def _check_excel_com_available() -> bool:
+    try:
+        import win32com.client  # noqa: F401
+        return True
+    except Exception:
+        return False
+
+
+def _get_local_lan_ip() -> str:
+    try:
+        s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        s.connect(("8.8.8.8", 80))
+        ip = s.getsockname()[0]
+        s.close()
+        return ip
+    except Exception:
+        return "127.0.0.1"
+
+
+def _cleanup_old_sessions(max_age_sec: int = 86400) -> None:
+    now = time.time()
+    with _LOCK:
+        stale = [sid for sid, rec in _SESSIONS.items() if now - rec.get("updated", 0) > max_age_sec]
+        for sid in stale:
+            _SESSIONS.pop(sid, None)
+        stale_tok = [tok for tok, rec in _DOWNLOAD_TOKENS.items() if now - rec.get("created", 0) > 3600]
+        for tok in stale_tok:
+            _DOWNLOAD_TOKENS.pop(tok, None)
+
+
+def _register_download(file_path: str, download_name: str) -> str:
+    tok = uuid.uuid4().hex[:16]
+    with _LOCK:
+        _DOWNLOAD_TOKENS[tok] = {"path": file_path, "name": download_name, "created": time.time()}
+    return f"/api/download?token={tok}"
+
+
+def _report_from_dict(d: Dict[str, Any]) -> ReviewReport:
+    # Tolerate older saved JSONs missing v2.1 fields
+    issue_fields = set(AuditIssue.__dataclass_fields__.keys())
+    tbl_fields = set(RebarRowSummary.__dataclass_fields__.keys())
+    issues = [AuditIssue(**{k: v for k, v in it.items() if k in issue_fields}) for it in d.get("issues", [])]
+    tables = [RebarRowSummary(**{k: v for k, v in tb.items() if k in tbl_fields}) for tb in d.get("cad_material_tables", [])]
+    return ReviewReport(
+        project_dir=d.get("project_dir", ""),
+        project_name=d.get("project_name", ""),
+        rule_packs=d.get("rule_packs", []),
+        audited_excel_files=d.get("audited_excel_files", []),
+        audited_cad_files=d.get("audited_cad_files", []),
+        skipped_files=d.get("skipped_files", []),
+        stats=d.get("stats", {}),
+        issues=issues,
+        cad_material_tables=tables,
+        ratio_checks=d.get("ratio_checks", []),
+    )
+
+
+def _safe_extract_zip(zip_bytes: bytes, dest_dir: str) -> str:
+    os.makedirs(dest_dir, exist_ok=True)
+    with zipfile.ZipFile(io.BytesIO(zip_bytes)) as zf:
+        for info in zf.infolist():
+            if info.is_dir():
+                continue
+            raw_name = info.filename
+            if not (info.flag_bits & 0x800):
+                try:
+                    raw_name = raw_name.encode("cp437").decode("cp949")
+                except Exception:
+                    pass
+            norm = os.path.normpath(raw_name).lstrip("\\/")
+            if norm.startswith("..") or os.path.isabs(norm):
+                continue
+            target_path = os.path.join(dest_dir, norm)
+            os.makedirs(os.path.dirname(target_path), exist_ok=True)
+            with zf.open(info) as src, open(target_path, "wb") as dst:
+                shutil.copyfileobj(src, dst)
+    entries = [e for e in os.listdir(dest_dir) if not e.startswith("__MACOSX")]
+    if len(entries) == 1 and os.path.isdir(os.path.join(dest_dir, entries[0])):
+        return os.path.join(dest_dir, entries[0])
+    return dest_dir
+
+
+HTML_PAGE = r"""<!DOCTYPE html>
+<html lang="ko">
+<head>
+<meta charset="UTF-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1.0" />
+<title>수량산출서 자동검토 워크벤치 (QTO Reviewer)</title>
+<style>
+  :root {
+    --bg: #f4f6fa; --card: #ffffff; --border: #dce2ec; --primary: #1f4e78; --primary-h: #163a5a;
+    --red: #c0392b; --red-bg: #fdecea; --amber: #9c6500; --amber-bg: #fff5d6;
+    --blue: #1f5f99; --blue-bg: #e7f1fb; --green: #1e7e34; --green-bg: #e6f4ea;
+    --purple: #6d28d9; --teal: #0f766e;
+    --text: #1f2937; --muted: #6b7280;
+  }
+  * { box-sizing: border-box; font-family: "Malgun Gothic", "맑은 고딕", system-ui, sans-serif; }
+  body { margin: 0; background: var(--bg); color: var(--text); height: 100vh; display: flex; flex-direction: column; }
+  .update-banner { display: none; background: linear-gradient(90deg, #0f766e, #1f4e78); color: #fff; padding: 7px 20px; font-size: 12.5px; align-items: center; justify-content: space-between; gap: 10px; flex-wrap: wrap; }
+  .update-banner.show { display: flex; }
+  header { background: var(--primary); color: #fff; padding: 9px 18px; display: flex; align-items: center; justify-content: space-between; gap: 10px; flex-wrap: wrap; }
+  header h1 { margin: 0; font-size: 15.5px; letter-spacing: -0.3px; }
+  header .sub { font-size: 11px; opacity: 0.85; margin-top: 2px; }
+  .hdr-right { display: flex; align-items: center; gap: 7px; flex-wrap: wrap; }
+  .env-pill { font-size: 11px; padding: 3px 8px; border-radius: 12px; background: rgba(255,255,255,0.16); }
+  .env-pill.ok { background: rgba(34,197,94,0.28); }
+  .env-pill.warn { background: rgba(245,158,11,0.32); }
+  .user-input { width: 104px; padding: 4px 8px; border-radius: 6px; border: 1px solid rgba(255,255,255,0.35); background: rgba(255,255,255,0.14); color: #fff; font-size: 12px; }
+  .user-input::placeholder { color: rgba(255,255,255,0.7); }
+  .toolbar { background: var(--card); border-bottom: 1px solid var(--border); padding: 8px 18px; display: flex; flex-wrap: wrap; gap: 7px; align-items: center; }
+  .toolbar label { font-size: 12px; color: var(--muted); font-weight: 600; display: flex; align-items: center; gap: 4px; }
+  .toolbar select, .toolbar input[type=text] { padding: 5px 8px; border: 1px solid var(--border); border-radius: 6px; font-size: 12px; }
+  .toolbar input[type=text] { width: 255px; }
+  .pack-group { display: flex; gap: 7px; align-items: center; padding: 3px 8px; background: #f8fafc; border: 1px solid var(--border); border-radius: 6px; }
+  .btn { padding: 6px 11px; border: none; border-radius: 6px; font-size: 12px; font-weight: 600; cursor: pointer; transition: 0.15s; white-space: nowrap; }
+  .btn-primary { background: var(--primary); color: #fff; }
+  .btn-primary:hover { background: var(--primary-h); }
+  .btn-primary:disabled { opacity: 0.5; cursor: not-allowed; }
+  .btn-green { background: var(--green); color: #fff; }
+  .btn-green:hover { background: #166027; }
+  .btn-teal { background: var(--teal); color: #fff; }
+  .btn-teal:hover { background: #115e59; }
+  .btn-purple { background: var(--purple); color: #fff; }
+  .btn-purple:hover { background: #5b21b6; }
+  .btn-outline { background: #fff; color: var(--primary); border: 1px solid var(--primary); }
+  .btn-outline:hover { background: #eef4fa; }
+  .btn-ghost { background: rgba(255,255,255,0.14); color: #fff; border: 1px solid rgba(255,255,255,0.3); }
+  .btn-ghost:hover { background: rgba(255,255,255,0.26); }
+  .kpi-bar { display: flex; gap: 7px; padding: 7px 18px; background: #eef2f7; border-bottom: 1px solid var(--border); align-items: center; flex-wrap: wrap; }
+  .kpi { background: var(--card); border: 1px solid var(--border); border-radius: 8px; padding: 4px 11px; min-width: 84px; }
+  .kpi .k-lbl { font-size: 10.5px; color: var(--muted); }
+  .kpi .k-val { font-size: 15px; font-weight: 700; }
+  .kpi.err .k-val { color: var(--red); }
+  .kpi.warn .k-val { color: var(--amber); }
+  .kpi.ok .k-val { color: var(--green); }
+  .kpi-actions { margin-left: auto; display: flex; gap: 5px; align-items: center; flex-wrap: wrap; }
+  .tabs { display: flex; gap: 4px; padding: 6px 18px 0; background: var(--bg); align-items: center; }
+  .tab { padding: 6px 14px; border: 1px solid var(--border); border-bottom: none; border-radius: 8px 8px 0 0; background: #e8edf4; cursor: pointer; font-size: 12px; font-weight: 600; color: var(--muted); }
+  .tab.active { background: var(--card); color: var(--primary); }
+  .collab-bar { margin-left: auto; display: flex; gap: 6px; align-items: center; padding-bottom: 4px; }
+  .main { flex: 1; display: flex; overflow: hidden; padding: 0 18px 10px; gap: 10px; }
+  .pane-left { width: 49%; background: var(--card); border: 1px solid var(--border); border-radius: 0 8px 8px 8px; display: flex; flex-direction: column; overflow: hidden; }
+  .pane-right { flex: 1; background: var(--card); border: 1px solid var(--border); border-radius: 8px; padding: 13px; overflow-y: auto; }
+  .pane-full { flex: 1; background: var(--card); border: 1px solid var(--border); border-radius: 0 8px 8px 8px; overflow: auto; padding: 12px; display: none; }
+  .filter-bar { padding: 7px 9px; border-bottom: 1px solid var(--border); display: flex; gap: 6px; flex-wrap: wrap; align-items: center; background: #fafbfd; }
+  .filter-bar select, .filter-bar input { padding: 4px 7px; font-size: 12px; border: 1px solid var(--border); border-radius: 5px; }
+  .list-wrap { flex: 1; overflow-y: auto; }
+  table { width: 100%; border-collapse: collapse; font-size: 12px; }
+  th { position: sticky; top: 0; background: #f1f5f9; color: #334155; text-align: left; padding: 6px 7px; border-bottom: 1px solid var(--border); font-weight: 700; }
+  td { padding: 6px 7px; border-bottom: 1px solid #eef1f5; vertical-align: middle; }
+  tr.issue-row { cursor: pointer; }
+  tr.issue-row:hover { background: #f5f9ff; }
+  tr.issue-row.selected { background: #e4effc; }
+  tr.issue-row.rejected { opacity: 0.45; }
+  .badge { display: inline-block; padding: 2px 6px; border-radius: 10px; font-size: 10.5px; font-weight: 700; }
+  .b-err { background: var(--red-bg); color: var(--red); }
+  .b-warn { background: var(--amber-bg); color: var(--amber); }
+  .b-info { background: var(--blue-bg); color: var(--blue); }
+  .b-ok { background: var(--green-bg); color: var(--green); }
+  .b-st { background: #eef2f7; color: #334155; }
+  .detail-grid { display: grid; grid-template-columns: 98px 1fr; gap: 7px 10px; font-size: 12.5px; margin-top: 9px; }
+  .detail-grid .dt { color: var(--muted); font-weight: 600; }
+  .detail-grid .dd { word-break: break-all; }
+  .formula-box { background: #f8fafc; border: 1px solid var(--border); border-radius: 6px; padding: 7px 9px; font-family: Consolas, monospace; font-size: 12px; }
+  textarea { width: 100%; min-height: 62px; padding: 7px; border: 1px solid var(--border); border-radius: 6px; font-size: 12.5px; resize: vertical; }
+  .collab-row { display: flex; gap: 6px; align-items: center; flex-wrap: wrap; background: #f8fafc; border: 1px solid var(--border); border-radius: 6px; padding: 7px; }
+  .collab-row select, .collab-row input { padding: 5px 8px; border: 1px solid var(--border); border-radius: 5px; font-size: 12px; }
+  .svg-box { margin-top: 10px; border: 1px solid var(--border); border-radius: 8px; padding: 8px; background: #f8fafc; }
+  .geom-box { margin-top: 8px; background: #f8fafc; border: 1px solid var(--border); border-radius: 6px; padding: 8px; font-size: 11.5px; }
+  .empty { padding: 36px; text-align: center; color: var(--muted); font-size: 13px; }
+  .modal-bg { position: fixed; inset: 0; background: rgba(15,23,42,0.5); display: none; align-items: center; justify-content: center; z-index: 99; }
+  .modal-bg.open { display: flex; }
+  .modal { background: #fff; border-radius: 12px; width: 650px; max-width: 94vw; max-height: 88vh; overflow-y: auto; padding: 18px 22px; box-shadow: 0 20px 50px rgba(0,0,0,0.25); }
+  .modal h3 { margin: 0 0 10px; font-size: 15px; color: var(--primary); }
+  .modal-hdr { display: flex; align-items: center; justify-content: space-between; margin-bottom: 12px; border-bottom: 1px solid var(--border); padding-bottom: 10px; }
+  .modal-tabs { display: flex; gap: 6px; margin-bottom: 14px; border-bottom: 1px solid var(--border); padding-bottom: 8px; }
+  .modal-tab { padding: 7px 14px; border-radius: 8px; border: 1px solid var(--border); background: #f8fafc; color: #475569; font-size: 12.5px; font-weight: 700; cursor: pointer; }
+  .modal-tab.active { background: var(--primary); color: #fff; border-color: var(--primary); }
+  .info-box { padding: 10px 12px; border-radius: 8px; font-size: 12.5px; line-height: 1.5; margin-bottom: 12px; }
+  .info-box.ok { background: #ecfdf5; border: 1px solid #a7f3d0; color: #065f46; }
+  .info-box.blue { background: #eff6ff; border: 1px solid #bfdbfe; color: #1e40af; }
+  .info-box.warn { background: #fffbeb; border: 1px solid #fde68a; color: #92400e; }
+  .form-row { margin-bottom: 11px; }
+  .form-row label { display: block; font-size: 12.5px; font-weight: 700; color: #334155; margin-bottom: 4px; }
+  .form-row input, .form-row select { width: 100%; padding: 7px 10px; border: 1px solid var(--border); border-radius: 6px; font-size: 12.5px; }
+  .hint { font-size: 11.5px; color: var(--muted); margin-top: 4px; line-height: 1.4; }
+  .tpl-row { display: flex; gap: 6px; flex-wrap: wrap; margin-bottom: 10px; }
+  .tpl-btn { padding: 5px 10px; border-radius: 16px; border: 1px solid #cbd5e1; background: #f8fafc; font-size: 11.5px; font-weight: 600; color: #334155; cursor: pointer; }
+  .tpl-btn:hover { background: #e0f2fe; border-color: #38bdf8; color: #0369a1; }
+  .pack-item { display: flex; align-items: flex-start; justify-content: space-between; gap: 8px; padding: 8px 10px; border: 1px solid var(--border); border-radius: 8px; background: #fafbfd; margin-bottom: 6px; font-size: 12px; }
+  .welcome-card { max-width: 560px; margin: 12px auto; }
+  .welcome-card h2 { margin: 0 0 6px; font-size: 17px; color: var(--primary); }
+  .step-card { display: flex; gap: 12px; align-items: flex-start; padding: 11px 13px; border: 1px solid var(--border); border-radius: 10px; background: #f8fafc; margin-bottom: 9px; }
+  .step-num { width: 26px; height: 26px; border-radius: 50%; background: var(--primary); color: #fff; font-weight: 700; font-size: 13px; display: flex; align-items: center; justify-content: center; flex-shrink: 0; }
+  .step-body b { font-size: 13px; color: #1e293b; }
+  .step-body p { margin: 3px 0 0; font-size: 12px; color: #475569; line-height: 1.45; }
+  .faq-item { border: 1px solid var(--border); border-radius: 8px; padding: 9px 12px; margin-bottom: 8px; background: #fafbfd; font-size: 12.5px; line-height: 1.5; }
+  .faq-item b { color: var(--primary); display: block; margin-bottom: 3px; }
+  .btn-danger-sm { padding: 3px 8px; font-size: 11px; border-radius: 5px; border: 1px solid #fca5a5; background: #fef2f2; color: #b91c1c; cursor: pointer; font-weight: 600; }
+  .btn-danger-sm:hover { background: #fee2e2; }
+  details.adv-box { border: 1px dashed var(--border); border-radius: 6px; padding: 7px 10px; margin-bottom: 10px; font-size: 12px; }
+  details.adv-box summary { cursor: pointer; color: var(--muted); font-weight: 600; }
+</style>
+</head>
+<body>
+
+<div class="update-banner" id="updateBanner">
+  <div id="updateText">🔔 새 버전이 확인되었습니다!</div>
+  <div style="display:flex;gap:6px;align-items:center;">
+    <button class="btn btn-ghost" id="btnOpenRelease" onclick="openReleasePage()">🌐 Git에서 보기</button>
+    <button class="btn btn-green" id="btnApplyUpdate" onclick="applyAutoUpdate()">⚡ 지금 자동 업데이트</button>
+    <button class="btn btn-ghost" style="padding:4px 8px;" onclick="document.getElementById('updateBanner').classList.remove('show')">✕</button>
+  </div>
+</div>
+
+<header>
+  <div>
+    <h1>수량산출서 자동검토 워크벤치 <span id="verTag" style="font-size:12px;opacity:.85;">v2.1</span></h1>
+    <div class="sub">엑셀·CAD 수량 자동검토 · 도면 오류위치 표시 · 수정지시서/공유리포트 자동 생성</div>
+  </div>
+  <div class="hdr-right">
+    <input class="user-input" id="reviewerName" placeholder="👤 내 이름(선택)" onchange="saveReviewerName()" title="팀 협업 시 수정자/담당자로 기록될 본인 이름 (혼자 쓸 땐 비워두셔도 됩니다)" />
+    <span class="env-pill" id="envOda">CAD</span>
+    <span class="env-pill" id="envExcel">Excel</span>
+    <span class="env-pill" id="envAi">AI</span>
+    <span class="env-pill" id="statusPill">준비 완료</span>
+    <button class="btn btn-ghost" onclick="openHelp()">❓ 사용법</button>
+    <button class="btn btn-ghost" onclick="openSettings()">⚙️ 설정</button>
+  </div>
+</header>
+
+<div class="toolbar">
+  <label>빠른 선택:
+    <select id="presetSelect" onchange="onPresetChange()"><option value="">-- 샘플/폴더 --</option></select>
+  </label>
+  <label>폴더:
+    <input type="text" id="projectDir" placeholder="프로젝트 폴더 경로 또는 [찾아보기]/[ZIP 업로드]" />
+  </label>
+  <button class="btn btn-outline" id="browseBtn" onclick="pickFolder()">📂 찾아보기</button>
+  <label class="btn btn-outline" style="margin:0;cursor:pointer;" title="프로젝트 폴더를 ZIP으로 압축해 업로드 검토">
+    📦 ZIP 검토
+    <input type="file" id="zipUpload" accept=".zip" style="display:none" onchange="runZipUpload(this)" />
+  </label>
+  <div class="pack-group" id="packCheckboxes"></div>
+  <label><input type="checkbox" id="includeCad" checked /> CAD</label>
+  <label><input type="checkbox" id="printAreaOnly" checked /> 인쇄영역한정</label>
+  <button class="btn btn-primary" id="runBtn" onclick="runReview()">▶ 검토 실행</button>
+</div>
+
+<div class="kpi-bar">
+  <div class="kpi"><div class="k-lbl">엑셀 / CAD</div><div class="k-val"><span id="kExcel">0</span> / <span id="kCad">0</span></div></div>
+  <div class="kpi err"><div class="k-lbl">🔴 확정오류</div><div class="k-val" id="kErr">0</div></div>
+  <div class="kpi warn"><div class="k-lbl">🟡 검토필요</div><div class="k-val" id="kWarn">0</div></div>
+  <div class="kpi ok"><div class="k-lbl">✅ 채택 / 반영완료</div><div class="k-val"><span id="kAcc">0</span> / <span id="kDone">0</span></div></div>
+  <div class="kpi-actions">
+    <select id="historySelect" onchange="loadHistory(this.value)" style="padding:5px 7px;border:1px solid var(--border);border-radius:6px;font-size:12px;">
+      <option value="">🕒 검토 이력</option>
+    </select>
+    <button class="btn btn-teal" onclick="exportHtmlReport()" title="팀원 PC에 설치 없이 더블클릭으로 열어보는 단일 HTML 리포트(CAD 도면 하이라이트 포함)">🌐 공유 리포트(.html)</button>
+    <button class="btn btn-green" onclick="exportOrder()">📥 수정지시서(.xlsx)</button>
+    <button class="btn btn-outline" onclick="exportAnnotated()">📥 검토표시본</button>
+    <button class="btn btn-outline" id="openOutBtn" onclick="openOutputFolder()" title="저장된 수정지시서·공유리포트·검토표시본 폴더 열기">📂 결과폴더</button>
+  </div>
+</div>
+
+<div class="tabs">
+  <div class="tab active" id="tabIssues" onclick="switchTab('issues')">검토 이슈 목록 & 팀 검수</div>
+  <div class="tab" id="tabCad" onclick="switchTab('cad')">CAD 재료표 KS 검산 (<span id="cadTblCnt">0</span>)</div>
+  <div class="collab-bar">
+    <button class="btn btn-outline" style="padding:4px 9px;font-size:11.5px;" onclick="copyCollabLink()" title="서버모드 실행 중일 때 같은 사내망 팀원에게 공유할 실시간 협업 주소 복사">🔗 협업 링크 복사</button>
+    <button class="btn btn-outline" style="padding:4px 9px;font-size:11.5px;" onclick="syncSharedRun()" title="팀원이 수정한 최신 상태·메모 불러오기">🔄 동기화</button>
+    <button class="btn btn-outline" style="padding:4px 9px;font-size:11.5px;" onclick="exportQtoJson()" title="내 검수 상태·코멘트를 .qto.json 파일로 저장해 팀원에게 전달">💾 검수저장</button>
+    <label class="btn btn-outline" style="padding:4px 9px;font-size:11.5px;margin:0;cursor:pointer;" title="팀원의 .qto.json 파일을 현재 검토 결과에 병합(또는 새 불러오기)">
+      🔀 팀원파일 병합
+      <input type="file" id="mergeJsonInput" accept=".json,.qto.json" style="display:none" onchange="mergeQtoJson(this)" />
+    </label>
+  </div>
+</div>
+
+<div class="main">
+  <div class="pane-left" id="paneLeft">
+    <div class="filter-bar">
+      <select id="fSev" onchange="renderIssueList()">
+        <option value="">전체 등급</option>
+        <option value="확정오류">🔴 확정오류</option>
+        <option value="검토필요">🟡 검토필요</option>
+        <option value="참고알림">🔵 참고알림</option>
+      </select>
+      <select id="fSt" onchange="renderIssueList()">
+        <option value="">전체 상태</option>
+        <option value="검토중">검토중</option>
+        <option value="수정요청">수정요청</option>
+        <option value="반영완료">반영완료</option>
+        <option value="제외">제외</option>
+      </select>
+      <select id="fSrc" onchange="renderIssueList()">
+        <option value="">전체 영역</option>
+        <option value="EXCEL">EXCEL</option>
+        <option value="CAD">CAD</option>
+        <option value="CAD-EXCEL">CAD-EXCEL</option>
+        <option value="CROSS-FILE">CROSS-FILE</option>
+        <option value="RULE-PACK">RULE-PACK</option>
+      </select>
+      <input type="text" id="fSearch" placeholder="파일·시트·유형·담당자·메모 검색..." oninput="renderIssueList()" style="flex:1" />
+    </div>
+    <div class="list-wrap">
+      <table>
+        <thead>
+          <tr>
+            <th style="width:30px">채택</th>
+            <th style="width:68px">등급</th>
+            <th style="width:66px">상태</th>
+            <th style="width:104px">유형</th>
+            <th>파일 / 시트 / 위치</th>
+            <th style="width:88px">기존 → 적정</th>
+          </tr>
+        </thead>
+        <tbody id="issueTbody">
+          <tr><td colspan="6" class="empty">폴더 선택([찾아보기]) 또는 [ZIP 검토] 후 [검토 실행]을 눌러주세요.</td></tr>
+        </tbody>
+      </table>
+    </div>
+  </div>
+
+  <div class="pane-right" id="paneRight">
+    <div class="welcome-card">
+      <h2>👋 처음 사용하시나요? 딱 3단계면 끝납니다</h2>
+      <div class="info-box ok" style="margin-bottom:12px;">
+        <b>별도 설정(AI·규칙·업데이트)을 전혀 만지지 않아도 바로 실행됩니다!</b><br/>
+        원본 엑셀·CAD 도면 파일은 읽기 전용으로만 열람하며 절대 수정하지 않습니다.
+      </div>
+      <div class="step-card">
+        <div class="step-num">1</div>
+        <div class="step-body">
+          <b>검토할 폴더 선택</b>
+          <p>왼쪽 위 <b>[📂 찾아보기]</b> 버튼을 눌러 엑셀 수량산출서와 CAD 도면이 들어 있는 폴더를 고르세요.<br/>
+          (이미 압축된 파일이라면 <b>[📦 ZIP 검토]</b>로 바로 올릴 수 있습니다.)</p>
+        </div>
+      </div>
+      <div class="step-card">
+        <div class="step-num">2</div>
+        <div class="step-body">
+          <b>[▶ 검토 실행] 클릭</b>
+          <p>파란색 <b>[▶ 검토 실행]</b> 버튼을 누르면 엑셀 수식·숨김행 합산·규격 모순·CAD 철근/형강 KS 단위중량까지 자동으로 검토합니다.</p>
+        </div>
+      </div>
+      <div class="step-card">
+        <div class="step-num">3</div>
+        <div class="step-body">
+          <b>오류 확인 후 결과 파일 저장</b>
+          <p>좌측 목록에서 항목을 클릭해 근거와 도면 위치를 확인하고, 불필요한 항목은 체크를 해제한 뒤 상단 <b>[📥 수정지시서(.xlsx)]</b> 또는 <b>[🌐 공유 리포트(.html)]</b>로 저장하세요.</p>
+        </div>
+      </div>
+      <div style="text-align:right;margin-top:8px;">
+        <button class="btn btn-outline" onclick="openHelp()">📖 버튼별 상세 사용법 보기</button>
+      </div>
+    </div>
+  </div>
+
+  <div class="pane-full" id="paneCad">
+    <div id="cadPreviewDrawer" style="display:none;margin-bottom:10px;"></div>
+    <table>
+      <thead>
+        <tr>
+          <th>도면 파일</th><th>도면명</th><th>구분</th><th>규격/직경</th>
+          <th>총길이(m)</th><th>CAD 단위중량</th><th>KS 표준</th><th>CAD 중량</th><th>KS 적정중량</th><th>판정</th><th>보기</th>
+        </tr>
+      </thead>
+      <tbody id="cadTbody"></tbody>
+    </table>
+  </div>
+</div>
+
+<!-- Help Modal (Plain-Korean Quick Start & FAQ) -->
+<div class="modal-bg" id="helpModal" onclick="if(event.target===this) closeHelp()">
+  <div class="modal">
+    <div class="modal-hdr">
+      <h3 style="margin:0;">❓ 수량산출서 자동검토 프로그램 사용법</h3>
+      <button class="btn btn-outline" style="padding:3px 9px;" onclick="closeHelp()">닫기</button>
+    </div>
+
+    <div class="info-box ok">
+      <b>가장 빠른 시작:</b> 상단 <b>[📂 찾아보기]</b>로 프로젝트 폴더 선택 → <b>[▶ 검토 실행]</b> 클릭 → <b>[📥 수정지시서(.xlsx)]</b> 저장!
+    </div>
+
+    <h3 style="font-size:13.5px;margin-top:12px;">📁 결과 저장 버튼은 어떤 차이가 있나요?</h3>
+    <div class="faq-item">
+      <b>🌐 공유 리포트(.html) — 팀원·설계사에게 가장 편하게 공유</b>
+      파일 1개만 메신저/메일로 보내면 받는 사람 PC에 프로그램이 없어도 더블클릭만으로 오류 목록과 CAD 도면 빨간색 강조 위치를 그대로 볼 수 있습니다.
+    </div>
+    <div class="faq-item">
+      <b>📥 수정지시서(.xlsx) — 공식 제출·인쇄용 엑셀</b>
+      좌측에서 <b>체크(채택)</b>된 항목만 모아 A4 인쇄용 검토의견서 엑셀로 만들어 줍니다.
+    </div>
+    <div class="faq-item">
+      <b>📥 검토표시본 — 원본 엑셀에 색칠 + 메모 자동 표시</b>
+      원본 엑셀의 서식·그림(WMF)을 100% 보존한 복사본을 만들고 문제 셀에 색상과 검토 메모를 달아줍니다. (PC에 Microsoft Excel이 설치되어 있어야 합니다.)
+    </div>
+
+    <h3 style="font-size:13.5px;margin-top:12px;">💡 자주 묻는 질문</h3>
+    <div class="faq-item">
+      <b>Q. 설정에서 AI나 체크 규칙을 입력하지 않으면 실행이 안 되나요?</b>
+      아니요! <b>전혀 설정하지 않아도 100% 정상 작동</b>합니다. KS 철근·형강 단위중량, 전력구·교량 기본 기준, 엑셀 수식·CAD 교차검토가 모두 기본 내장되어 있습니다.
+    </div>
+    <div class="faq-item">
+      <b>Q. 원본 엑셀이나 CAD 도면 파일이 바뀔 위험은 없나요?</b>
+      없습니다. 모든 원본 파일은 읽기 전용으로만 분석하며, 결과물은 항상 별도의 <code>output</code> 폴더에 새로 저장됩니다.
+    </div>
+    <div class="faq-item">
+      <b>Q. 새 버전 업데이트는 어떻게 받나요?</b>
+      따로 설정하실 필요가 없습니다. 프로그램을 <b>실행할 때 처음 1회</b> 자동으로 최신 버전을 확인해 반영합니다.
+    </div>
+    <div class="faq-item">
+      <b>Q. 상단 [CAD] · [인쇄영역한정] 체크박스는 뭔가요?</b>
+      <b>CAD</b>를 끄면 도면 분석을 건너뛰고 엑셀만 초고속으로 검토합니다. <b>인쇄영역한정</b>은 숨긴 시트·숨긴 행·인쇄영역 바깥의 임시 메모를 오탐에서 제외하는 옵션이므로 평소엔 켜두는 것을 권장합니다.
+    </div>
+  </div>
+</div>
+
+<!-- Friendly Settings Modal (AI Assistant + Custom Team Checklist — NO Git update settings!) -->
+<div class="modal-bg" id="settingsModal" onclick="if(event.target===this) closeSettings()">
+  <div class="modal">
+    <div class="modal-hdr">
+      <h3 style="margin:0;">⚙️ 선택 설정 (건드리지 않아도 기본 검토는 100% 작동합니다)</h3>
+      <button class="btn btn-outline" style="padding:3px 9px;" onclick="closeSettings()">닫기</button>
+    </div>
+
+    <div class="modal-tabs">
+      <button class="modal-tab active" id="stabAi" onclick="switchSettingsTab('ai')">🤖 AI 문구 다듬기 (선택)</button>
+      <button class="modal-tab" id="stabRules" onclick="switchSettingsTab('rules')">📋 우리 팀 맞춤 체크 규칙 (선택)</button>
+    </div>
+
+    <!-- Tab 1: Friendly AI Settings -->
+    <div id="settingsPaneAi">
+      <div class="info-box ok">
+        <b>💡 AI는 완전히 선택 기능입니다!</b><br/>
+        <b>'사용 안 함'</b> 그대로 두어도 모든 엑셀·CAD 수량 검토가 100% 정상 작동합니다.<br/>
+        AI를 켜면 상세 화면의 <b>[✨ AI 문구 다듬기]</b> 버튼으로 수정지시 문구를 더 매끄럽게 다듬어 줍니다.
+      </div>
+
+      <div class="form-row">
+        <label>1. AI 사용 방식 선택</label>
+        <select id="aiProvider" onchange="onAiProviderChange(true)">
+          <option value="disabled">사용 안 함 (기본 · 완전 오프라인, 설정 필요 없음)</option>
+          <option value="gemini">Google Gemini (추천 · 무료 API 키 발급 가능)</option>
+          <option value="openai">OpenAI (ChatGPT API 키 보유 시)</option>
+          <option value="ollama">사내 로컬 Ollama (PC 내부 실행 · 외부 전송 없음)</option>
+        </select>
+      </div>
+
+      <div id="aiOffNotice" class="info-box blue" style="margin-bottom:10px;">
+        ✅ 현재 <b>AI 사용 안 함(오프라인)</b> 모드입니다. 아래 입력 없이 바로 사용하시면 됩니다.
+      </div>
+
+      <div id="aiConfigFields" style="display:none;">
+        <div class="form-row" id="aiKeyRow">
+          <label id="aiKeyLabel">2. API Key 붙여넣기</label>
+          <input type="password" id="aiKey" placeholder="발급받은 API Key를 붙여넣으세요" />
+          <div class="hint" id="aiKeyHint"></div>
+        </div>
+
+        <div class="form-row" id="aiOllamaUrlRow" style="display:none;">
+          <label>2. Ollama 서버 주소</label>
+          <input type="text" id="aiOllamaUrl" placeholder="http://127.0.0.1:11434" />
+          <div class="hint">보통 기본값(<code>http://127.0.0.1:11434</code>) 그대로 두시면 됩니다.</div>
+        </div>
+
+        <div class="form-row">
+          <label>3. 사용할 모델 (모르시면 기본값 그대로 두세요!)</label>
+          <select id="aiModelPreset" onchange="onAiModelPresetChange()"></select>
+          <input type="text" id="aiModelCustom" placeholder="직접 입력할 모델명 (예: gemini-2.5-flash)" style="display:none;margin-top:6px;" />
+          <div class="hint">※ 모델명을 따로 입력하지 않아도 <b>추천 기본 모델이 자동 선택</b>되어 정상 실행됩니다.</div>
+        </div>
+
+        <details class="adv-box" id="aiAdvancedBox" style="display:none;">
+          <summary>고급 설정 (사내 프록시·호환 API 서버를 쓸 때만 입력)</summary>
+          <div style="margin-top:8px;">
+            <input type="text" id="aiBaseUrl" placeholder="비워두면 공식 기본 주소 사용 (예: https://api.openai.com/v1)" />
+          </div>
+        </details>
+      </div>
+
+      <div id="aiTestResult" style="display:none;margin-bottom:10px;"></div>
+
+      <div style="display:flex;gap:8px;justify-content:flex-end;">
+        <button class="btn btn-outline" id="btnAiTest" onclick="testAiConnectionUI()" style="display:none;">🔌 연결 테스트</button>
+        <button class="btn btn-primary" onclick="saveAiSettingsUI()">💾 AI 설정 저장</button>
+      </div>
+    </div>
+
+    <!-- Tab 2: Friendly Custom Team Checklist (Zero JSON, Zero English ID!) -->
+    <div id="settingsPaneRules" style="display:none;">
+      <div class="info-box blue">
+        <b>💡 기본 검토 기준(KS 철근·형강, 전력구, 교량)은 이미 프로그램에 들어 있습니다.</b><br/>
+        "우리 현장에서 <b>A 공종</b>이 나오면 <b>B 항목</b>이 빠지지 않았는지 체크해줘" 같은 규칙을 한국어로 간단히 추가할 때만 사용하세요. (JSON 코드를 알 필요가 전혀 없습니다!)
+      </div>
+
+      <div style="font-size:12.5px;font-weight:700;color:#334155;margin-bottom:6px;">📌 현재 등록된 체크 규칙</div>
+      <div id="packListHost" style="max-height:170px;overflow-y:auto;margin-bottom:14px;"></div>
+
+      <hr style="border:none;border-top:1px solid var(--border);margin:12px 0;" />
+      <div style="font-size:13px;font-weight:700;color:var(--primary);margin-bottom:6px;">➕ 새 누락 체크 규칙 추가하기</div>
+      <div class="hint" style="margin-bottom:8px;">처음이라면 아래 <b>예시 버튼</b>을 한 번 눌러보세요. 입력 칸이 자동으로 채워집니다!</div>
+      <div class="tpl-row">
+        <button type="button" class="tpl-btn" onclick="applyPackTemplate('retaining')">🧱 옹벽·암거 예시</button>
+        <button type="button" class="tpl-btn" onclick="applyPackTemplate('tunnel')">🚇 터널(NATM) 예시</button>
+        <button type="button" class="tpl-btn" onclick="applyPackTemplate('road')">🛣️ 도로·포장 예시</button>
+        <button type="button" class="tpl-btn" onclick="applyPackTemplate('pile')">🏗️ 말뚝·기초 예시</button>
+      </div>
+
+      <div class="form-row">
+        <label>① 규칙 이름 (알아보기 쉬운 한국어 이름)</label>
+        <input type="text" id="newPackName" placeholder="예: 옹벽 누락 체크" oninput="updatePackPreview()" />
+      </div>
+      <div class="form-row">
+        <label>② 산출서에 이 단어가 들어 있으면 (여러 개는 쉼표로 구분)</label>
+        <input type="text" id="newPackTrigger" placeholder="예: 옹벽, 역T형, L형옹벽" oninput="updatePackPreview()" />
+      </div>
+      <div class="form-row">
+        <label>③ 아래 항목들이 빠져 있는지 자동으로 확인 (쉼표로 구분)</label>
+        <input type="text" id="newPackExpected" placeholder="예: 배수공, 유공관, 필터재, 신축이음" oninput="updatePackPreview()" />
+      </div>
+
+      <div id="packPreviewBox" class="info-box warn" style="font-size:12px;">
+        👉 위 3칸을 입력하거나 예시 버튼을 누르면 규칙 동작 방식이 여기에 표시됩니다.
+      </div>
+
+      <div style="display:flex;gap:8px;justify-content:flex-end;">
+        <button class="btn btn-outline" onclick="closeSettings()">닫기</button>
+        <button class="btn btn-green" onclick="saveNewPackUI()">➕ 체크 규칙 추가하기</button>
+      </div>
+    </div>
+  </div>
+</div>
+
+<script>
+let SESSION_ID = sessionStorage.getItem('qto_sid');
+if (!SESSION_ID) {
+  SESSION_ID = 's_' + Math.random().toString(36).slice(2) + Date.now().toString(36);
+  sessionStorage.setItem('qto_sid', SESSION_ID);
+}
+
+let REPORT = null;
+let SELECTED_ID = null;
+let HEALTH = {};
+let UPDATE_INFO = null;
+let ACTIVE_RUN_ID = null;
+
+function apiFetch(url, opts = {}) {
+  opts.headers = Object.assign({'X-Session-Id': SESSION_ID}, opts.headers || {});
+  return fetch(url, opts);
+}
+
+function esc(s) {
+  return String(s ?? '').replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;').replace(/"/g,'&quot;');
+}
+
+function getReviewerName() {
+  return (document.getElementById('reviewerName').value || '').trim() || '담당자';
+}
+
+function saveReviewerName() {
+  localStorage.setItem('qto_reviewer_name', document.getElementById('reviewerName').value.trim());
+}
+
+let PACKS_LIST = [];
+
+async function init() {
+  document.getElementById('reviewerName').value = localStorage.getItem('qto_reviewer_name') || '';
+
+  const [preRes, healthRes, histRes] = await Promise.all([
+    apiFetch('/api/presets'),
+    apiFetch('/api/health'),
+    apiFetch('/api/history'),
+  ]);
+  const pre = await preRes.json();
+  HEALTH = await healthRes.json();
+  const hist = await histRes.json();
+
+  document.getElementById('verTag').textContent = 'v' + (HEALTH.version || '2.1.0');
+
+  const odaEl = document.getElementById('envOda');
+  odaEl.textContent = HEALTH.oda_available ? 'CAD: ODA OK' : 'CAD: ODA 미설치';
+  odaEl.className = 'env-pill ' + (HEALTH.oda_available ? 'ok' : 'warn');
+  const exEl = document.getElementById('envExcel');
+  exEl.textContent = HEALTH.excel_com_available ? 'Excel: OK' : 'Excel: 미설치';
+  exEl.className = 'env-pill ' + (HEALTH.excel_com_available ? 'ok' : 'warn');
+  updateAiBadge(HEALTH.ai);
+
+  if (!HEALTH.is_local_client) {
+    document.getElementById('browseBtn').style.display = 'none';
+    document.getElementById('openOutBtn').style.display = 'none';
+  }
+
+  const sel = document.getElementById('presetSelect');
+  sel.innerHTML = '<option value="">-- 샘플/폴더 --</option>';
+  pre.projects.forEach(p => {
+    const opt = document.createElement('option');
+    opt.value = p.path; opt.textContent = p.name;
+    sel.appendChild(opt);
+  });
+  if (pre.projects.length > 0 && !document.getElementById('projectDir').value) {
+    sel.value = pre.projects[0].path;
+    document.getElementById('projectDir').value = pre.projects[0].path;
+  }
+
+  PACKS_LIST = pre.packs || [];
+  renderPackCheckboxes(PACKS_LIST);
+  refreshHistoryDropdown(hist.runs || []);
+
+  // Auto-load shared collaboration run if URL has ?run=<id>
+  const urlParams = new URLSearchParams(window.location.search);
+  const sharedRun = urlParams.get('run');
+  if (sharedRun && /^\d+$/.test(sharedRun)) {
+    await loadHistory(sharedRun);
+    document.getElementById('statusPill').textContent = `협업 링크 #${sharedRun} 연결됨`;
+  }
+
+  // Show startup-once Git auto-update result (checked strictly 1 time on launch)
+  showStartupUpdateBanner(HEALTH.startup_update);
+}
+
+function showStartupUpdateBanner(info) {
+  if (!info) return;
+  UPDATE_INFO = info;
+  const banner = document.getElementById('updateBanner');
+  if (info.updated) {
+    banner.style.background = 'linear-gradient(90deg, #15803d, #0f766e)';
+    document.getElementById('updateText').textContent = `✅ ${info.message || ('최신 버전 v' + info.current_version + '이 자동 반영되었습니다!')}`;
+    document.getElementById('btnApplyUpdate').style.display = 'none';
+    document.getElementById('btnOpenRelease').style.display = 'none';
+    banner.classList.add('show');
+  } else if (info.update_available) {
+    const notes = info.notes ? ` — ${info.notes.split('\n')[0].slice(0, 70)}` : '';
+    document.getElementById('updateText').textContent = `🔔 Git에 최신 버전 v${info.latest_version}이 올라와 있습니다! (현재 v${info.current_version})${notes}`;
+    document.getElementById('btnApplyUpdate').style.display = info.download_url ? 'inline-block' : 'none';
+    document.getElementById('btnOpenRelease').style.display = info.release_url ? 'inline-block' : 'none';
+    banner.classList.add('show');
+  }
+}
+
+function openHelp() { document.getElementById('helpModal').classList.add('open'); }
+function closeHelp() { document.getElementById('helpModal').classList.remove('open'); }
+
+function refreshHistoryDropdown(runs) {
+  const hsel = document.getElementById('historySelect');
+  hsel.innerHTML = '<option value="">🕒 검토 이력</option>';
+  runs.forEach(r => {
+    const opt = document.createElement('option');
+    opt.value = r.id;
+    opt.textContent = `#${r.id} [${r.date}] ${r.project_name} (${r.issue_count}건)`;
+    hsel.appendChild(opt);
+  });
+}
+
+async function openReleasePage() {
+  if (UPDATE_INFO && UPDATE_INFO.release_url) {
+    if (HEALTH.is_local_client) {
+      await apiFetch('/api/open_external', {
+        method: 'POST', headers: {'Content-Type': 'application/json'},
+        body: JSON.stringify({url: UPDATE_INFO.release_url})
+      });
+    } else {
+      window.open(UPDATE_INFO.release_url, '_blank');
+    }
+  }
+}
+
+async function openOutputFolder() {
+  await apiFetch('/api/open_external', {
+    method: 'POST', headers: {'Content-Type': 'application/json'},
+    body: JSON.stringify({open_output_dir: true})
+  });
+}
+
+async function applyAutoUpdate() {
+  if (!UPDATE_INFO || !UPDATE_INFO.download_url) return openReleasePage();
+  if (!confirm(`v${UPDATE_INFO.latest_version}으로 자동 업데이트할까요?\n(캐시·출력물·AI 설정·커스텀 룰팩은 그대로 보존됩니다)`)) return;
+  document.getElementById('statusPill').textContent = '새 버전 다운로드 및 반영 중...';
+  const res = await apiFetch('/api/update_apply', {
+    method: 'POST', headers: {'Content-Type': 'application/json'},
+    body: JSON.stringify({download_url: UPDATE_INFO.download_url})
+  });
+  const data = await res.json();
+  if (!res.ok) return alert('업데이트 실패: ' + (data.error || ''));
+  alert(data.message);
+  document.getElementById('updateBanner').classList.remove('show');
+  document.getElementById('statusPill').textContent = '업데이트 완료 (재시작 필요)';
+}
+
+function updateAiBadge(ai) {
+  const el = document.getElementById('envAi');
+  if (ai && ai.configured) {
+    el.textContent = `AI: ${ai.provider}`;
+    el.className = 'env-pill ok';
+  } else {
+    el.textContent = 'AI: 오프라인';
+    el.className = 'env-pill';
+  }
+}
+
+function renderPackCheckboxes(packs) {
+  const box = document.getElementById('packCheckboxes');
+  const nonCommon = packs.filter(p => p.pack_id !== 'common_ks');
+  box.innerHTML = nonCommon.map(p =>
+    `<label><input type="checkbox" class="pack-cb" value="${esc(p.pack_id)}" checked /> ${esc(p.pack_name.replace(' 기준 팩','').replace(' 수량산출',''))}</label>`
+  ).join('');
+}
+
+function getSelectedPacks() {
+  const packs = ['common_ks'];
+  document.querySelectorAll('.pack-cb:checked').forEach(cb => packs.push(cb.value));
+  return packs;
+}
+
+function onPresetChange() {
+  const v = document.getElementById('presetSelect').value;
+  if (v) document.getElementById('projectDir').value = v;
+}
+
+async function pickFolder() {
+  document.getElementById('statusPill').textContent = '폴더 선택 창 대기 중...';
+  try {
+    const res = await apiFetch('/api/pick_folder', {method: 'POST'});
+    const data = await res.json();
+    if (data.path) {
+      document.getElementById('projectDir').value = data.path;
+      document.getElementById('statusPill').textContent = '폴더 선택됨';
+    } else {
+      document.getElementById('statusPill').textContent = '취소됨';
+    }
+  } catch (e) {
+    document.getElementById('statusPill').textContent = '폴더 선택 불가';
+  }
+}
+
+async function runZipUpload(inputEl) {
+  const file = inputEl.files && inputEl.files[0];
+  if (!file) return;
+  const btn = document.getElementById('runBtn');
+  btn.disabled = true;
+  document.getElementById('statusPill').textContent = `ZIP 분석 중... (${file.name})`;
+  try {
+    const buf = await file.arrayBuffer();
+    const qs = new URLSearchParams({
+      filename: file.name,
+      packs: getSelectedPacks().join(','),
+      include_cad: document.getElementById('includeCad').checked ? '1' : '0',
+      print_area_only: document.getElementById('printAreaOnly').checked ? '1' : '0',
+    });
+    const res = await apiFetch('/api/upload_zip?' + qs.toString(), {
+      method: 'POST', headers: {'Content-Type': 'application/zip'}, body: buf,
+    });
+    const data = await res.json();
+    if (!res.ok) throw new Error(data.error || 'ZIP 검토 실패');
+    applyReport(data);
+  } catch (e) {
+    alert('오류: ' + e.message);
+    document.getElementById('statusPill').textContent = '오류 발생';
+  } finally {
+    btn.disabled = false;
+    inputEl.value = '';
+  }
+}
+
+function switchTab(t) {
+  document.getElementById('tabIssues').classList.toggle('active', t === 'issues');
+  document.getElementById('tabCad').classList.toggle('active', t === 'cad');
+  document.getElementById('paneLeft').style.display = t === 'issues' ? 'flex' : 'none';
+  document.getElementById('paneRight').style.display = t === 'issues' ? 'block' : 'none';
+  document.getElementById('paneCad').style.display = t === 'cad' ? 'block' : 'none';
+}
+
+function applyReport(data) {
+  REPORT = data;
+  ACTIVE_RUN_ID = (REPORT.stats && REPORT.stats.run_id) ? REPORT.stats.run_id : null;
+  if (!SELECTED_ID || !REPORT.issues.some(x => x.issue_id === SELECTED_ID)) {
+    SELECTED_ID = REPORT.issues.length ? REPORT.issues[0].issue_id : null;
+  }
+  updateKPIs();
+  renderIssueList();
+  renderCadTables();
+  renderDetail();
+  document.getElementById('statusPill').textContent = `완료 (${REPORT.stats.elapsed_sec || 0}초, ${REPORT.issues.length}건)`;
+}
+
+async function runReview() {
+  const pdir = document.getElementById('projectDir').value.trim();
+  if (!pdir) return alert('폴더 경로를 입력하거나 [찾아보기]/[ZIP 검토]를 이용하세요.');
+  const btn = document.getElementById('runBtn');
+  btn.disabled = true;
+  document.getElementById('statusPill').textContent = '검토 실행 중... (엑셀·CAD 분석 중)';
+  try {
+    const res = await apiFetch('/api/run', {
+      method: 'POST', headers: {'Content-Type': 'application/json'},
+      body: JSON.stringify({
+        project_dir: pdir,
+        rule_packs: getSelectedPacks(),
+        include_cad: document.getElementById('includeCad').checked,
+        print_area_only: document.getElementById('printAreaOnly').checked
+      })
+    });
+    const data = await res.json();
+    if (!res.ok) throw new Error(data.error || '실행 실패');
+    applyReport(data);
+    const hRes = await apiFetch('/api/history');
+    refreshHistoryDropdown((await hRes.json()).runs || []);
+  } catch (e) {
+    alert('오류: ' + e.message);
+    document.getElementById('statusPill').textContent = '오류 발생';
+  } finally {
+    btn.disabled = false;
+  }
+}
+
+async function loadHistory(runId) {
+  if (!runId) return;
+  document.getElementById('statusPill').textContent = '이력 불러오는 중...';
+  const res = await apiFetch('/api/history_load?id=' + encodeURIComponent(runId));
+  const data = await res.json();
+  if (!res.ok) return alert(data.error || '불러오기 실패');
+  applyReport(data);
+}
+
+async function syncSharedRun() {
+  if (!ACTIVE_RUN_ID) return alert('먼저 검토를 실행하거나 이력을 불러오세요.');
+  await loadHistory(String(ACTIVE_RUN_ID));
+  document.getElementById('statusPill').textContent = `공유 건 #${ACTIVE_RUN_ID} 최신 동기화 완료`;
+}
+
+function copyCollabLink() {
+  if (!ACTIVE_RUN_ID) return alert('먼저 검토를 실행하거나 이력을 불러오세요.');
+  const port = window.location.port || '8765';
+  const host = (window.location.hostname === '127.0.0.1' || window.location.hostname === 'localhost')
+    ? (HEALTH.lan_ip || '127.0.0.1')
+    : window.location.hostname;
+  const link = `http://${host}:${port}/?run=${ACTIVE_RUN_ID}`;
+  if (navigator.clipboard && navigator.clipboard.writeText) {
+    navigator.clipboard.writeText(link);
+  }
+  alert(
+    `팀원 실시간 협업 링크가 준비되었습니다:\n\n${link}\n\n` +
+    `※ [서버모드_실행.bat]으로 실행 중일 때 같은 사내망 팀원에게 이 주소를 보내면 설치 없이 바로 접속해 함께 검수할 수 있습니다.\n` +
+    `※ 개인 로컬 실행 중이라면 [🌐 공유 리포트(.html)] 또는 [💾 검수저장] 파일을 전달하세요.`
+  );
+}
+
+function updateKPIs() {
+  if (!REPORT) return;
+  document.getElementById('kExcel').textContent = REPORT.audited_excel_files.length;
+  document.getElementById('kCad').textContent = REPORT.audited_cad_files.length;
+  document.getElementById('kErr').textContent = REPORT.issues.filter(i => i.severity === '확정오류').length;
+  document.getElementById('kWarn').textContent = REPORT.issues.filter(i => i.severity === '검토필요').length;
+  document.getElementById('kAcc').textContent = REPORT.issues.filter(i => i.accepted).length;
+  document.getElementById('kDone').textContent = REPORT.issues.filter(i => i.status === '반영완료').length;
+  document.getElementById('cadTblCnt').textContent = REPORT.cad_material_tables.length;
+}
+
+function sevBadge(s) {
+  if (s === '확정오류') return '<span class="badge b-err">확정오류</span>';
+  if (s === '검토필요') return '<span class="badge b-warn">검토필요</span>';
+  return '<span class="badge b-info">참고알림</span>';
+}
+
+function statusBadge(st) {
+  if (st === '반영완료') return '<span class="badge b-ok">반영완료</span>';
+  if (st === '수정요청') return '<span class="badge b-err">수정요청</span>';
+  if (st === '제외') return '<span class="badge b-st">제외</span>';
+  return '<span class="badge b-st">검토중</span>';
+}
+
+function renderIssueList() {
+  const tbody = document.getElementById('issueTbody');
+  if (!REPORT) return;
+  const fSev = document.getElementById('fSev').value;
+  const fSt = document.getElementById('fSt').value;
+  const fSrc = document.getElementById('fSrc').value;
+  const q = document.getElementById('fSearch').value.trim().toLowerCase();
+
+  const filtered = REPORT.issues.filter(i => {
+    if (fSev && i.severity !== fSev) return false;
+    if (fSt && (i.status || '검토중') !== fSt) return false;
+    if (fSrc && i.source !== fSrc) return false;
+    if (q) {
+      const blob = `${i.file_name} ${i.sheet_or_drawing} ${i.location} ${i.category} ${i.item_name} ${i.detail} ${i.assignee||''} ${i.comment||''}`.toLowerCase();
+      if (!blob.includes(q)) return false;
+    }
+    return true;
+  });
+
+  if (!filtered.length) {
+    tbody.innerHTML = '<tr><td colspan="6" class="empty">조건에 맞는 이슈가 없습니다.</td></tr>';
+    return;
+  }
+  tbody.innerHTML = filtered.map(i => `
+    <tr class="issue-row ${i.issue_id === SELECTED_ID ? 'selected' : ''} ${i.accepted ? '' : 'rejected'}" onclick="selectIssue('${esc(i.issue_id)}')">
+      <td onclick="event.stopPropagation()">
+        <input type="checkbox" ${i.accepted ? 'checked' : ''} onchange="updateIssueField('${esc(i.issue_id)}', {accepted: this.checked})" />
+      </td>
+      <td>${sevBadge(i.severity)}</td>
+      <td>${statusBadge(i.status || '검토중')}${i.assignee ? `<div style="font-size:10px;color:#475569">${esc(i.assignee)}</div>` : ''}</td>
+      <td><b>${esc(i.category)}</b><div style="font-size:10px;color:#6b7280">${esc(i.source)}</div></td>
+      <td><div style="font-weight:600">${esc(i.file_name)}</div><div style="color:#475569">${esc(i.sheet_or_drawing)} ! <b>${esc(i.location)}</b></div></td>
+      <td style="font-size:11px;text-align:right">${esc(i.current_value)}<br/>→ <b>${esc(i.expected_value)}</b></td>
+    </tr>
+  `).join('');
+}
+
+function selectIssue(id) {
+  SELECTED_ID = id;
+  renderIssueList();
+  renderDetail();
+}
+
+async function updateIssueField(id, patch) {
+  const it = REPORT.issues.find(x => x.issue_id === id);
+  if (!it) return;
+  patch.issue_id = id;
+  patch.updated_by = getReviewerName();
+  const res = await apiFetch('/api/update_issue', {
+    method: 'POST', headers: {'Content-Type': 'application/json'},
+    body: JSON.stringify(patch)
+  });
+  const data = await res.json();
+  if (data.issue) {
+    Object.assign(it, data.issue);
+  } else {
+    Object.assign(it, patch);
+  }
+  updateKPIs();
+  renderIssueList();
+  if (SELECTED_ID === id) renderDetail();
+  document.getElementById('statusPill').textContent = '검수 내용 저장됨';
+}
+
+function saveDetailEdits(id) {
+  const statusVal = document.getElementById('stSelect').value;
+  updateIssueField(id, {
+    instruction: document.getElementById('instBox').value,
+    status: statusVal,
+    accepted: statusVal !== '제외',
+    assignee: document.getElementById('assigneeBox').value.trim(),
+    comment: document.getElementById('commentBox').value.trim(),
+  });
+}
+
+async function aiPolish(id) {
+  document.getElementById('statusPill').textContent = 'AI 문구 다듬기 요청 중...';
+  const res = await apiFetch('/api/ai_polish', {
+    method: 'POST', headers: {'Content-Type': 'application/json'},
+    body: JSON.stringify({issue_id: id})
+  });
+  const data = await res.json();
+  if (!res.ok) {
+    document.getElementById('statusPill').textContent = 'AI 설정 필요';
+    if (confirm((data.error || 'AI 설정이 필요합니다.') + '\n\n지금 설정 창을 여시겠습니까?')) openSettings();
+    return;
+  }
+  document.getElementById('instBox').value = data.text;
+  document.getElementById('statusPill').textContent = 'AI 문구 제안 완료 (저장 버튼을 누르세요)';
+}
+
+async function loadCadSvgInto(containerId, params) {
+  const el = document.getElementById(containerId);
+  if (!el) return;
+  el.innerHTML = '<div style="padding:18px;text-align:center;color:#64748b;font-size:12px;">CAD 도면 SVG 렌더링 중...</div>';
+  const res = await apiFetch('/api/cad_svg?' + new URLSearchParams(params).toString());
+  el.innerHTML = await res.text();
+}
+
+async function loadCadGeom(fileName) {
+  const box = document.getElementById('cadGeomBox');
+  if (!box) return;
+  box.style.display = 'block';
+  box.innerHTML = '도면 치수·면적·블록 분석 중...';
+  const res = await apiFetch('/api/cad_geometry?file=' + encodeURIComponent(fileName));
+  const g = await res.json();
+  if (!res.ok) { box.innerHTML = esc(g.error || '분석 불가'); return; }
+  const dims = (g.dimensions_top || []).slice(0, 12).map(d => `<span class="badge b-info" style="margin:2px">${esc(d.value)} (${d.count})</span>`).join(' ');
+  const areas = (g.area_annotations || []).slice(0, 8).map(a => `<span class="badge b-ok" style="margin:2px">${esc(a.text)}</span>`).join(' ');
+  const blks = (g.block_counts || []).slice(0, 10).map(b => `<span class="badge b-warn" style="margin:2px">${esc(b.block)} ×${b.count}</span>`).join(' ');
+  box.innerHTML = `
+    <div><b>📐 주요 치수(${esc(g.dimension_source || 'DIM')}):</b> ${dims || '없음'}</div>
+    <div style="margin-top:4px"><b>🗺 면적 표기:</b> ${areas || '없음'} | 닫힌 폴리라인: <b>${g.closed_poly_count || 0}</b>개</div>
+    <div style="margin-top:4px"><b>🧱 주요 블록 개수:</b> ${blks || '없음'}</div>`;
+}
+
+function renderDetail() {
+  const pane = document.getElementById('paneRight');
+  if (!REPORT || !SELECTED_ID) {
+    pane.innerHTML = '<div class="empty">이슈를 선택하세요.</div>';
+    return;
+  }
+  const it = REPORT.issues.find(x => x.issue_id === SELECTED_ID);
+  if (!it) return;
+  const hasCadMeta = it.meta && it.meta.dxf_path;
+  const isCadRelated = hasCadMeta || it.source === 'CAD' || it.source === 'CAD-EXCEL';
+  const curSt = it.status || '검토중';
+
+  pane.innerHTML = `
+    <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;border-bottom:1px solid #dce2ec;padding-bottom:8px;">
+      <div>${sevBadge(it.severity)} <b style="font-size:15px;margin-left:5px">${esc(it.category)}</b> <span style="color:#6b7280;font-size:11px">(${esc(it.issue_id)} / ${esc(it.source)})</span></div>
+      <div style="font-size:11px;color:#64748b;">${it.updated_by ? `최근수정: ${esc(it.updated_by)} (${esc(it.updated_at)})` : ''}</div>
+    </div>
+    <div class="detail-grid">
+      <div class="dt">대상 파일</div><div class="dd"><b>${esc(it.file_name)}</b></div>
+      <div class="dt">시트 / 위치</div><div class="dd">${esc(it.sheet_or_drawing)} &nbsp;|&nbsp; <b>${esc(it.location)}</b></div>
+      <div class="dt">공종 / 항목</div><div class="dd">${esc(it.item_name)}</div>
+      <div class="dt">수량 비교</div><div class="dd">기존: <b>${esc(it.current_value)}</b> → 적정: <b style="color:#c0392b">${esc(it.expected_value)}</b> ${it.diff_value !== '' ? `(증감: ${esc(it.diff_value)} ${esc(it.unit)})` : esc(it.unit)}</div>
+      <div class="dt">수식 / 근거식</div><div class="dd"><div class="formula-box">${esc(it.formula_or_expr || '-')}</div></div>
+      <div class="dt">검토 근거</div><div class="dd" style="line-height:1.45">${esc(it.detail)}</div>
+      <div class="dt">팀 협업 상태</div>
+      <div class="dd">
+        <div class="collab-row">
+          <select id="stSelect">
+            <option value="검토중" ${curSt==='검토중'?'selected':''}>검토중</option>
+            <option value="수정요청" ${curSt==='수정요청'?'selected':''}>🔴 수정요청</option>
+            <option value="반영완료" ${curSt==='반영완료'?'selected':''}>✅ 반영완료</option>
+            <option value="제외" ${curSt==='제외'?'selected':''}>❌ 제외(미채택)</option>
+          </select>
+          <input id="assigneeBox" value="${esc(it.assignee || '')}" placeholder="담당자 이름" style="width:120px;" />
+        </div>
+      </div>
+      <div class="dt">팀 협의 메모</div>
+      <div class="dd"><textarea id="commentBox" style="min-height:46px;" placeholder="설계사/팀원 협의 내용, 확인 결과 메모...">${esc(it.comment || '')}</textarea></div>
+      <div class="dt">수정지시 문구</div>
+      <div class="dd">
+        <textarea id="instBox">${esc(it.instruction)}</textarea>
+        <div style="margin-top:6px;display:flex;gap:6px;flex-wrap:wrap;">
+          <button class="btn btn-primary" onclick="saveDetailEdits('${esc(it.issue_id)}')">💾 상태·메모·지시문 저장</button>
+          <button class="btn btn-purple" onclick="aiPolish('${esc(it.issue_id)}')">✨ AI 문구 다듬기</button>
+          ${isCadRelated ? `<button class="btn btn-outline" onclick="loadCadGeom('${esc(it.file_name)}')">📐 도면 치수·블록 요약</button>` : ''}
+        </div>
+        <div id="cadGeomBox" class="geom-box" style="display:none"></div>
+      </div>
+    </div>
+    ${hasCadMeta ? `<div class="svg-box"><div style="font-size:12px;font-weight:700;color:#1f4e78;margin-bottom:6px;">📍 CAD 도면 해당 위치 미리보기 (오류 행 빨간색 강조)</div><div id="issueSvgHost"></div></div>` : ''}
+  `;
+
+  if (hasCadMeta) {
+    loadCadSvgInto('issueSvgHost', {issue_id: it.issue_id});
+  }
+}
+
+function renderCadTables() {
+  const tbody = document.getElementById('cadTbody');
+  if (!REPORT || !REPORT.cad_material_tables.length) {
+    tbody.innerHTML = '<tr><td colspan="11" class="empty">추출된 CAD 재료표가 없습니다.</td></tr>';
+    return;
+  }
+  tbody.innerHTML = REPORT.cad_material_tables.map((t, idx) => {
+    const ng = t.ks_unit_weight && t.cad_unit_weight && Math.abs(t.cad_unit_weight - t.ks_unit_weight) / t.ks_unit_weight > 0.03;
+    return `<tr>
+      <td>${esc(t.drawing_file)}</td><td>${esc(t.drawing_title)}</td><td>${esc(t.material_type)}</td><td><b>${esc(t.spec)}</b></td>
+      <td style="text-align:right">${t.total_length ?? '-'}</td>
+      <td style="text-align:right;${ng ? 'color:#c0392b;font-weight:700' : ''}">${t.cad_unit_weight ?? '-'}</td>
+      <td style="text-align:right">${t.ks_unit_weight ?? '-'}</td>
+      <td style="text-align:right">${t.cad_weight ?? '-'} ${esc(t.unit)}</td>
+      <td style="text-align:right">${t.ks_expected_weight ?? '-'} ${esc(t.unit)}</td>
+      <td>${ng ? '<span class="badge b-err">단위중량오기</span>' : '<span class="badge b-ok">정상</span>'}</td>
+      <td><button class="btn btn-outline" style="padding:3px 7px;font-size:11px;" onclick="previewCadRow(${idx})">도면보기</button></td>
+    </tr>`;
+  }).join('');
+}
+
+function previewCadRow(idx) {
+  const drawer = document.getElementById('cadPreviewDrawer');
+  drawer.style.display = 'block';
+  drawer.innerHTML = `<div class="svg-box"><div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:6px;"><b>📍 CAD 재료표 위치 하이라이트</b><button class="btn btn-outline" style="padding:2px 8px;" onclick="document.getElementById('cadPreviewDrawer').style.display='none'">닫기</button></div><div id="cadDrawerSvg"></div></div>`;
+  loadCadSvgInto('cadDrawerSvg', {table_idx: idx});
+}
+
+function triggerDownload(url, savedPathMsg) {
+  const a = document.createElement('a');
+  a.href = url;
+  a.download = '';
+  document.body.appendChild(a);
+  a.click();
+  a.remove();
+  if (savedPathMsg) document.getElementById('statusPill').textContent = savedPathMsg;
+}
+
+async function exportOrder() {
+  if (!REPORT) return alert('먼저 검토를 실행하세요.');
+  document.getElementById('statusPill').textContent = '수정지시서 생성 중...';
+  const res = await apiFetch('/api/export_order', {method: 'POST'});
+  const data = await res.json();
+  if (!res.ok) return alert(data.error);
+  triggerDownload(data.download_url, '수정지시서 저장 완료');
+  alert('수정지시서 저장 완료 (다운로드 시작):\n' + data.path);
+}
+
+async function exportHtmlReport() {
+  if (!REPORT) return alert('먼저 검토를 실행하세요.');
+  document.getElementById('statusPill').textContent = '단일 HTML 공유 리포트 생성 중... (CAD SVG 포함)';
+  const res = await apiFetch('/api/export_html', {method: 'POST'});
+  const data = await res.json();
+  if (!res.ok) return alert(data.error);
+  triggerDownload(data.download_url, '공유 리포트(.html) 생성 완료');
+  alert('공유용 단일 HTML 리포트 저장 완료!\n이 파일 1개만 팀원에게 보내면 설치 없이 바로 열람할 수 있습니다:\n' + data.path);
+}
+
+async function exportAnnotated() {
+  if (!REPORT) return alert('먼저 검토를 실행하세요.');
+  document.getElementById('statusPill').textContent = '원본보존 검토표시본 생성 중 (Excel COM)...';
+  const res = await apiFetch('/api/export_annotated', {method: 'POST'});
+  const data = await res.json();
+  if (!res.ok) return alert(data.error);
+  if (data.download_url) {
+    triggerDownload(data.download_url, `검토표시본 ${data.files.length}개 생성 완료`);
+    alert(`원본보존 검토표시본 ${data.files.length}개 생성 완료!\n폴더: ` + data.out_dir);
+  } else {
+    alert('생성 대상 엑셀 이슈가 없습니다.');
+  }
+}
+
+async function exportQtoJson() {
+  if (!REPORT) return alert('먼저 검토를 실행하세요.');
+  const res = await apiFetch('/api/export_qto_json', {method: 'POST'});
+  const data = await res.json();
+  if (!res.ok) return alert(data.error);
+  triggerDownload(data.download_url, '검수파일(.qto.json) 저장 완료');
+  alert('협업용 검수파일 저장 완료:\n' + data.path);
+}
+
+async function mergeQtoJson(inputEl) {
+  const file = inputEl.files && inputEl.files[0];
+  if (!file) return;
+  try {
+    const txt = await file.text();
+    const res = await apiFetch('/api/merge_qto_json', {
+      method: 'POST', headers: {'Content-Type': 'application/json'}, body: txt
+    });
+    const data = await res.json();
+    if (!res.ok) throw new Error(data.error || '병합 실패');
+    applyReport(data.report);
+    alert(data.message);
+  } catch (e) {
+    alert('파일 병합 오류: ' + e.message);
+  } finally {
+    inputEl.value = '';
+  }
+}
+
+const AI_MODEL_PRESETS = {
+  gemini: [
+    { value: 'gemini-2.5-flash', label: '자동 추천 — Gemini 2.5 Flash (빠르고 정확 · 기본값)' },
+    { value: 'gemini-2.5-pro', label: 'Gemini 2.5 Pro (고정밀)' },
+    { value: '__custom__', label: '직접 모델명 입력...' },
+  ],
+  openai: [
+    { value: 'gpt-4o-mini', label: '자동 추천 — GPT-4o mini (빠르고 저렴 · 기본값)' },
+    { value: 'gpt-4o', label: 'GPT-4o (고정밀)' },
+    { value: '__custom__', label: '직접 모델명 입력...' },
+  ],
+  ollama: [
+    { value: 'qwen2.5:7b', label: '자동 추천 — qwen2.5:7b (한국어 우수 · 기본값)' },
+    { value: 'llama3.1:8b', label: 'llama3.1:8b' },
+    { value: '__custom__', label: '직접 모델명 입력...' },
+  ],
+};
+
+const PACK_TEMPLATES = {
+  retaining: {
+    name: '옹벽·암거 누락 체크',
+    trigger: '옹벽, 역T형, L형옹벽, 암거',
+    expected: '배수공, 유공관, 필터재, 신축이음, 뒷채움',
+  },
+  tunnel: {
+    name: '터널(NATM) 누락 체크',
+    trigger: '터널, NATM, 굴진',
+    expected: '숏크리트, 록볼트, 강지보재, 방수시트, 반발재',
+  },
+  road: {
+    name: '도로·포장 누락 체크',
+    trigger: '아스콘, 아스팔트, 표층포장',
+    expected: '보조기층, 기층, 프라임코트, 택코트',
+  },
+  pile: {
+    name: '말뚝·기초 누락 체크',
+    trigger: 'PHC말뚝, PHC파일, 강관말뚝, 현장타설말뚝',
+    expected: '두부정리, 두부보강, 재하시험, 말뚝이음',
+  },
+};
+
+function switchSettingsTab(tab) {
+  document.getElementById('stabAi').classList.toggle('active', tab === 'ai');
+  document.getElementById('stabRules').classList.toggle('active', tab === 'rules');
+  document.getElementById('settingsPaneAi').style.display = tab === 'ai' ? 'block' : 'none';
+  document.getElementById('settingsPaneRules').style.display = tab === 'rules' ? 'block' : 'none';
+}
+
+function populateAiModelDropdown(prov, currentModel) {
+  const sel = document.getElementById('aiModelPreset');
+  const customInput = document.getElementById('aiModelCustom');
+  const list = AI_MODEL_PRESETS[prov] || [];
+  sel.innerHTML = list.map(m => `<option value="${esc(m.value)}">${esc(m.label)}</option>`).join('');
+
+  if (!currentModel) {
+    sel.selectedIndex = 0;
+    customInput.style.display = 'none';
+    customInput.value = '';
+    return;
+  }
+  const matched = list.find(m => m.value === currentModel);
+  if (matched) {
+    sel.value = currentModel;
+    customInput.style.display = 'none';
+    customInput.value = '';
+  } else {
+    sel.value = '__custom__';
+    customInput.style.display = 'block';
+    customInput.value = currentModel;
+  }
+}
+
+function onAiProviderChange(resetModel) {
+  const prov = document.getElementById('aiProvider').value;
+  const isOff = prov === 'disabled';
+  document.getElementById('aiOffNotice').style.display = isOff ? 'block' : 'none';
+  document.getElementById('aiConfigFields').style.display = isOff ? 'none' : 'block';
+  document.getElementById('btnAiTest').style.display = isOff ? 'none' : 'inline-block';
+  document.getElementById('aiTestResult').style.display = 'none';
+
+  if (isOff) return;
+
+  const keyRow = document.getElementById('aiKeyRow');
+  const keyHint = document.getElementById('aiKeyHint');
+  const ollamaRow = document.getElementById('aiOllamaUrlRow');
+  const advBox = document.getElementById('aiAdvancedBox');
+
+  if (prov === 'gemini') {
+    keyRow.style.display = 'block';
+    ollamaRow.style.display = 'none';
+    advBox.style.display = 'none';
+    document.getElementById('aiKeyLabel').textContent = '2. Google Gemini API Key 붙여넣기';
+    document.getElementById('aiKey').placeholder = 'AIza... 로 시작하는 API Key';
+    keyHint.innerHTML = '무료 키 발급: 브라우저에서 <b>aistudio.google.com</b> 접속 → <b>Get API key</b> 클릭 후 복사해 붙여넣으세요.';
+  } else if (prov === 'openai') {
+    keyRow.style.display = 'block';
+    ollamaRow.style.display = 'none';
+    advBox.style.display = 'block';
+    document.getElementById('aiKeyLabel').textContent = '2. OpenAI API Key 붙여넣기';
+    document.getElementById('aiKey').placeholder = 'sk-... 로 시작하는 API Key';
+    keyHint.innerHTML = '<b>platform.openai.com/api-keys</b>에서 발급받은 키를 붙여넣으세요.';
+  } else if (prov === 'ollama') {
+    keyRow.style.display = 'none';
+    ollamaRow.style.display = 'block';
+    advBox.style.display = 'none';
+    if (!document.getElementById('aiOllamaUrl').value.trim()) {
+      document.getElementById('aiOllamaUrl').value = 'http://127.0.0.1:11434';
+    }
+  }
+
+  if (resetModel) {
+    populateAiModelDropdown(prov, '');
+  }
+}
+
+function onAiModelPresetChange() {
+  const val = document.getElementById('aiModelPreset').value;
+  const customInput = document.getElementById('aiModelCustom');
+  customInput.style.display = val === '__custom__' ? 'block' : 'none';
+  if (val === '__custom__') customInput.focus();
+}
+
+function collectAiForm() {
+  const prov = document.getElementById('aiProvider').value;
+  if (prov === 'disabled') {
+    return { provider: 'disabled', model: '', api_key: '', base_url: '' };
+  }
+  const presetVal = document.getElementById('aiModelPreset').value;
+  const model = (presetVal === '__custom__')
+    ? document.getElementById('aiModelCustom').value.trim()
+    : presetVal;
+  const baseUrl = (prov === 'ollama')
+    ? (document.getElementById('aiOllamaUrl').value.trim() || 'http://127.0.0.1:11434')
+    : (prov === 'openai' ? document.getElementById('aiBaseUrl').value.trim() : '');
+  const apiKey = (prov === 'ollama') ? '' : document.getElementById('aiKey').value.trim();
+  return { provider: prov, model, api_key: apiKey, base_url: baseUrl };
+}
+
+function showAiResult(ok, msg) {
+  const el = document.getElementById('aiTestResult');
+  el.className = 'info-box ' + (ok ? 'ok' : 'warn');
+  el.textContent = (ok ? '✅ ' : '⚠️ ') + msg;
+  el.style.display = 'block';
+}
+
+async function openSettings(defaultTab = 'ai') {
+  const [aiRes, preRes] = await Promise.all([apiFetch('/api/ai_settings'), apiFetch('/api/presets')]);
+  const s = await aiRes.json();
+  const pre = await preRes.json();
+  PACKS_LIST = pre.packs || [];
+
+  const prov = s.provider || 'disabled';
+  document.getElementById('aiProvider').value = prov;
+  document.getElementById('aiKey').value = s.api_key || '';
+  document.getElementById('aiBaseUrl').value = (prov === 'openai') ? (s.base_url || '') : '';
+  document.getElementById('aiOllamaUrl').value = (prov === 'ollama') ? (s.base_url || 'http://127.0.0.1:11434') : 'http://127.0.0.1:11434';
+  onAiProviderChange(false);
+  if (prov !== 'disabled') {
+    populateAiModelDropdown(prov, s.effective_model || s.model || '');
+  }
+  document.getElementById('aiTestResult').style.display = 'none';
+
+  renderPackManagerList(PACKS_LIST);
+  updatePackPreview();
+  switchSettingsTab(defaultTab);
+  document.getElementById('settingsModal').classList.add('open');
+}
+
+function closeSettings() { document.getElementById('settingsModal').classList.remove('open'); }
+
+async function testAiConnectionUI() {
+  const payload = collectAiForm();
+  showAiResult(true, '연결 확인 중입니다... (최대 15초)');
+  const res = await apiFetch('/api/ai_test', {
+    method: 'POST', headers: {'Content-Type': 'application/json'},
+    body: JSON.stringify(payload),
+  });
+  const data = await res.json();
+  if (!res.ok) return showAiResult(false, data.error || '연결 실패');
+  showAiResult(true, data.message || '연결 성공!');
+}
+
+async function saveAiSettingsUI() {
+  const payload = collectAiForm();
+  const res = await apiFetch('/api/ai_settings', {
+    method: 'POST', headers: {'Content-Type': 'application/json'},
+    body: JSON.stringify(payload),
+  });
+  const data = await res.json();
+  if (!res.ok) return showAiResult(false, data.error || '저장 실패');
+  updateAiBadge(data);
+  if (payload.provider === 'disabled') {
+    showAiResult(true, 'AI 사용 안 함(오프라인 모드)으로 저장되었습니다.');
+  } else {
+    showAiResult(true, `AI 설정 저장 완료! (사용 모델: ${data.effective_model || payload.model})`);
+  }
+}
+
+function renderPackManagerList(packs) {
+  const host = document.getElementById('packListHost');
+  const visible = (packs || []).filter(p => p.pack_id !== 'common_ks');
+  if (!visible.length) {
+    host.innerHTML = '<div class="hint">등록된 추가 체크 규칙이 없습니다.</div>';
+    return;
+  }
+  host.innerHTML = visible.map(p => {
+    const chks = (p.checks || []).map(c =>
+      `<div style="color:#475569;margin-top:2px;">• <b>${esc((c.triggers || []).slice(0, 3).join(', '))}</b> 나오면 → ${esc((c.expected || []).slice(0, 4).join(', '))} 확인</div>`
+    ).join('');
+    const badge = p.is_custom
+      ? '<span class="badge b-ok">우리 팀 규칙</span>'
+      : '<span class="badge b-info">기본 내장</span>';
+    const delBtn = p.is_custom
+      ? `<button class="btn-danger-sm" onclick="deletePackUI('${esc(p.pack_id)}', '${esc(p.pack_name)}')">🗑️ 삭제</button>`
+      : '';
+    return `<div class="pack-item">
+      <div style="flex:1;">
+        <div>${badge} <b>${esc(p.pack_name)}</b></div>
+        ${chks}
+      </div>
+      <div>${delBtn}</div>
+    </div>`;
+  }).join('');
+}
+
+function applyPackTemplate(key) {
+  const t = PACK_TEMPLATES[key];
+  if (!t) return;
+  document.getElementById('newPackName').value = t.name;
+  document.getElementById('newPackTrigger').value = t.trigger;
+  document.getElementById('newPackExpected').value = t.expected;
+  updatePackPreview();
+}
+
+function updatePackPreview() {
+  const box = document.getElementById('packPreviewBox');
+  const trig = document.getElementById('newPackTrigger').value.split(',').map(x => x.trim()).filter(Boolean);
+  const exp = document.getElementById('newPackExpected').value.split(',').map(x => x.trim()).filter(Boolean);
+  if (!trig.length || !exp.length) {
+    box.className = 'info-box warn';
+    box.innerHTML = '👉 위 3칸을 입력하거나 <b>예시 버튼</b>을 누르면 규칙이 어떻게 동작하는지 여기에 한국어로 미리 보여줍니다.';
+    return;
+  }
+  box.className = 'info-box ok';
+  box.innerHTML = `👉 <b>동작 미리보기:</b> 산출서에 <b>"${esc(trig.join(', '))}"</b> 단어가 있는데 <b>"${esc(exp.join(' · '))}"</b> 항목이 하나도 없으면 <b>[참고알림]</b>으로 누락 확인을 띄워줍니다.`;
+}
+
+async function saveNewPackUI() {
+  const pname = document.getElementById('newPackName').value.trim();
+  const trig = document.getElementById('newPackTrigger').value.split(',').map(x => x.trim()).filter(Boolean);
+  const exp = document.getElementById('newPackExpected').value.split(',').map(x => x.trim()).filter(Boolean);
+  if (!pname || !trig.length || !exp.length) {
+    return alert('① 규칙 이름, ② 찾을 단어, ③ 함께 확인할 항목 3칸을 모두 입력하거나 위 예시 버튼을 눌러주세요.');
+  }
+  const res = await apiFetch('/api/save_pack', {
+    method: 'POST', headers: {'Content-Type': 'application/json'},
+    body: JSON.stringify({
+      pack_name: pname,
+      companion_checks: [{
+        trigger_keywords: trig, expected_keywords: exp,
+        message: `${trig[0]} 공종 반영 시 ${exp.join('·')} 연계 수량 누락 여부 확인`,
+      }]
+    })
+  });
+  const data = await res.json();
+  if (!res.ok) return alert(data.error);
+  PACKS_LIST = data.packs || [];
+  renderPackCheckboxes(PACKS_LIST);
+  renderPackManagerList(PACKS_LIST);
+  document.getElementById('newPackName').value = '';
+  document.getElementById('newPackTrigger').value = '';
+  document.getElementById('newPackExpected').value = '';
+  updatePackPreview();
+  alert(`'${pname}' 체크 규칙이 추가되었습니다! 상단 체크박스에 자동 반영되었습니다.`);
+}
+
+async function deletePackUI(packId, packName) {
+  if (!confirm(`'${packName}' 규칙을 삭제할까요?`)) return;
+  const res = await apiFetch('/api/delete_pack', {
+    method: 'POST', headers: {'Content-Type': 'application/json'},
+    body: JSON.stringify({ pack_id: packId }),
+  });
+  const data = await res.json();
+  if (!res.ok) return alert(data.error || '삭제 실패');
+  PACKS_LIST = data.packs || [];
+  renderPackCheckboxes(PACKS_LIST);
+  renderPackManagerList(PACKS_LIST);
+}
+
+init();
+</script>
+</body>
+</html>
+"""
+
+
+class WorkbenchHandler(BaseHTTPRequestHandler):
+    def log_message(self, format, *args):
+        return
+
+    def _sid(self) -> str:
+        return self.headers.get("X-Session-Id") or "default"
+
+    def _get_report(self) -> Optional[ReviewReport]:
+        with _LOCK:
+            rec = _SESSIONS.get(self._sid())
+            if not rec:
+                return None
+            rid = rec.get("run_id")
+            if rid and rid in _SHARED_RUNS:
+                return _SHARED_RUNS[rid]
+            return rec.get("report")
+
+    def _set_report(self, rep: ReviewReport) -> None:
+        rid = rep.stats.get("run_id") if isinstance(rep.stats, dict) else None
+        with _LOCK:
+            if rid:
+                _SHARED_RUNS[int(rid)] = rep
+            _SESSIONS[self._sid()] = {"report": rep, "run_id": int(rid) if rid else None, "updated": time.time()}
+        _cleanup_old_sessions()
+
+    def _send_json(self, obj: Any, status: int = 200):
+        raw = json.dumps(obj, ensure_ascii=False).encode("utf-8")
+        self.send_response(status)
+        self.send_header("Content-Type", "application/json; charset=utf-8")
+        self.send_header("Content-Length", str(len(raw)))
+        self.end_headers()
+        self.wfile.write(raw)
+
+    def _send_text(self, text: str, content_type: str = "text/plain; charset=utf-8", status: int = 200):
+        raw = text.encode("utf-8")
+        self.send_response(status)
+        self.send_header("Content-Type", content_type)
+        self.send_header("Content-Length", str(len(raw)))
+        self.end_headers()
+        self.wfile.write(raw)
+
+    def do_GET(self):
+        parsed = urllib.parse.urlparse(self.path)
+        qs = urllib.parse.parse_qs(parsed.query)
+
+        if parsed.path == "/":
+            self._send_text(HTML_PAGE, "text/html; charset=utf-8")
+
+        elif parsed.path == "/api/health":
+            client_ip = self.client_address[0] if self.client_address else ""
+            is_local = client_ip in ("127.0.0.1", "::1", "localhost")
+            self._send_json({
+                "ok": True,
+                "version": get_current_version(),
+                "oda_available": bool(find_oda_converter()),
+                "excel_com_available": _check_excel_com_available(),
+                "ai": mask_ai_settings(load_ai_settings()),
+                "startup_update": get_startup_update_status(),
+                "is_local_client": is_local,
+                "lan_ip": _get_local_lan_ip(),
+            })
+
+        elif parsed.path == "/api/update_check":
+            self._send_json(check_for_updates(timeout=5))
+
+        elif parsed.path == "/api/update_config":
+            self._send_json(mask_update_config(load_update_config()))
+
+        elif parsed.path == "/api/presets":
+            projects = []
+            if os.path.isdir(WORKSPACE_ROOT):
+                for fn in sorted(os.listdir(WORKSPACE_ROOT)):
+                    full = os.path.join(WORKSPACE_ROOT, fn)
+                    if os.path.isdir(full) and fn.lower().startswith("sample"):
+                        projects.append({"name": fn, "path": full})
+            self._send_json({"projects": projects, "packs": list_available_rule_packs()})
+
+        elif parsed.path == "/api/ai_settings":
+            self._send_json(mask_ai_settings(load_ai_settings()))
+
+        elif parsed.path == "/api/history":
+            runs = []
+            if os.path.exists(HISTORY_DB):
+                try:
+                    conn = sqlite3.connect(HISTORY_DB)
+                    rows = conn.execute(
+                        "SELECT id, created_at, project_name, issue_count FROM runs ORDER BY id DESC LIMIT 25"
+                    ).fetchall()
+                    conn.close()
+                    for rid, ts, pname, icnt in rows:
+                        runs.append({
+                            "id": rid,
+                            "date": time.strftime("%m-%d %H:%M", time.localtime(ts)),
+                            "project_name": pname,
+                            "issue_count": icnt,
+                        })
+                except Exception:
+                    pass
+            self._send_json({"runs": runs})
+
+        elif parsed.path == "/api/history_load":
+            rid_s = qs.get("id", [""])[0]
+            if not rid_s.isdigit():
+                return self._send_json({"error": "유효하지 않은 이력 ID입니다."}, 400)
+            rid = int(rid_s)
+            with _LOCK:
+                cached = _SHARED_RUNS.get(rid)
+            if cached is not None:
+                self._set_report(cached)
+                return self._send_json(cached.to_dict())
+            raw = load_report_sqlite(rid, HISTORY_DB)
+            if not raw:
+                return self._send_json({"error": "이력을 찾을 수 없습니다."}, 404)
+            rep = _report_from_dict(raw)
+            rep.stats["run_id"] = rid
+            self._set_report(rep)
+            self._send_json(rep.to_dict())
+
+        elif parsed.path == "/api/cad_svg":
+            rep = self._get_report()
+            if not rep:
+                return self._send_text("<svg></svg>", "image/svg+xml", 404)
+            issue_id = qs.get("issue_id", [""])[0]
+            table_idx = qs.get("table_idx", [""])[0]
+            dxf_map = rep.stats.get("dxf_map", {})
+
+            if issue_id:
+                it = next((x for x in rep.issues if x.issue_id == issue_id), None)
+                if not it or not it.meta.get("dxf_path"):
+                    return self._send_text("<svg width='400' height='60'><text x='12' y='34'>CAD 좌표 정보 없음</text></svg>", "image/svg+xml")
+                m = it.meta
+                svg = render_dxf_region_svg(
+                    m["dxf_path"],
+                    center_x=float(m["cx"]),
+                    center_y=float(m["cy"]),
+                    half_w=float(m.get("half_w", 9000.0)),
+                    half_h=float(m.get("half_h", 4500.0)),
+                    highlight_y=float(m["row_y"]) if m.get("row_y") is not None else None,
+                    highlight_label=f"{it.file_name} | {it.location}",
+                )
+                return self._send_text(svg, "image/svg+xml; charset=utf-8")
+
+            if table_idx.isdigit():
+                idx = int(table_idx)
+                if 0 <= idx < len(rep.cad_material_tables):
+                    tb = rep.cad_material_tables[idx]
+                    dxf_p = dxf_map.get(tb.drawing_file, "")
+                    svg = render_dxf_region_svg(
+                        dxf_p,
+                        center_x=float(tb.x_coord) - 1800.0,
+                        center_y=float(tb.y_coord),
+                        half_w=7500.0,
+                        half_h=3800.0,
+                        highlight_y=float(tb.y_coord),
+                        highlight_label=f"{tb.drawing_file} | {tb.spec}",
+                    )
+                    return self._send_text(svg, "image/svg+xml; charset=utf-8")
+            self._send_text("<svg></svg>", "image/svg+xml", 404)
+
+        elif parsed.path == "/api/cad_geometry":
+            rep = self._get_report()
+            fname = qs.get("file", [""])[0]
+            if not rep or not fname:
+                return self._send_json({"error": "도면 정보를 찾을 수 없습니다."}, 404)
+            dxf_p = rep.stats.get("dxf_map", {}).get(fname)
+            if not dxf_p:
+                return self._send_json({"error": "해당 도면의 DXF 캐시가 없습니다."}, 404)
+            self._send_json(extract_dxf_geometry_summary(dxf_p))
+
+        elif parsed.path == "/api/download":
+            tok = qs.get("token", [""])[0]
+            with _LOCK:
+                info = _DOWNLOAD_TOKENS.get(tok)
+            if not info or not os.path.exists(info["path"]):
+                return self._send_json({"error": "다운로드 링크가 만료되었습니다."}, 404)
+            with open(info["path"], "rb") as fp:
+                data = fp.read()
+            encoded_name = urllib.parse.quote(info["name"])
+            ascii_fallback = re.sub(r"[^A-Za-z0-9._\-]", "_", info["name"]) or "qto_export"
+            self.send_response(200)
+            self.send_header("Content-Type", "application/octet-stream")
+            self.send_header("Content-Disposition", f'attachment; filename="{ascii_fallback}"; filename*=UTF-8\'\'{encoded_name}')
+            self.send_header("Content-Length", str(len(data)))
+            self.end_headers()
+            self.wfile.write(data)
+
+        else:
+            self._send_json({"error": "Not found"}, 404)
+
+    def do_POST(self):
+        parsed = urllib.parse.urlparse(self.path)
+        qs = urllib.parse.parse_qs(parsed.query)
+        length = int(self.headers.get("Content-Length", "0"))
+
+        if parsed.path == "/api/upload_zip":
+            if length <= 0 or length > 500 * 1024 * 1024:
+                return self._send_json({"error": "ZIP 파일 크기는 500MB 이하만 지원합니다."}, 400)
+            raw_zip = self.rfile.read(length)
+            raw_fn = qs.get("filename", ["upload.zip"])[0]
+            packs = [p for p in qs.get("packs", ["common_ks,pack_power_tunnel,pack_bridge"])[0].split(",") if p]
+            include_cad = qs.get("include_cad", ["1"])[0] == "1"
+            pa_only = qs.get("print_area_only", ["1"])[0] == "1"
+
+            safe_sid = re.sub(r"[^a-zA-Z0-9_]", "", self._sid())[:24] or "user"
+            sess_dir = os.path.join(UPLOAD_ROOT, f"{safe_sid}_{int(time.time())}")
+            try:
+                proj_dir = _safe_extract_zip(raw_zip, sess_dir)
+                cfg = ScopeConfig(
+                    restrict_to_print_area=pa_only,
+                    exclude_hidden_sheets=pa_only,
+                    exclude_hidden_rows=pa_only,
+                    exclude_hidden_cols=pa_only,
+                )
+                rep = run_project_review(project_dir=proj_dir, rule_packs=packs, include_cad=include_cad, cfg=cfg)
+                if raw_fn:
+                    rep.project_name = os.path.splitext(os.path.basename(raw_fn))[0]
+                    if rep.stats.get("run_id"):
+                        update_report_sqlite(rep.stats["run_id"], rep, HISTORY_DB)
+                self._set_report(rep)
+                return self._send_json(rep.to_dict())
+            except Exception as exc:
+                return self._send_json({"error": f"ZIP 처리 오류: {exc}"}, 500)
+
+        body = json.loads(self.rfile.read(length).decode("utf-8")) if length > 0 else {}
+
+        if parsed.path == "/api/pick_folder":
+            try:
+                import tkinter as tk
+                from tkinter import filedialog
+
+                root = tk.Tk()
+                root.withdraw()
+                root.attributes("-topmost", True)
+                picked = filedialog.askdirectory(title="검토할 프로젝트 폴더 선택")
+                root.destroy()
+                return self._send_json({"path": picked or ""})
+            except Exception as exc:
+                return self._send_json({"error": str(exc), "path": ""}, 500)
+
+        elif parsed.path == "/api/run":
+            pdir = body.get("project_dir", "")
+            if not pdir or not os.path.isdir(pdir):
+                return self._send_json({"error": f"폴더를 찾을 수 없습니다: {pdir}"}, 400)
+            pa_only = bool(body.get("print_area_only", True))
+            cfg = ScopeConfig(
+                restrict_to_print_area=pa_only,
+                exclude_hidden_sheets=pa_only,
+                exclude_hidden_rows=pa_only,
+                exclude_hidden_cols=pa_only,
+            )
+            try:
+                rep = run_project_review(
+                    project_dir=pdir,
+                    rule_packs=body.get("rule_packs") or ["common_ks", "pack_power_tunnel", "pack_bridge"],
+                    include_cad=bool(body.get("include_cad", True)),
+                    cfg=cfg,
+                )
+                self._set_report(rep)
+                self._send_json(rep.to_dict())
+            except Exception as exc:
+                self._send_json({"error": str(exc)}, 500)
+
+        elif parsed.path == "/api/update_issue":
+            rep = self._get_report()
+            if not rep:
+                return self._send_json({"error": "활성 검토 결과가 없습니다."}, 400)
+            iid = body.get("issue_id")
+            updated_issue = None
+            now_str = time.strftime("%m-%d %H:%M")
+            with _LOCK:
+                for it in rep.issues:
+                    if it.issue_id == iid:
+                        if "accepted" in body:
+                            it.accepted = bool(body["accepted"])
+                        if "status" in body:
+                            it.status = str(body["status"])
+                        if "assignee" in body:
+                            it.assignee = str(body["assignee"])
+                        if "comment" in body:
+                            it.comment = str(body["comment"])
+                        if "instruction" in body:
+                            it.instruction = str(body["instruction"])
+                        if "updated_by" in body and body["updated_by"]:
+                            it.updated_by = str(body["updated_by"])
+                        it.updated_at = now_str
+                        updated_issue = it.to_dict()
+                        break
+                rid = rep.stats.get("run_id") if isinstance(rep.stats, dict) else None
+                if rid:
+                    update_report_sqlite(int(rid), rep, HISTORY_DB)
+            self._send_json({"ok": True, "issue": updated_issue})
+
+        elif parsed.path == "/api/merge_qto_json":
+            rep = self._get_report()
+            if not rep:
+                # Load incoming .qto.json as new active report
+                loaded = _report_from_dict(body)
+                self._set_report(loaded)
+                return self._send_json({"ok": True, "report": loaded.to_dict(), "message": f"검수 파일({loaded.project_name})을 불러왔습니다."})
+            with _LOCK:
+                upd_cnt, cmt_cnt = merge_review_decisions(rep, body)
+                rid = rep.stats.get("run_id") if isinstance(rep.stats, dict) else None
+                if rid:
+                    update_report_sqlite(int(rid), rep, HISTORY_DB)
+            self._send_json({
+                "ok": True,
+                "report": rep.to_dict(),
+                "message": f"팀원 검수 내용 병합 완료! (상태·지시문 {upd_cnt}건 반영, 팀 메모 {cmt_cnt}건 병합)",
+            })
+
+        elif parsed.path == "/api/export_qto_json":
+            rep = self._get_report()
+            if not rep:
+                return self._send_json({"error": "활성 검토 결과가 없습니다."}, 400)
+            safe_name = re.sub(r'[<>:"/\\|?*]', "_", rep.project_name)
+            os.makedirs(OUTPUT_ROOT, exist_ok=True)
+            out_path = os.path.join(OUTPUT_ROOT, f"{safe_name}_검수협업.qto.json")
+            with open(out_path, "w", encoding="utf-8") as fp:
+                json.dump(rep.to_dict(), fp, ensure_ascii=False, indent=2)
+            dl_url = _register_download(out_path, os.path.basename(out_path))
+            self._send_json({"ok": True, "path": out_path, "download_url": dl_url})
+
+        elif parsed.path == "/api/export_html":
+            rep = self._get_report()
+            if not rep:
+                return self._send_json({"error": "활성 검토 결과가 없습니다."}, 400)
+            safe_name = re.sub(r'[<>:"/\\|?*]', "_", rep.project_name)
+            out_path = os.path.join(OUTPUT_ROOT, f"공유리포트_{safe_name}.html")
+            export_standalone_html_report(rep, out_path, only_accepted=False)
+            dl_url = _register_download(out_path, os.path.basename(out_path))
+            self._send_json({"ok": True, "path": out_path, "download_url": dl_url})
+
+        elif parsed.path == "/api/export_order":
+            rep = self._get_report()
+            if not rep:
+                return self._send_json({"error": "활성 검토 결과가 없습니다."}, 400)
+            safe_name = re.sub(r'[<>:"/\\|?*]', "_", rep.project_name)
+            out_path = os.path.join(OUTPUT_ROOT, f"수정지시서_{safe_name}.xlsx")
+            export_revision_order_excel(rep, out_path, only_accepted=True)
+            dl_url = _register_download(out_path, os.path.basename(out_path))
+            self._send_json({"ok": True, "path": out_path, "download_url": dl_url})
+
+        elif parsed.path == "/api/export_annotated":
+            rep = self._get_report()
+            if not rep:
+                return self._send_json({"error": "활성 검토 결과가 없습니다."}, 400)
+            if not _check_excel_com_available():
+                return self._send_json(
+                    {"error": "이 PC에 Microsoft Excel(pywin32)이 설치되어 있지 않아 원본보존 검토표시본을 생성할 수 없습니다."},
+                    400,
+                )
+            safe_name = re.sub(r'[<>:"/\\|?*]', "_", rep.project_name)
+            out_dir = os.path.join(OUTPUT_ROOT, f"검토표시본_{safe_name}")
+            with _COM_LOCK:
+                files = export_annotated_excels_com(rep, out_dir, only_accepted=True)
+            dl_url = ""
+            if files:
+                zip_path = os.path.join(OUTPUT_ROOT, f"검토표시본_{safe_name}.zip")
+                with zipfile.ZipFile(zip_path, "w", zipfile.ZIP_DEFLATED) as zf:
+                    for fp in files:
+                        zf.write(fp, arcname=os.path.basename(fp))
+                dl_url = _register_download(zip_path, os.path.basename(zip_path))
+            self._send_json({"ok": True, "files": files, "out_dir": out_dir, "download_url": dl_url})
+
+        elif parsed.path == "/api/ai_polish":
+            rep = self._get_report()
+            if not rep:
+                return self._send_json({"error": "활성 검토 결과가 없습니다."}, 400)
+            iid = body.get("issue_id")
+            it = next((x for x in rep.issues if x.issue_id == iid), None)
+            if not it:
+                return self._send_json({"error": "이슈를 찾을 수 없습니다."}, 404)
+            try:
+                polished = AIClient().polish_revision_instruction(it.to_dict())
+                self._send_json({"ok": True, "text": polished})
+            except Exception as exc:
+                self._send_json({"error": str(exc)}, 400)
+
+        elif parsed.path == "/api/ai_settings":
+            self._send_json(mask_ai_settings(save_ai_settings(body)))
+
+        elif parsed.path == "/api/ai_test":
+            saved = load_ai_settings()
+            cfg = dict(saved)
+            for k in ("provider", "api_key", "model", "base_url"):
+                if k in body:
+                    if k == "api_key" and str(body[k]).startswith("****"):
+                        continue
+                    cfg[k] = str(body[k]).strip()
+            cfg["model"] = resolve_model(cfg.get("provider", "disabled"), cfg.get("model", ""))
+            try:
+                res = AIClient(cfg).test_connection(timeout=15)
+                self._send_json(res)
+            except Exception as exc:
+                self._send_json({"ok": False, "error": str(exc)}, 400)
+
+        elif parsed.path == "/api/update_config":
+            self._send_json(mask_update_config(save_update_config(body)))
+
+        elif parsed.path == "/api/update_apply":
+            try:
+                res = apply_release_zip_update(body.get("download_url"))
+                self._send_json(res)
+            except Exception as exc:
+                self._send_json({"error": str(exc)}, 400)
+
+        elif parsed.path == "/api/open_external":
+            client_ip = self.client_address[0] if self.client_address else ""
+            if client_ip not in ("127.0.0.1", "::1", "localhost"):
+                return self._send_json({"error": "로컬 실행 환경에서만 사용할 수 있습니다."}, 403)
+            if body.get("open_output_dir"):
+                os.makedirs(OUTPUT_ROOT, exist_ok=True)
+                try:
+                    os.startfile(OUTPUT_ROOT)
+                except Exception:
+                    pass
+                return self._send_json({"ok": True, "path": OUTPUT_ROOT})
+            url = str(body.get("url") or "").strip()
+            if url.lower().startswith(("https://", "http://")):
+                webbrowser.open(url)
+                return self._send_json({"ok": True})
+            return self._send_json({"error": "허용되지 않은 주소입니다."}, 400)
+
+        elif parsed.path == "/api/save_pack":
+            try:
+                save_custom_rule_pack(body.get("pack_id", ""), body)
+                self._send_json({"ok": True, "packs": list_available_rule_packs()})
+            except Exception as exc:
+                self._send_json({"error": str(exc)}, 400)
+
+        elif parsed.path == "/api/delete_pack":
+            try:
+                delete_custom_rule_pack(body.get("pack_id", ""))
+                self._send_json({"ok": True, "packs": list_available_rule_packs()})
+            except Exception as exc:
+                self._send_json({"error": str(exc)}, 400)
+
+        else:
+            self._send_json({"error": "Not found"}, 404)
+
+
+def _open_app_mode_fallback(url: str) -> bool:
+    """Open URL in Edge/Chrome standalone --app window (no tabs or address bar) if pywebview is absent."""
+    candidates = [
+        r"C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe",
+        r"C:\Program Files\Microsoft\Edge\Application\msedge.exe",
+        r"C:\Program Files\Google\Chrome\Application\chrome.exe",
+        r"C:\Program Files (x86)\Google\Chrome\Application\chrome.exe",
+    ]
+    for exe in candidates:
+        if os.path.exists(exe):
+            try:
+                subprocess.Popen([exe, f"--app={url}", "--window-size=1420,880"])
+                return True
+            except Exception:
+                pass
+    webbrowser.open(url)
+    return False
+
+
+def launch_workbench(host: str = "127.0.0.1", port: int = 8765, open_browser: bool = True, desktop_window: bool = False):
+    """
+    Launch QTO Reviewer in either:
+      - Native Desktop App Window mode (desktop_window=True -> pywebview WebView2 window, zero Chrome UI!)
+      - Shared LAN Server mode (host='0.0.0.0' -> browser access for teammates on internal network!)
+    """
+    # Ensure startup-once update check ran if launch_workbench was called directly
+    try:
+        run_startup_auto_update_once(timeout=4)
+    except Exception:
+        pass
+
+    server = ThreadingHTTPServer((host, port), WorkbenchHandler)
+    actual_port = server.server_address[1]
+    local_url = f"http://127.0.0.1:{actual_port}"
+
+    if desktop_window:
+        srv_thread = threading.Thread(target=server.serve_forever, daemon=True)
+        srv_thread.start()
+        try:
+            import webview
+
+            webview.create_window(
+                f"수량산출서 자동검토 프로그램 v{get_current_version()} (QTO Reviewer)",
+                local_url,
+                width=1420,
+                height=880,
+                min_size=(1060, 680),
+            )
+            webview.start()
+            server.shutdown()
+            server.server_close()
+            return
+        except Exception as exc:
+            print(f"[안내] 네이티브 창 실행 폴백 ({type(exc).__name__}): 앱 모드로 실행합니다.")
+            _open_app_mode_fallback(local_url)
+            try:
+                srv_thread.join()
+            except KeyboardInterrupt:
+                server.shutdown()
+                server.server_close()
+            return
+
+    print("=" * 68)
+    print(f"  수량산출서 자동검토 워크벤치 v{get_current_version()} (QTO Reviewer)")
+    print(f"  - 내 PC 접속 주소 : {local_url}")
+    if host == "0.0.0.0":
+        lan_ip = _get_local_lan_ip()
+        print(f"  - 팀원 공용 주소  : http://{lan_ip}:{actual_port}  (사내망 협업 주소)")
+    print("  - 종료하려면 이 창에서 Ctrl+C 를 누르세요.")
+    print("=" * 68)
+    if open_browser:
+        threading.Timer(0.8, lambda: _open_app_mode_fallback(local_url) if host == "127.0.0.1" else webbrowser.open(local_url)).start()
+    try:
+        server.serve_forever()
+    except KeyboardInterrupt:
+        print("\n워크벤치를 종료합니다.")
+        server.server_close()

@@ -1,0 +1,139 @@
+import glob
+import math
+import os
+import sys
+import unittest
+
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+
+from qto_reviewer.ai_client import resolve_model
+from qto_reviewer.cad_engine import _normalize_steel_spec, _parse_float
+from qto_reviewer.cad_geometry import extract_dxf_geometry_summary, render_dxf_region_svg
+from qto_reviewer.exporter import merge_review_decisions
+from qto_reviewer.models import AuditIssue, ReviewReport
+from qto_reviewer.rule_builder import delete_custom_rule_pack, save_custom_rule_pack
+from qto_reviewer.updater import _normalize_github_repo, is_newer_version
+from qto_reviewer.excel_auditor import (
+    _extract_concrete_spec,
+    _extract_depth_band,
+    _extract_grade,
+    _group_cell_coords,
+    _safe_eval_math,
+    _tokenize_visual_expr,
+)
+
+
+class TestUniversalParsers(unittest.TestCase):
+    def test_depth_band_no_substring_collision(self):
+        self.assertEqual(_extract_depth_band("굴착최대 깊이 0~5m"), "0~5m")
+        self.assertEqual(_extract_depth_band("굴착최대 깊이 5~10m"), "5~10m")
+        self.assertEqual(_extract_depth_band("굴착최대 깊이 10~15m"), "10~15m")
+        self.assertEqual(_extract_depth_band("굴착최대 깊이 15~20m"), "15~20m")
+        self.assertEqual(_extract_depth_band("굴착최대 깊이 20~25m"), "20~25m")
+        self.assertEqual(_extract_depth_band("H-PILE 설치 8m~10m"), "8m~10m")
+        self.assertEqual(_extract_depth_band("수직구 H-PILE설치(매몰)/ 10m 이상"), "10m이상")
+
+    def test_rebar_work_grade_extraction(self):
+        self.assertEqual(_extract_grade("철근 가공조립 (매우복잡)"), "매우복잡")
+        self.assertEqual(_extract_grade("철근가공조립 (복잡)"), "복잡")
+        self.assertEqual(_extract_grade("철근망가공조립 보통"), "보통")
+        self.assertEqual(_extract_grade("철근가공조립(간단)"), "간단")
+
+    def test_concrete_spec_extraction(self):
+        self.assertEqual(_extract_concrete_spec("25- 27- 15 (철근)"), ("25", "27", "15"))
+        self.assertEqual(_extract_concrete_spec("토류벽 25-27-12(0-5m)"), ("25", "27", "12"))
+        self.assertEqual(_extract_concrete_spec("교량 거더 25-40-15"), ("25", "40", "15"))
+
+    def test_steel_spec_normalization(self):
+        self.assertEqual(_normalize_steel_spec("LS-90x90x10 (보걸이)"), "LS-90X90X10")
+        self.assertEqual(_normalize_steel_spec("H-300×305×15×15"), "H-300X305X15X15")
+        self.assertEqual(_normalize_steel_spec("S-400*150*13"), "S-400X150X13")
+        self.assertEqual(_normalize_steel_spec("300x305x15x15", allow_bare_h=True), "H-300X305X15X15")
+
+    def test_float_parsing(self):
+        self.assertAlmostEqual(_parse_float("1,024.400"), 1024.4)
+        self.assertAlmostEqual(_parse_float("0.995"), 0.995)
+        self.assertIsNone(_parse_float("H16"))
+
+    def test_visual_expression_evaluator(self):
+        expr, n = _tokenize_visual_expr([(1, "π"), (2, "×"), (3, "("), (4, 11), (5, "+"), (6, 2), (7, "+"), (8, 1.3), (9, ")")])
+        self.assertGreaterEqual(n, 3)
+        val = _safe_eval_math(expr)
+        self.assertAlmostEqual(val, math.pi * 14.3, places=3)
+
+        expr2, n2 = _tokenize_visual_expr([(1, "안전벽"), (2, 0.5), (3, "×"), (4, "2²")])
+        self.assertEqual(n2, 2)
+        self.assertAlmostEqual(_safe_eval_math(expr2), 2.0, places=3)
+
+    def test_group_cell_coords(self):
+        coords = [(r, c) for r in range(4, 13) for c in (17, 18)]
+        self.assertEqual(_group_cell_coords(coords), "Q4:R12 (18셀)")
+        self.assertEqual(_group_cell_coords([(10, 5)]), "E10")
+
+    def test_cad_svg_and_geometry_if_cached(self):
+        dxfs = glob.glob(r"E:\#Project\15_수량산출서검토\.qto_cache\dxf_converted\*06-084*.dxf")
+        if dxfs:
+            svg = render_dxf_region_svg(dxfs[0], center_x=1344750.0, center_y=-154450.0, half_w=7000.0, half_h=3500.0, highlight_y=-154450.0, highlight_label="LS-90X90X10")
+            self.assertIn("<svg", svg)
+            self.assertIn("LS-90x90x10", svg)
+            geom = extract_dxf_geometry_summary(dxfs[0])
+            self.assertIn("dimensions_top", geom)
+            self.assertGreater(len(geom["dimensions_top"]), 0)
+
+    def test_updater_semver_comparison(self):
+        self.assertTrue(is_newer_version("2.2.0", "2.1.0"))
+        self.assertTrue(is_newer_version("v2.1.1", "2.1.0"))
+        self.assertTrue(is_newer_version("3.0.0", "2.9.9"))
+        self.assertFalse(is_newer_version("2.1.0", "2.1.0"))
+        self.assertFalse(is_newer_version("2.0.9", "2.1.0"))
+
+    def test_merge_review_decisions_preserves_comments(self):
+        i1 = AuditIssue("EX-0001", "확정오류", "EXCEL", "숨김행·열합산", "a.xlsx", "", "집계", "I10", "토공", 10, 8, -2, "m3", "=SUM", "근거", "지시", status="수정요청", assignee="김과장", comment="[김과장] 확인함", updated_by="김과장", updated_at="12-03 10:00")
+        rep = ReviewReport(".", "test", ["common_ks"], issues=[i1])
+        incoming = {
+            "issues": [{
+                "issue_id": "EX-0001", "file_name": "a.xlsx", "sheet_or_drawing": "집계", "location": "I10", "category": "숨김행·열합산",
+                "accepted": True, "status": "반영완료", "assignee": "이대리", "comment": "수정 반영 완료했습니다",
+                "updated_by": "이대리", "updated_at": "12-03 11:30",
+            }]
+        }
+        upd, cmt = merge_review_decisions(rep, incoming)
+        self.assertEqual(upd, 1)
+        self.assertEqual(cmt, 1)
+        self.assertEqual(rep.issues[0].status, "반영완료")
+        self.assertIn("[김과장] 확인함", rep.issues[0].comment)
+        self.assertIn("[이대리] 수정 반영 완료했습니다", rep.issues[0].comment)
+
+    def test_ai_resolve_model_defaults_when_blank_or_switched(self):
+        self.assertEqual(resolve_model("gemini", ""), "gemini-2.5-flash")
+        self.assertEqual(resolve_model("openai", ""), "gpt-4o-mini")
+        self.assertEqual(resolve_model("ollama", ""), "qwen2.5:7b")
+        # Switching provider resets stale foreign model automatically
+        self.assertEqual(resolve_model("openai", "gemini-2.5-flash"), "gpt-4o-mini")
+        self.assertEqual(resolve_model("gemini", "gpt-4o-mini"), "gemini-2.5-flash")
+        self.assertEqual(resolve_model("gemini", "gemini-2.5-pro"), "gemini-2.5-pro")
+
+    def test_normalize_github_repo(self):
+        self.assertEqual(_normalize_github_repo("https://github.com/user/my-repo.git"), "user/my-repo")
+        self.assertEqual(_normalize_github_repo("user/my-repo/"), "user/my-repo")
+
+    def test_custom_rule_pack_auto_id_and_delete(self):
+        out_path = save_custom_rule_pack("", {
+            "pack_name": "테스트 옹벽 체크",
+            "companion_checks": [{"trigger_keywords": ["옹벽"], "expected_keywords": ["배수공"], "message": "테스트"}],
+        })
+        pack_id = os.path.splitext(os.path.basename(out_path))[0]
+        try:
+            self.assertTrue(pack_id.startswith("pack_custom_"))
+            self.assertTrue(os.path.isfile(out_path))
+            self.assertTrue(delete_custom_rule_pack(pack_id))
+            self.assertFalse(os.path.exists(out_path))
+        finally:
+            if os.path.exists(out_path):
+                os.remove(out_path)
+        with self.assertRaises(ValueError):
+            delete_custom_rule_pack("pack_bridge")
+
+
+if __name__ == "__main__":
+    unittest.main(verbosity=2)

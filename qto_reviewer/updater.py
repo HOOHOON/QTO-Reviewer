@@ -1,0 +1,452 @@
+"""
+Git Releases & Branch Auto-Updater (Runs once on startup).
+Developers upload the latest version to their GitHub repository (either by
+pushing to main/master or tagging a Release vX.Y.Z); end-users NEVER configure
+anything and NEVER need Git installed. On app launch, the program checks once
+for updates and automatically pulls safe code-only files while preserving all
+user caches, outputs, AI settings, and custom rule packs.
+"""
+import io
+import json
+import os
+import re
+import shutil
+import tempfile
+import urllib.error
+import urllib.request
+import zipfile
+from typing import Any, Dict, List, Optional, Tuple
+
+WORKSPACE_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+VERSION_FILE = os.path.join(WORKSPACE_ROOT, "VERSION")
+CONFIG_FILE = os.path.join(WORKSPACE_ROOT, "update_config.json")
+LOCAL_SECRET_FILE = os.path.join(WORKSPACE_ROOT, ".qto_cache", "update_secret.json")
+INSTALLED_COMMIT_FILE = os.path.join(WORKSPACE_ROOT, ".qto_cache", "installed_commit.txt")
+
+# Process-level state so startup check runs strictly ONCE per app launch
+_STARTUP_CHECK_DONE = False
+_STARTUP_RESULT: Dict[str, Any] = {
+    "checked": False,
+    "configured": False,
+    "updated": False,
+    "update_available": False,
+    "current_version": "",
+    "latest_version": "",
+    "message": "",
+    "error": "",
+}
+
+# Whitelist of code files/folders updated during auto-update.
+# NEVER touches .qto_cache/, output/, sample*/, update_config.json, or custom rules!
+SAFE_UPDATE_FILES = (
+    "run_review.py",
+    "requirements.txt",
+    "VERSION",
+    "CHANGELOG.md",
+    "README_사용법.md",
+    "실행하기.bat",
+    "서버모드_실행.bat",
+)
+SAFE_UPDATE_DIRS = (
+    "qto_reviewer",
+    "docs",
+)
+
+
+def get_current_version() -> str:
+    if os.path.exists(VERSION_FILE):
+        try:
+            with open(VERSION_FILE, "r", encoding="utf-8") as fp:
+                v = fp.read().strip()
+                if v:
+                    return v.lstrip("vV")
+        except Exception:
+            pass
+    return "2.1.0"
+
+
+def parse_semver(ver: str) -> Tuple[int, ...]:
+    nums = re.findall(r"\d+", str(ver or ""))
+    return tuple(int(x) for x in nums[:4]) if nums else (0,)
+
+
+def is_newer_version(latest: str, current: str) -> bool:
+    a, b = parse_semver(latest), parse_semver(current)
+    max_len = max(len(a), len(b))
+    a_pad = a + (0,) * (max_len - len(a))
+    b_pad = b + (0,) * (max_len - len(b))
+    return a_pad > b_pad
+
+
+def _read_installed_commit() -> str:
+    if os.path.exists(INSTALLED_COMMIT_FILE):
+        try:
+            with open(INSTALLED_COMMIT_FILE, "r", encoding="utf-8") as fp:
+                return fp.read().strip()
+        except Exception:
+            pass
+    return ""
+
+
+def _write_installed_commit(sha: str) -> None:
+    if not sha:
+        return
+    try:
+        os.makedirs(os.path.dirname(INSTALLED_COMMIT_FILE), exist_ok=True)
+        with open(INSTALLED_COMMIT_FILE, "w", encoding="utf-8") as fp:
+            fp.write(sha.strip())
+    except Exception:
+        pass
+
+
+def load_update_config() -> Dict[str, Any]:
+    cfg: Dict[str, Any] = {
+        "github_repo": "",
+        "github_branch": "",
+        "manifest_url": "",
+        "release_page_url": "",
+        "auto_check_on_start": True,
+        "auto_apply_on_start": True,
+        "token": "",
+    }
+    if os.path.exists(CONFIG_FILE):
+        try:
+            with open(CONFIG_FILE, "r", encoding="utf-8") as fp:
+                cfg.update(json.load(fp))
+        except Exception:
+            pass
+    if os.path.exists(LOCAL_SECRET_FILE):
+        try:
+            with open(LOCAL_SECRET_FILE, "r", encoding="utf-8") as fp:
+                sec = json.load(fp)
+                if sec.get("token"):
+                    cfg["token"] = sec["token"]
+        except Exception:
+            pass
+    return cfg
+
+
+def save_update_config(data: Dict[str, Any]) -> Dict[str, Any]:
+    cur = load_update_config()
+    pub_keys = (
+        "github_repo",
+        "github_branch",
+        "manifest_url",
+        "release_page_url",
+        "auto_check_on_start",
+        "auto_apply_on_start",
+    )
+    pub = {k: cur.get(k) for k in pub_keys}
+    for k in pub_keys:
+        if k in data:
+            pub[k] = data[k] if isinstance(data[k], bool) else str(data[k]).strip()
+    with open(CONFIG_FILE, "w", encoding="utf-8") as fp:
+        json.dump(pub, fp, ensure_ascii=False, indent=2)
+
+    if "token" in data and not str(data["token"]).startswith("****"):
+        os.makedirs(os.path.dirname(LOCAL_SECRET_FILE), exist_ok=True)
+        with open(LOCAL_SECRET_FILE, "w", encoding="utf-8") as fp:
+            json.dump({"token": str(data["token"]).strip()}, fp, ensure_ascii=False, indent=2)
+    return load_update_config()
+
+
+def mask_update_config(cfg: Dict[str, Any]) -> Dict[str, Any]:
+    out = dict(cfg)
+    tok = out.get("token", "")
+    out["token"] = ("****" + tok[-4:]) if len(tok) > 6 else ("****" if tok else "")
+    out["current_version"] = get_current_version()
+    return out
+
+
+def _normalize_github_repo(raw: str) -> str:
+    s = (raw or "").strip()
+    if not s:
+        return ""
+    s = re.sub(r"^https?://github\.com/", "", s, flags=re.I)
+    s = re.sub(r"\.git$", "", s, flags=re.I)
+    return s.strip("/")
+
+
+def _http_get_json(url: str, token: str = "", timeout: int = 4) -> Dict[str, Any]:
+    headers = {"User-Agent": "QTO-Reviewer-Updater/2.2", "Accept": "application/json"}
+    if token:
+        headers["Authorization"] = f"Bearer {token}"
+    req = urllib.request.Request(url, headers=headers)
+    with urllib.request.urlopen(req, timeout=timeout) as resp:
+        return json.loads(resp.read().decode("utf-8"))
+
+
+def _http_get_text(url: str, token: str = "", timeout: int = 4) -> str:
+    headers = {"User-Agent": "QTO-Reviewer-Updater/2.2"}
+    if token:
+        headers["Authorization"] = f"Bearer {token}"
+    req = urllib.request.Request(url, headers=headers)
+    with urllib.request.urlopen(req, timeout=timeout) as resp:
+        return resp.read().decode("utf-8", errors="ignore").strip()
+
+
+def _check_github_branch(
+    gh_repo: str,
+    branch_hint: str,
+    current: str,
+    token: str,
+    timeout: int,
+) -> Optional[Dict[str, Any]]:
+    """
+    Fallback/complement to GitHub Releases: checks the default branch (main/master)
+    directly so simply doing `git push` with a new VERSION or commit is auto-detected!
+    """
+    candidates = [branch_hint] if branch_hint else ["main", "master"]
+    for br in candidates:
+        try:
+            commit_data = _http_get_json(
+                f"https://api.github.com/repos/{gh_repo}/commits/{br}",
+                token=token,
+                timeout=timeout,
+            )
+            remote_sha = str(commit_data.get("sha") or "").strip()
+            commit_msg = str(((commit_data.get("commit") or {}).get("message") or "")).splitlines()[0][:120]
+            remote_ver = current
+            try:
+                raw_ver = _http_get_text(
+                    f"https://raw.githubusercontent.com/{gh_repo}/{br}/VERSION",
+                    token=token,
+                    timeout=timeout,
+                )
+                if raw_ver and len(raw_ver) < 32:
+                    remote_ver = raw_ver.lstrip("vV").strip()
+            except Exception:
+                pass
+
+            local_sha = _read_installed_commit()
+            ver_newer = is_newer_version(remote_ver, current)
+            sha_changed = bool(local_sha and remote_sha and local_sha != remote_sha)
+            if not local_sha and remote_sha and not ver_newer:
+                # Record baseline commit on first check so future git pushes are detected
+                _write_installed_commit(remote_sha)
+
+            return {
+                "latest_version": remote_ver,
+                "commit_sha": remote_sha,
+                "branch": br,
+                "release_url": f"https://github.com/{gh_repo}/commits/{br}",
+                "download_url": f"https://github.com/{gh_repo}/archive/refs/heads/{br}.zip",
+                "notes": commit_msg,
+                "update_available": ver_newer or sha_changed,
+            }
+        except urllib.error.HTTPError as he:
+            if he.code == 404:
+                continue
+            raise
+    return None
+
+
+def check_for_updates(timeout: int = 4) -> Dict[str, Any]:
+    """
+    Check configured GitHub repository (Releases first, then main/master branch push)
+    or custom manifest_url (HTTP or local/NAS path) for a newer version.
+    Never raises; returns clean status dict even when offline.
+    """
+    current = get_current_version()
+    cfg = load_update_config()
+    gh_repo = _normalize_github_repo(cfg.get("github_repo") or "")
+    gh_branch = (cfg.get("github_branch") or "").strip()
+    manifest_url = (cfg.get("manifest_url") or "").strip()
+    token = (cfg.get("token") or "").strip()
+
+    base: Dict[str, Any] = {
+        "configured": bool(gh_repo or manifest_url),
+        "update_available": False,
+        "current_version": current,
+        "latest_version": current,
+        "commit_sha": "",
+        "release_url": cfg.get("release_page_url") or (f"https://github.com/{gh_repo}/releases" if gh_repo else ""),
+        "download_url": "",
+        "notes": "",
+        "error": "",
+    }
+    if not base["configured"]:
+        return base
+
+    try:
+        if manifest_url:
+            if manifest_url.lower().startswith(("http://", "https://")):
+                data = _http_get_json(manifest_url, token=token, timeout=timeout)
+            else:
+                with open(manifest_url, "r", encoding="utf-8") as fp:
+                    data = json.load(fp)
+            latest = str(data.get("version", current)).lstrip("vV")
+            base["latest_version"] = latest
+            base["release_url"] = str(data.get("release_url") or base["release_url"])
+            base["download_url"] = str(data.get("download_url") or "")
+            base["notes"] = str(data.get("notes") or "")[:600]
+            base["update_available"] = is_newer_version(latest, current)
+            return base
+
+        # 1) Try GitHub Releases API first
+        try:
+            api_url = f"https://api.github.com/repos/{gh_repo}/releases/latest"
+            data = _http_get_json(api_url, token=token, timeout=timeout)
+            tag = str(data.get("tag_name") or "").lstrip("vV")
+            if tag and is_newer_version(tag, current):
+                dl_url = ""
+                for asset in data.get("assets") or []:
+                    aname = str(asset.get("name") or "").lower()
+                    if aname.endswith(".zip"):
+                        dl_url = asset.get("browser_download_url") or ""
+                        break
+                if not dl_url:
+                    dl_url = data.get("zipball_url") or ""
+                base["latest_version"] = tag
+                base["release_url"] = data.get("html_url") or f"https://github.com/{gh_repo}/releases"
+                base["download_url"] = dl_url
+                base["notes"] = str(data.get("body") or "")[:600]
+                base["update_available"] = True
+                return base
+        except urllib.error.HTTPError as he:
+            if he.code != 404:
+                raise
+
+        # 2) Also check direct Git branch upload (main / master)
+        br_info = _check_github_branch(gh_repo, gh_branch, current, token, timeout)
+        if br_info:
+            base.update(br_info)
+        return base
+    except Exception as exc:
+        base["error"] = f"업데이트 확인 건너뜀 (오프라인 또는 저장소 연결 불가): {type(exc).__name__}"
+        return base
+
+
+def apply_release_zip_update(download_url: Optional[str] = None, commit_sha: str = "") -> Dict[str, Any]:
+    """
+    Download latest release/branch ZIP (HTTP/HTTPS or shared NAS path) and safely overwrite ONLY
+    whitelisted application code files. Preserves .qto_cache/, output/, update_config.json,
+    and any user-created custom rule packs!
+    """
+    info = check_for_updates(timeout=10) if not download_url else {}
+    url = (download_url or info.get("download_url") or "").strip()
+    sha = commit_sha or info.get("commit_sha", "")
+    if not url:
+        raise RuntimeError("자동 업데이트 ZIP 다운로드 주소를 찾지 못했습니다.")
+
+    cfg = load_update_config()
+    token = (cfg.get("token") or "").strip()
+
+    if url.lower().startswith(("http://", "https://")):
+        headers = {"User-Agent": "QTO-Reviewer-Updater/2.2"}
+        if token:
+            headers["Authorization"] = f"Bearer {token}"
+        req = urllib.request.Request(url, headers=headers)
+        with urllib.request.urlopen(req, timeout=60) as resp:
+            raw_zip = resp.read()
+    else:
+        with open(url, "rb") as fp:
+            raw_zip = fp.read()
+
+    updated_files: List[str] = []
+    with tempfile.TemporaryDirectory(prefix="qto_upd_") as tmpdir:
+        with zipfile.ZipFile(io.BytesIO(raw_zip)) as zf:
+            zf.extractall(tmpdir)
+        # Handle GitHub zipball/branch-archive single root folder
+        src_root = tmpdir
+        entries = [e for e in os.listdir(tmpdir) if not e.startswith("__MACOSX")]
+        if len(entries) == 1 and os.path.isdir(os.path.join(tmpdir, entries[0])):
+            cand = os.path.join(tmpdir, entries[0])
+            if os.path.exists(os.path.join(cand, "qto_reviewer")):
+                src_root = cand
+
+        for fn in SAFE_UPDATE_FILES:
+            sp = os.path.join(src_root, fn)
+            if os.path.isfile(sp):
+                shutil.copy2(sp, os.path.join(WORKSPACE_ROOT, fn))
+                updated_files.append(fn)
+
+        for dname in SAFE_UPDATE_DIRS:
+            sd = os.path.join(src_root, dname)
+            if not os.path.isdir(sd):
+                continue
+            for root, _, files in os.walk(sd):
+                rel = os.path.relpath(root, src_root)
+                dst_dir = os.path.join(WORKSPACE_ROOT, rel)
+                os.makedirs(dst_dir, exist_ok=True)
+                for fn in files:
+                    sp = os.path.join(root, fn)
+                    dp = os.path.join(dst_dir, fn)
+                    shutil.copy2(sp, dp)
+                    updated_files.append(os.path.join(rel, fn))
+
+    if sha:
+        _write_installed_commit(sha)
+
+    new_ver = get_current_version()
+    return {
+        "ok": True,
+        "new_version": new_ver,
+        "updated_file_count": len(updated_files),
+        "message": f"최신 버전(v{new_ver})이 자동으로 반영되었습니다 ({len(updated_files)}개 파일).",
+    }
+
+
+def run_startup_auto_update_once(timeout: int = 4, force: bool = False) -> Dict[str, Any]:
+    """
+    Run Git update check & automatic fetch STRICTLY ONCE on app startup.
+    - Never blocks offline startup (fast timeout, never raises).
+    - Protects developer working trees containing a `.git` folder from accidental overwrite.
+    - On end-user PCs, automatically downloads and applies the latest version before UI starts.
+    """
+    global _STARTUP_CHECK_DONE, _STARTUP_RESULT
+    if _STARTUP_CHECK_DONE and not force:
+        return dict(_STARTUP_RESULT)
+
+    _STARTUP_CHECK_DONE = True
+    cur_ver = get_current_version()
+    cfg = load_update_config()
+    if not cfg.get("auto_check_on_start", True):
+        _STARTUP_RESULT = {
+            "checked": True,
+            "configured": False,
+            "updated": False,
+            "update_available": False,
+            "current_version": cur_ver,
+            "latest_version": cur_ver,
+            "message": "",
+            "error": "",
+        }
+        return dict(_STARTUP_RESULT)
+
+    info = check_for_updates(timeout=timeout)
+    res: Dict[str, Any] = {
+        "checked": True,
+        "configured": bool(info.get("configured")),
+        "updated": False,
+        "update_available": bool(info.get("update_available")),
+        "current_version": cur_ver,
+        "latest_version": info.get("latest_version", cur_ver),
+        "release_url": info.get("release_url", ""),
+        "download_url": info.get("download_url", ""),
+        "notes": info.get("notes", ""),
+        "message": "",
+        "error": info.get("error", ""),
+    }
+
+    is_dev_git_repo = os.path.isdir(os.path.join(WORKSPACE_ROOT, ".git"))
+    if res["update_available"] and res["download_url"] and cfg.get("auto_apply_on_start", True) and not is_dev_git_repo:
+        try:
+            applied = apply_release_zip_update(
+                download_url=res["download_url"],
+                commit_sha=info.get("commit_sha", ""),
+            )
+            res["updated"] = True
+            res["update_available"] = False
+            res["current_version"] = applied["new_version"]
+            res["latest_version"] = applied["new_version"]
+            res["message"] = f"최신 버전 v{applied['new_version']}을(를) Git에서 자동으로 받아 적용했습니다."
+        except Exception as exc:
+            res["error"] = f"자동 업데이트 적용 실패: {type(exc).__name__}"
+
+    _STARTUP_RESULT = res
+    return dict(_STARTUP_RESULT)
+
+
+def get_startup_update_status() -> Dict[str, Any]:
+    return dict(_STARTUP_RESULT)

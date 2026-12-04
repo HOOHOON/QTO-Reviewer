@@ -1,0 +1,34 @@
+{
+  "pack_id": "pack_bridge",
+  "pack_name": "교량(PSC/강교/RC) 수량산출 기준 팩",
+  "priority": 2,
+  "structure_types": ["교량", "거더교", "라멘교", "강교", "자전거교", "가교", "옹벽"],
+  "reference_docs": [
+    "도로교 설계기준 / 국토교통부 건설공사 수량산출기준",
+    "건설공사 표준품셈 (교량공)"
+  ],
+  "sanity_ratios": {
+    "bridge_abutment_pier": {
+      "label": "교량 하부공 (교대·교각)",
+      "rebar_kg_per_m3": [70.0, 180.0],
+      "formwork_m2_per_m3": [1.0, 3.2]
+    },
+    "bridge_slab_girder": {
+      "label": "교량 상부공 (슬래브·거더)",
+      "rebar_kg_per_m3": [110.0, 260.0],
+      "formwork_m2_per_m3": [1.5, 4.5]
+    }
+  },
+  "companion_checks": [
+    {
+      "trigger_keywords": ["PSC", "거더", "BICON", "강연선", "텐던"],
+      "expected_keywords": ["쉬스관", "정착구", "그라우팅", "긴장"],
+      "message": "PSC/거더 공종 반영 시 쉬스관·정착구·긴장·그라우팅 연계 수량 누락 여부 확인"
+    },
+    {
+      "trigger_keywords": ["교대", "교각", "받침"],
+      "expected_keywords": ["교량받침", "신축이음", "배수구", "무수축모르타르"],
+      "message": "교량 본체 공종 반영 시 교량받침·신축이음·받침모르타르·교면배수구 누락 여부 확인"
+    }
+  ]
+}

@@ -1,0 +1,43 @@
+# =====================================================================
+# 회사 보안 보호: 도면·수량산출서·표준편람 PDF·캐시·API키는 절대 Git 업로드 금지!
+# =====================================================================
+sample/
+sample_*/
+output/
+.qto_cache/
+*.dwg
+*.dxf
+*.xlsx
+*.xls
+*.xlsm
+*.pdf
+*.zip
+*.qto.json
+*.db
+*.sqlite*
+
+# Python & IDE
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+dist/
+build/
+*.spec
+.vscode/
+.idea/
+*.log
+*.tmp
+~$*
+
+# 로컬 사용자 설정 (API 키·토큰 유출 방지)
+ai_settings.json
+update_token.txt
+
+# 내부 전용 작업 스크립트·체크포인트 (공개 저장소 제외)
+split_log.txt
+split_pdf.py
+docs/CHECKPOINT_현재상태_및_고도화로드맵.md
+tests/audit_all_5_*.py
+tests/export_5project_master.py
+tests/run_blind_tests.py
