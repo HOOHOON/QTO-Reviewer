@@ -29,14 +29,18 @@ def main():
     parser.add_argument("--no-update", action="store_true", help="실행 시 최초 1회 Git 자동 업데이트 확인 생략")
     args = parser.parse_args()
 
-    # 실행 시 최초 1회 Git 최신 버전 확인 및 자동 반영 (오프라인이면 4초 이내 조용히 통과)
+    # 실행 시 최초 1회 Git 최신 버전 확인만 수행 (자동 덮어쓰기 안 함 — 사용자가 UI에서 [업데이트하기] 클릭 시 적용)
     if not args.no_update:
         try:
             from qto_reviewer.updater import run_startup_auto_update_once
 
             upd = run_startup_auto_update_once(timeout=4)
-            if upd.get("updated"):
-                print(f"[자동 업데이트] {upd.get('message')}", flush=True)
+            if upd.get("update_available"):
+                print(
+                    f"[업데이트 안내] 새 버전 v{upd.get('latest_version')}이 있습니다. "
+                    f"화면 상단 [업데이트하기] 버튼을 눌러 업데이트할 수 있습니다.",
+                    flush=True,
+                )
         except Exception:
             pass
 

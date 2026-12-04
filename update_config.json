@@ -4,5 +4,5 @@
   "manifest_url": "",
   "release_page_url": "https://github.com/HOOHOON/QTO-Reviewer/releases",
   "auto_check_on_start": true,
-  "auto_apply_on_start": true
+  "auto_apply_on_start": false
 }

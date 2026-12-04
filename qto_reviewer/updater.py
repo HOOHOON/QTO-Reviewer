@@ -107,7 +107,7 @@ def load_update_config() -> Dict[str, Any]:
         "manifest_url": "",
         "release_page_url": "",
         "auto_check_on_start": True,
-        "auto_apply_on_start": True,
+        "auto_apply_on_start": False,
         "token": "",
     }
     if os.path.exists(CONFIG_FILE):
@@ -403,16 +403,17 @@ def apply_release_zip_update(download_url: Optional[str] = None, commit_sha: str
         "ok": True,
         "new_version": new_ver,
         "updated_file_count": len(updated_files),
-        "message": f"최신 버전(v{new_ver})이 자동으로 반영되었습니다 ({len(updated_files)}개 파일).",
+        "message": f"v{new_ver} 업데이트 완료 ({len(updated_files)}개 파일 반영). 프로그램을 닫고 다시 실행하면 새 버전이 적용됩니다.",
     }
 
 
 def run_startup_auto_update_once(timeout: int = 4, force: bool = False) -> Dict[str, Any]:
     """
-    Run Git update check & automatic fetch STRICTLY ONCE on app startup.
+    Run Git update check STRICTLY ONCE on app startup (notify-only by default).
     - Never blocks offline startup (fast timeout, never raises).
+    - Never overwrites files automatically unless auto_apply_on_start is explicitly True;
+      users click the [⚡ 업데이트하기] button in the UI only when they want to update.
     - Protects developer working trees containing a `.git` folder from accidental overwrite.
-    - On end-user PCs, automatically downloads and applies the latest version before UI starts.
     """
     global _STARTUP_CHECK_DONE, _STARTUP_RESULT
     if _STARTUP_CHECK_DONE and not force:
@@ -442,6 +443,7 @@ def run_startup_auto_update_once(timeout: int = 4, force: bool = False) -> Dict[
         "update_available": bool(info.get("update_available")),
         "current_version": cur_ver,
         "latest_version": info.get("latest_version", cur_ver),
+        "commit_sha": info.get("commit_sha", ""),
         "release_url": info.get("release_url", ""),
         "download_url": info.get("download_url", ""),
         "notes": info.get("notes", ""),
@@ -450,7 +452,7 @@ def run_startup_auto_update_once(timeout: int = 4, force: bool = False) -> Dict[
     }
 
     is_dev_git_repo = os.path.isdir(os.path.join(WORKSPACE_ROOT, ".git"))
-    if res["update_available"] and res["download_url"] and cfg.get("auto_apply_on_start", True) and not is_dev_git_repo:
+    if res["update_available"] and res["download_url"] and cfg.get("auto_apply_on_start", False) and not is_dev_git_repo:
         try:
             applied = apply_release_zip_update(
                 download_url=res["download_url"],

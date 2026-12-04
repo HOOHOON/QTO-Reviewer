@@ -268,15 +268,22 @@ class TestScenariosE2E(unittest.TestCase):
                 updater.INSTALLED_COMMIT_FILE = os.path.join(td, ".qto_cache", "installed_commit.txt")
                 updater._STARTUP_CHECK_DONE = False
 
-                # First startup call auto-detects and auto-applies latest version!
+                # First startup call detects update WITHOUT overwriting files (notify-only!)
                 first_res = updater.run_startup_auto_update_once(timeout=5)
                 self.assertTrue(first_res["checked"])
-                self.assertTrue(first_res["updated"])
-                self.assertEqual(updater.get_current_version(), "2.2.0")
+                self.assertTrue(first_res["update_available"])
+                self.assertFalse(first_res["updated"])
+                self.assertEqual(first_res["latest_version"], "2.2.0")
+                self.assertEqual(updater.get_current_version(), "2.1.0")
 
                 # Second call in same launch does NOT re-run (strictly once on startup!)
                 second_res = updater.run_startup_auto_update_once(timeout=5)
-                self.assertEqual(second_res["current_version"], "2.2.0")
+                self.assertEqual(second_res["latest_version"], "2.2.0")
+
+                # User explicitly clicks [업데이트하기] -> safely applies update!
+                applied = updater.apply_release_zip_update(first_res["download_url"])
+                self.assertTrue(applied["ok"])
+                self.assertEqual(updater.get_current_version(), "2.2.0")
 
                 # Code updated:
                 with open(os.path.join(td, "run_review.py"), encoding="utf-8") as f:
@@ -316,6 +323,7 @@ class TestScenariosE2E(unittest.TestCase):
         html_txt = html_raw.decode("utf-8")
         self.assertIn("helpModal", html_txt)
         self.assertIn("우리 팀 맞춤 체크 규칙", html_txt)
+        self.assertIn("⚡ 업데이트하기", html_txt)
         self.assertNotIn("updRepo", html_txt)
 
         # Save & delete custom checklist pack WITHOUT English pack_id

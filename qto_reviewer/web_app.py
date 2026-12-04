@@ -262,9 +262,9 @@ HTML_PAGE = r"""<!DOCTYPE html>
 <div class="update-banner" id="updateBanner">
   <div id="updateText">🔔 새 버전이 확인되었습니다!</div>
   <div style="display:flex;gap:6px;align-items:center;">
-    <button class="btn btn-ghost" id="btnOpenRelease" onclick="openReleasePage()">🌐 Git에서 보기</button>
-    <button class="btn btn-green" id="btnApplyUpdate" onclick="applyAutoUpdate()">⚡ 지금 자동 업데이트</button>
-    <button class="btn btn-ghost" style="padding:4px 8px;" onclick="document.getElementById('updateBanner').classList.remove('show')">✕</button>
+    <button class="btn btn-green" id="btnApplyUpdate" onclick="applyAutoUpdate()">⚡ 업데이트하기</button>
+    <button class="btn btn-ghost" id="btnOpenRelease" onclick="openReleasePage()">🌐 변경내용 보기</button>
+    <button class="btn btn-ghost" style="padding:4px 9px;" onclick="document.getElementById('updateBanner').classList.remove('show')">나중에</button>
   </div>
 </div>
 
@@ -463,7 +463,7 @@ HTML_PAGE = r"""<!DOCTYPE html>
     </div>
     <div class="faq-item">
       <b>Q. 새 버전 업데이트는 어떻게 받나요?</b>
-      따로 설정하실 필요가 없습니다. 프로그램을 <b>실행할 때 처음 1회</b> 자동으로 최신 버전을 확인해 반영합니다.
+      따로 설정하실 필요가 없습니다. 프로그램을 <b>실행할 때 처음 1회</b> 최신 버전을 자동으로 확인해 상단에 알림 배너를 띄워줍니다. 원하실 때 <b>[⚡ 업데이트하기]</b> 버튼을 누르면 바로 업데이트되고, 원하지 않으시면 <b>[나중에]</b>를 눌러 기존 버전으로 계속 사용하실 수 있습니다.
     </div>
     <div class="faq-item">
       <b>Q. 상단 [CAD] · [인쇄영역한정] 체크박스는 뭔가요?</b>
@@ -687,7 +687,7 @@ function showStartupUpdateBanner(info) {
     banner.classList.add('show');
   } else if (info.update_available) {
     const notes = info.notes ? ` — ${info.notes.split('\n')[0].slice(0, 70)}` : '';
-    document.getElementById('updateText').textContent = `🔔 Git에 최신 버전 v${info.latest_version}이 올라와 있습니다! (현재 v${info.current_version})${notes}`;
+    document.getElementById('updateText').textContent = `🔔 새 버전 v${info.latest_version} 이 있습니다! (현재 v${info.current_version})${notes}`;
     document.getElementById('btnApplyUpdate').style.display = info.download_url ? 'inline-block' : 'none';
     document.getElementById('btnOpenRelease').style.display = info.release_url ? 'inline-block' : 'none';
     banner.classList.add('show');
@@ -730,17 +730,30 @@ async function openOutputFolder() {
 
 async function applyAutoUpdate() {
   if (!UPDATE_INFO || !UPDATE_INFO.download_url) return openReleasePage();
-  if (!confirm(`v${UPDATE_INFO.latest_version}으로 자동 업데이트할까요?\n(캐시·출력물·AI 설정·커스텀 룰팩은 그대로 보존됩니다)`)) return;
+  if (!confirm(`새 버전(v${UPDATE_INFO.latest_version})으로 업데이트할까요?\n(기존 캐시·결과물·AI 설정·맞춤 체크 규칙은 그대로 보존됩니다)`)) return;
+  const btn = document.getElementById('btnApplyUpdate');
+  btn.disabled = true;
+  btn.textContent = '⏳ 업데이트 중...';
   document.getElementById('statusPill').textContent = '새 버전 다운로드 및 반영 중...';
-  const res = await apiFetch('/api/update_apply', {
-    method: 'POST', headers: {'Content-Type': 'application/json'},
-    body: JSON.stringify({download_url: UPDATE_INFO.download_url})
-  });
-  const data = await res.json();
-  if (!res.ok) return alert('업데이트 실패: ' + (data.error || ''));
-  alert(data.message);
-  document.getElementById('updateBanner').classList.remove('show');
-  document.getElementById('statusPill').textContent = '업데이트 완료 (재시작 필요)';
+  try {
+    const res = await apiFetch('/api/update_apply', {
+      method: 'POST', headers: {'Content-Type': 'application/json'},
+      body: JSON.stringify({
+        download_url: UPDATE_INFO.download_url,
+        commit_sha: UPDATE_INFO.commit_sha || '',
+      })
+    });
+    const data = await res.json();
+    if (!res.ok) throw new Error(data.error || '업데이트 실패');
+    alert(data.message);
+    document.getElementById('updateBanner').classList.remove('show');
+    document.getElementById('statusPill').textContent = '업데이트 완료 (재시작 필요)';
+  } catch (e) {
+    alert('업데이트 실패: ' + e.message);
+    btn.disabled = false;
+    btn.textContent = '⚡ 업데이트하기';
+    document.getElementById('statusPill').textContent = '업데이트 실패';
+  }
 }
 
 function updateAiBadge(ai) {
@@ -1894,7 +1907,10 @@ class WorkbenchHandler(BaseHTTPRequestHandler):
 
         elif parsed.path == "/api/update_apply":
             try:
-                res = apply_release_zip_update(body.get("download_url"))
+                res = apply_release_zip_update(
+                    body.get("download_url"),
+                    commit_sha=body.get("commit_sha", ""),
+                )
                 self._send_json(res)
             except Exception as exc:
                 self._send_json({"error": str(exc)}, 400)
