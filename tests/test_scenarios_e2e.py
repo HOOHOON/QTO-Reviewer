@@ -145,6 +145,38 @@ class TestScenariosE2E(unittest.TestCase):
         self.assertEqual(rep["project_name"], "테스트프로젝트")
         self.assertTrue(any(i["category"] == "수식에러" for i in rep["issues"]))
 
+        # 2C: Local multi-folder ZIP (도면/ + 수량/ split at root!) through /api/run_zip_local + /api/progress
+        with tempfile.TemporaryDirectory() as td:
+            local_zip = os.path.join(td, "분리폴더_현장.zip")
+            with zipfile.ZipFile(local_zip, "w") as zf:
+                zf.writestr("수량/01.토공/01_토공_수량산출서.xlsx", xbuf.getvalue())
+                zf.writestr("도면/01.일반도/readme.txt", "dummy drawing folder")
+            st_l, _, raw_l = self._req("/api/run_zip_local", "POST", sid="s2_local_zip", body={
+                "zip_path": local_zip,
+                "include_cad": False,
+                "print_area_only": True,
+            })
+            self.assertEqual(st_l, 200, raw_l.decode("utf-8", errors="ignore"))
+            rep_l = json.loads(raw_l.decode("utf-8"))
+            self.assertEqual(rep_l["project_name"], "분리폴더_현장")
+            self.assertTrue(any(i["category"] == "수식에러" for i in rep_l["issues"]))
+
+            st_p, _, raw_p = self._req("/api/progress", "GET", sid="s2_local_zip")
+            self.assertEqual(st_p, 200)
+            prog = json.loads(raw_p.decode("utf-8"))
+            self.assertEqual(prog["percent"], 100)
+            self.assertIn("eta_text", prog)
+            self.assertIn("step", prog)
+
+            # Verify /api/excel_preview highlights the exact target cell with formula + value
+            ex_iss = next(i for i in rep_l["issues"] if i["category"] == "수식에러")
+            st_ep, _, raw_ep = self._req(f"/api/excel_preview?issue_id={ex_iss['issue_id']}", "GET", sid="s2_local_zip")
+            self.assertEqual(st_ep, 200, raw_ep.decode("utf-8", errors="ignore"))
+            ep = json.loads(raw_ep.decode("utf-8"))
+            self.assertTrue(ep["ok"])
+            self.assertGreater(len(ep["rows"]), 0)
+            self.assertTrue(any(c["is_target"] for r in ep["rows"] for c in r["cells"]))
+
     # ------------------------------------------------------------------
     # S3: Real-time shared ?run=<id> collaboration + XSS-safe HTML + Excel + COM
     # ------------------------------------------------------------------

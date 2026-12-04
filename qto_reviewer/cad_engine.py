@@ -1,3 +1,4 @@
+import ctypes
 import glob
 import hashlib
 import json
@@ -5,8 +6,9 @@ import os
 import re
 import shutil
 import subprocess
+import time
 from collections import Counter, defaultdict
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Callable, Dict, List, Optional, Tuple
 
 from .models import AuditIssue, RebarRowSummary
 
@@ -32,10 +34,35 @@ def find_oda_converter() -> Optional[str]:
     return shutil.which("ODAFileConverter")
 
 
-def batch_convert_dwgs_to_dxf(dwg_files: List[str], cache_dir: str) -> Dict[str, str]:
+def _hide_process_windows(target_pid: int) -> None:
+    """Belt-and-suspenders Win32 guard to keep ODAFileConverter Qt GUI windows completely hidden."""
+    if os.name != "nt":
+        return
+    try:
+        user32 = ctypes.windll.user32
+        enum_proc = ctypes.WINFUNCTYPE(ctypes.c_bool, ctypes.c_void_p, ctypes.c_void_p)
+
+        def _cb(hwnd, _lparam):
+            pid = ctypes.c_ulong()
+            user32.GetWindowThreadProcessId(hwnd, ctypes.byref(pid))
+            if pid.value == target_pid and user32.IsWindowVisible(hwnd):
+                user32.ShowWindow(hwnd, 0)  # SW_HIDE
+            return True
+
+        user32.EnumWindows(enum_proc(_cb), 0)
+    except Exception:
+        pass
+
+
+def batch_convert_dwgs_to_dxf(
+    dwg_files: List[str],
+    cache_dir: str,
+    progress_cb: Optional[Callable[[int, int, str], None]] = None,
+) -> Dict[str, str]:
     """
-    Batch-convert DWG files to ACAD2018 ASCII DXF using ODAFileConverter,
-    caching by (path, size, mtime) so repeat runs are instant.
+    Batch-convert DWG files to ACAD2018 ASCII DXF using ODAFileConverter completely hidden
+    (zero GUI popup!), caching by (path, size, mtime) so repeat runs are instant.
+    Calls optional progress_cb(done_count, total_count, detail_text) live during conversion.
     Returns {original_dwg_path: dxf_path}.
     """
     os.makedirs(cache_dir, exist_ok=True)
@@ -56,7 +83,11 @@ def batch_convert_dwgs_to_dxf(dwg_files: List[str], cache_dir: str) -> Dict[str,
         else:
             need_convert.append((src, f"{safe_base}_{sig}.dwg", final_dxf))
 
+    total_dwgs = len(dwg_files)
+    cached_cnt = len(result)
     if not need_convert:
+        if progress_cb and total_dwgs:
+            progress_cb(total_dwgs, total_dwgs, f"도면 캐시 재사용 ({total_dwgs}개 즉시 준비)")
         return result
 
     oda = find_oda_converter()
@@ -72,16 +103,60 @@ def batch_convert_dwgs_to_dxf(dwg_files: List[str], cache_dir: str) -> Dict[str,
     os.makedirs(stage_in, exist_ok=True)
     os.makedirs(stage_out, exist_ok=True)
 
+    staged_to_src: Dict[str, str] = {}
     for src, staged_dwg, _ in need_convert:
         shutil.copy2(src, os.path.join(stage_in, staged_dwg))
+        staged_to_src[os.path.splitext(staged_dwg)[0].lower() + ".dxf"] = src
+
+    if progress_cb:
+        progress_cb(cached_cnt, total_dwgs, f"백그라운드 도면 변환 시작 (신규 {len(need_convert)}개 / 전체 {total_dwgs}개)")
 
     try:
-        subprocess.run(
+        si = None
+        if os.name == "nt":
+            si = subprocess.STARTUPINFO()
+            si.dwFlags |= subprocess.STARTF_USESHOWWINDOW
+            si.wShowWindow = 0  # SW_HIDE — suppresses ODA Qt GUI window cleanly!
+
+        proc = subprocess.Popen(
             [oda, stage_in, stage_out, "ACAD2018", "DXF", "0", "1", "*.dwg"],
-            check=False,
-            timeout=300,
+            startupinfo=si,
             creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
         )
+        t_start = time.time()
+        last_reported = -1
+        while proc.poll() is None:
+            _hide_process_windows(proc.pid)
+            if progress_cb:
+                try:
+                    dxf_entries = [fn for fn in os.listdir(stage_out) if fn.lower().endswith(".dxf")]
+                    done_now = len(dxf_entries)
+                except Exception:
+                    dxf_entries = []
+                    done_now = 0
+                if done_now != last_reported:
+                    last_reported = done_now
+                    latest_hint = ""
+                    if dxf_entries:
+                        try:
+                            newest = max(dxf_entries, key=lambda fn: os.path.getmtime(os.path.join(stage_out, fn)))
+                            orig_p = staged_to_src.get(newest.lower(), "")
+                            if orig_p:
+                                latest_hint = f" · 최근: {os.path.basename(orig_p)}"
+                        except Exception:
+                            pass
+                    progress_cb(
+                        min(cached_cnt + done_now, total_dwgs),
+                        total_dwgs,
+                        f"백그라운드 도면 변환 중 ({done_now}/{len(need_convert)}개 완료{latest_hint})",
+                    )
+            if time.time() - t_start > 300:
+                try:
+                    proc.kill()
+                except Exception:
+                    pass
+                break
+            time.sleep(0.12)
     except Exception:
         pass
 
@@ -91,6 +166,9 @@ def batch_convert_dwgs_to_dxf(dwg_files: List[str], cache_dir: str) -> Dict[str,
         if os.path.exists(out_path) and os.path.getsize(out_path) > 100:
             shutil.move(out_path, final_dxf)
             result[src] = final_dxf
+
+    if progress_cb:
+        progress_cb(len(result), total_dwgs, f"도면 변환 완료 ({len(result)}/{total_dwgs}개)")
 
     shutil.rmtree(stage_in, ignore_errors=True)
     shutil.rmtree(stage_out, ignore_errors=True)

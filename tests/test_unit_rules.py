@@ -9,6 +9,7 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 from qto_reviewer.ai_client import resolve_model
 from qto_reviewer.cad_engine import _normalize_steel_spec, _parse_float
 from qto_reviewer.cad_geometry import extract_dxf_geometry_summary, render_dxf_region_svg
+from qto_reviewer.excel_preview import parse_location_cells
 from qto_reviewer.exporter import merge_review_decisions
 from qto_reviewer.models import AuditIssue, ReviewReport
 from qto_reviewer.rule_builder import delete_custom_rule_pack, save_custom_rule_pack
@@ -133,6 +134,42 @@ class TestUniversalParsers(unittest.TestCase):
                 os.remove(out_path)
         with self.assertRaises(ValueError):
             delete_custom_rule_pack("pack_bridge")
+
+    def test_excel_preview_location_parser(self):
+        self.assertEqual(parse_location_cells("I45"), [(45, 9)])
+        self.assertEqual(parse_location_cells("H12 / H28"), [(12, 8), (28, 8)])
+        rng = parse_location_cells("Q4:R6 (6셀)")
+        self.assertEqual(len(rng), 6)
+        self.assertIn((4, 17), rng)
+        self.assertIn((6, 18), rng)
+        self.assertEqual(parse_location_cells("15행"), [(15, 1)])
+
+    def test_revision_order_excel_has_zero_live_formula_corruption(self):
+        import tempfile, zipfile
+        from qto_reviewer.exporter import export_revision_order_excel
+
+        bad_issue = AuditIssue(
+            "EX-0001", "확정오류", "EXCEL", "외부링크불일치",
+            "test.xlsx", "", "집계표", "I40", "항목\x00\x0b\x1f테스트",
+            10.0, float("nan"), -2.0, "m3",
+            "='[76]수직구 가시설집계'!I40",
+            "=SUM(F5:F18) 근거", "=수정지시",
+        )
+        rep = ReviewReport(".", "test_proj", ["common_ks"], issues=[bad_issue])
+        with tempfile.TemporaryDirectory() as td:
+            out_p = os.path.join(td, "수정지시서_test.xlsx")
+            export_revision_order_excel(rep, out_p)
+            with zipfile.ZipFile(out_p) as zf:
+                s2 = zf.read("xl/worksheets/sheet2.xml").decode("utf-8")
+            self.assertNotIn("<f>", s2)
+            self.assertNotIn("<f ", s2)
+            import openpyxl
+            wb = openpyxl.load_workbook(out_p, data_only=False)
+            ws = wb["수정지시서(검토의견서)"]
+            self.assertEqual(ws.cell(4, 14).data_type, "s")
+            self.assertEqual(ws.cell(4, 14).value, "='[76]수직구 가시설집계'!I40")
+            self.assertEqual(ws.cell(4, 9).value, "항목테스트")
+            wb.close()
 
 
 if __name__ == "__main__":

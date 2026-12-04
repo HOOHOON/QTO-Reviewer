@@ -81,6 +81,19 @@ def load_report_sqlite(run_id: int, db_path: str) -> Optional[Dict[str, Any]]:
         conn.close()
 
 
+def _extract_trade_label(file_path: str, project_dir: str) -> str:
+    """Derive a clean human-readable subfolder/공종 label from a file's path inside project_dir."""
+    try:
+        rel_dir = os.path.relpath(os.path.dirname(os.path.abspath(file_path)), os.path.abspath(project_dir))
+        if rel_dir and rel_dir != "." and not rel_dir.startswith(".."):
+            parts = [p for p in rel_dir.replace("\\", "/").split("/") if p]
+            if parts:
+                return " / ".join(parts[-2:])
+    except Exception:
+        pass
+    return os.path.splitext(os.path.basename(file_path))[0][:24]
+
+
 def run_project_review(
     project_dir: str,
     rule_packs: Optional[List[str]] = None,
@@ -89,6 +102,7 @@ def run_project_review(
     cfg: Optional[ScopeConfig] = None,
     cache_root: Optional[str] = None,
     progress_cb: Optional[Callable[[str], None]] = None,
+    status_cb: Optional[Callable[..., None]] = None,
 ) -> ReviewReport:
     """
     End-to-end universal QTO review pipeline for ANY civil/structural project folder.
@@ -107,13 +121,30 @@ def run_project_review(
         if progress_cb:
             progress_cb(msg)
 
+    def emit(stage: str, detail: str, pct: int, step: int = 1, trade: str = ""):
+        if status_cb:
+            try:
+                status_cb(stage, detail, max(0, min(100, int(pct))), step=step, trade=trade)
+            except TypeError:
+                status_cb(stage, detail, max(0, min(100, int(pct))))
+
+    emit("1/4 단계 · 프로젝트 파일 탐색 중", f"{project_name} 폴더 스캔 중...", 4, step=1, trade="파일 탐색")
     log(f"[1/4] 프로젝트 스캔 중: {project_name}")
     excel_files, cad_files, skipped = discover_project_files(project_dir, cfg, dedupe_revisions=True)
+    cad_total_planned = len(cad_files) if include_cad else 0
+    emit(
+        "1/4 단계 · 파일 탐색 완료",
+        f"엑셀 {len(excel_files)}개 · CAD 도면 {cad_total_planned}개 발견",
+        10,
+        step=1,
+        trade=f"엑셀 {len(excel_files)} / 도면 {cad_total_planned}",
+    )
 
     # Convert legacy .xls files via Excel COM (cached)
     xls_files = [f for f in excel_files if f.lower().endswith(".xls")]
     xls_map: Dict[str, str] = {}
     if xls_files:
+        emit("1/4 단계 · 구버전 엑셀(.xls) 변환 중", f".xls 파일 {len(xls_files)}개 처리 중...", 13, step=1, trade="구버전 변환")
         log(f"[1/4] 구버전 .xls 파일 {len(xls_files)}개 자동 변환 중...")
         xls_map = convert_xls_to_xlsx_cache(xls_files, xls_cache)
 
@@ -124,14 +155,19 @@ def run_project_review(
     path_map: Dict[str, str] = {}
     audited_excels: List[str] = []
 
+    n_excel = max(len(excel_files), 1)
     for idx_e, ef in enumerate(excel_files, 1):
         load_path = xls_map.get(ef, ef) if ef.lower().endswith(".xls") else ef
         if not load_path or not os.path.exists(load_path) or load_path.lower().endswith(".xls"):
             skipped.append((ef, ".xls 변환 실패"))
             continue
         try:
+            bname = os.path.basename(ef)
+            tlabel = _extract_trade_label(ef, project_dir)
+            pct_e = 14 + int(16 * idx_e / n_excel)
+            emit(f"2/4 단계 · 엑셀 수량산출서 읽는 중 ({idx_e}/{len(excel_files)})", bname, pct_e, step=2, trade=tlabel)
             if len(excel_files) >= 5:
-                log(f"[2/4] 엑셀 로드 중 ({idx_e}/{len(excel_files)}): {os.path.basename(ef)}")
+                log(f"[2/4] 엑셀 로드 중 ({idx_e}/{len(excel_files)}): {bname}")
             wb_f, wb_v = load_workbooks_pair(load_path)
             wbs_f[ef] = wb_f
             wbs_v[ef] = wb_v
@@ -140,8 +176,18 @@ def run_project_review(
         except Exception as exc:
             skipped.append((ef, f"읽기오류({type(exc).__name__})"))
 
+    def _on_excel_audit(wb_idx: int, wb_tot: int, fpath: str, sname: str):
+        pct_a = 30 + int(16 * wb_idx / max(wb_tot, 1))
+        tlabel = _extract_trade_label(fpath, project_dir)
+        bname = os.path.basename(fpath)
+        det = f"{bname} — 시트: {sname}" if sname else bname
+        emit(f"2/4 단계 · 엑셀 수식·규격 정밀 감사 중 ({wb_idx}/{wb_tot})", det, pct_a, step=2, trade=tlabel)
+
+    emit("2/4 단계 · 엑셀 수식·규격 정밀 감사 시작", f"엑셀 {len(audited_excels)}개 파일 수식·집계 대조 중...", 30, step=2, trade="엑셀 감사")
     excel_auditor = ExcelAuditor(cfg)
-    excel_issues, excel_stats, excel_meta = excel_auditor.audit_workbooks(wbs_f, wbs_v, path_map)
+    excel_issues, excel_stats, excel_meta = excel_auditor.audit_workbooks(
+        wbs_f, wbs_v, path_map, progress_cb=_on_excel_audit
+    )
 
     for wb in wbs_f.values():
         wb.close()
@@ -154,21 +200,47 @@ def run_project_review(
     audited_cads: List[str] = []
     dxf_map: Dict[str, str] = {}
     if include_cad and cad_files:
-        # Prioritize structural/rebar/general/detail drawings if max_cad_files is set
         target_cads = cad_files[:max_cad_files] if max_cad_files else cad_files
-        log(f"[3/4] CAD 도면 {len(target_cads)}개 DXF 변환 및 KS 재료표 자동 검산 중...")
-        dxf_map = batch_convert_dwgs_to_dxf(target_cads, dxf_cache)
+        n_cad = len(target_cads)
+        cad_trade_hint = _extract_trade_label(target_cads[0], project_dir)
+        emit("3/4 단계 · CAD 도면 백그라운드 변환 준비 중", f"도면 {n_cad}개 확인 중...", 47, step=3, trade=cad_trade_hint)
+        log(f"[3/4] CAD 도면 {n_cad}개 DXF 변환 및 KS 재료표 자동 검산 중...")
+
+        def _on_cad_conv(done_c: int, tot_c: int, detail_txt: str):
+            pct_c = 47 + int(23 * done_c / max(tot_c, 1))
+            emit(
+                f"3/4 단계 · CAD 도면 백그라운드 변환 중 ({done_c}/{tot_c})",
+                detail_txt,
+                pct_c,
+                step=3,
+                trade=f"도면 변환 {done_c}/{tot_c}",
+            )
+
+        dxf_map = batch_convert_dwgs_to_dxf(target_cads, dxf_cache, progress_cb=_on_cad_conv)
         cad_auditor = CADAuditor()
-        for orig_dwg, dxf_path in dxf_map.items():
+        n_dxf = max(len(dxf_map), 1)
+        for idx_c, (orig_dwg, dxf_path) in enumerate(dxf_map.items(), 1):
             try:
+                pct_k = 70 + int(18 * idx_c / n_dxf)
+                tlabel_c = _extract_trade_label(orig_dwg, project_dir)
+                emit(
+                    f"3/4 단계 · CAD 재료표 KS 단위중량 검산 중 ({idx_c}/{len(dxf_map)})",
+                    os.path.basename(orig_dwg),
+                    pct_k,
+                    step=3,
+                    trade=tlabel_c,
+                )
                 c_iss, c_tbls, _ = cad_auditor.audit_dxf_file(orig_dwg, dxf_path)
                 cad_issues.extend(c_iss)
                 cad_tables.extend(c_tbls)
                 audited_cads.append(orig_dwg)
             except Exception as exc:
                 skipped.append((orig_dwg, f"CAD파싱오류({type(exc).__name__})"))
+    else:
+        emit("3/4 단계 · CAD 분석 생략", "엑셀 전용 검토 모드", 86, step=3, trade="CAD 생략")
 
     # Cross-file & CAD<->Excel & Rule-pack checks
+    emit("4/4 단계 · 도면↔엑셀 교차 대조 및 기준 팩 검증 중", "공법 불일치·단위중량 이기오류·연계공종 확인 중...", 91, step=4, trade="교차 대조")
     log("[4/4] 도면↔엑셀 교차 대조 및 기준 팩 검증 중...")
     cross_auditor = CrossAuditor(rule_packs)
     cross_issues = cross_auditor.audit(excel_meta, cad_tables)
@@ -176,6 +248,7 @@ def run_project_review(
     all_issues = excel_issues + cad_issues + cross_issues
     excel_stats["elapsed_sec"] = round(time.time() - t0, 2)
     excel_stats["dxf_map"] = {os.path.basename(k): v for k, v in dxf_map.items()}
+    excel_stats["xls_map"] = {os.path.basename(k): v for k, v in xls_map.items()}
 
     report = ReviewReport(
         project_dir=project_dir,
@@ -189,9 +262,17 @@ def run_project_review(
         cad_material_tables=cad_tables,
     )
 
+    emit("4/4 단계 · 검토 결과 저장 중", f"총 {len(all_issues)}건 검출 · 이력 DB 기록 중...", 97, step=4, trade="결과 저장")
     db_path = os.path.join(cache_root, "review_history.db")
     run_id = _save_report_sqlite(report, db_path)
     report.stats["run_id"] = run_id
     update_report_sqlite(run_id, report, db_path)
+    emit(
+        "검토 완료!",
+        f"엑셀 {len(audited_excels)}개 · CAD {len(audited_cads)}개 · 이슈 {len(all_issues)}건 ({excel_stats['elapsed_sec']}초)",
+        100,
+        step=4,
+        trade="완료",
+    )
     log(f"완료! ({excel_stats['elapsed_sec']}초, 이슈 {len(all_issues)}건 검출)")
     return report

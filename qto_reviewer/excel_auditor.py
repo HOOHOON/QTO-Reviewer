@@ -341,6 +341,7 @@ class ExcelAuditor:
         workbooks_f: Dict[str, Any],
         workbooks_v: Dict[str, Any],
         path_map: Dict[str, str],
+        progress_cb: Optional[Any] = None,
     ) -> Tuple[List[AuditIssue], Dict[str, Any], Dict[str, Any]]:
         """
         Audit all loaded workbooks together (preserving cross-file & multi-tier links).
@@ -387,12 +388,19 @@ class ExcelAuditor:
         # Track hidden-sheet references aggregated per (file, sheet, ref_sheet) to avoid 60k-cell spam on bridge segment sheets
         hidden_sheet_ref_groups: Dict[Tuple[str, str, str, str], List[Tuple[str, float]]] = defaultdict(list)
 
-        for wkey in sorted(workbooks_f.keys()):
+        sorted_wkeys = sorted(workbooks_f.keys())
+        total_wbs = len(sorted_wkeys)
+        for wb_idx, wkey in enumerate(sorted_wkeys, 1):
             wb_f = workbooks_f[wkey]
             wb_v = workbooks_v[wkey]
             fpath = path_map.get(wkey, wkey)
             fname = os.path.basename(fpath)
             lmap = ext_link_maps[wkey]
+            if progress_cb:
+                try:
+                    progress_cb(wb_idx, total_wbs, fpath, "")
+                except Exception:
+                    pass
 
             for sname in wb_f.sheetnames:
                 ws_f = wb_f[sname]
@@ -404,6 +412,11 @@ class ExcelAuditor:
                 if is_non_print_sheet(sname, self.cfg):
                     stats["skipped_nonprint_sheets"] += 1
                     continue
+                if progress_cb:
+                    try:
+                        progress_cb(wb_idx, total_wbs, fpath, sname)
+                    except Exception:
+                        pass
 
                 hrows = hidden_rows_cache[(wkey, sname)]
                 hcols = hidden_cols_cache[(wkey, sname)]

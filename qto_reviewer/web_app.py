@@ -13,12 +13,13 @@ import uuid
 import webbrowser
 import zipfile
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Tuple
 
 from .ai_client import AIClient, load_ai_settings, mask_ai_settings, resolve_model, save_ai_settings
 from .cad_engine import find_oda_converter
 from .cad_geometry import extract_dxf_geometry_summary, render_dxf_region_svg
 from .cross_auditor import list_available_rule_packs
+from .excel_preview import extract_excel_preview
 from .exporter import (
     export_annotated_excels_com,
     export_revision_order_excel,
@@ -50,11 +51,69 @@ HISTORY_DB = os.path.join(CACHE_ROOT, "review_history.db")
 _SESSIONS: Dict[str, Dict[str, Any]] = {}
 _SHARED_RUNS: Dict[int, ReviewReport] = {}
 _DOWNLOAD_TOKENS: Dict[str, Dict[str, Any]] = {}
+_PROGRESS: Dict[str, Dict[str, Any]] = {}
 _ACTIVE_WEBVIEW_WINDOW: Any = None
 _LAN_SERVER: Optional[ThreadingHTTPServer] = None
 _LAN_PORT: int = 0
 _LOCK = threading.Lock()
 _COM_LOCK = threading.Lock()
+
+
+def _format_eta(sec: float) -> str:
+    s = max(1, int(round(sec)))
+    if s < 60:
+        return f"약 {s}초 남음"
+    m, rem = divmod(s, 60)
+    return f"약 {m}분 {rem}초 남음" if rem else f"약 {m}분 남음"
+
+
+def _set_progress(
+    sid: str,
+    running: bool,
+    stage: str,
+    detail: str,
+    percent: int,
+    started_at: Optional[float] = None,
+    step: int = 1,
+    trade: str = "",
+) -> None:
+    now = time.time()
+    with _LOCK:
+        prev = _PROGRESS.get(sid) or {}
+        st_at = started_at if started_at is not None else prev.get("started_at", now)
+        _PROGRESS[sid] = {
+            "running": running,
+            "step": max(1, min(4, int(step))),
+            "stage": stage,
+            "trade": trade,
+            "detail": detail,
+            "percent": max(0, min(100, int(percent))),
+            "started_at": st_at,
+            "elapsed_sec": round(max(0.0, now - st_at), 1),
+        }
+
+
+def _get_progress(sid: str) -> Dict[str, Any]:
+    with _LOCK:
+        rec = dict(_PROGRESS.get(sid) or {})
+    if not rec:
+        return {
+            "running": False, "step": 1, "stage": "", "trade": "",
+            "detail": "", "percent": 0, "elapsed_sec": 0.0, "eta_text": "",
+        }
+    elapsed = round(max(0.0, time.time() - rec["started_at"]), 1) if (rec.get("running") and rec.get("started_at")) else rec.get("elapsed_sec", 0.0)
+    rec["elapsed_sec"] = elapsed
+    pct = rec.get("percent", 0)
+    if not rec.get("running"):
+        rec["eta_text"] = "완료" if pct >= 100 else ""
+    elif pct >= 93:
+        rec["eta_text"] = "곧 완료됩니다"
+    elif pct >= 8 and elapsed >= 1.2:
+        rem = elapsed * (100.0 - pct) / max(float(pct), 1.0)
+        rec["eta_text"] = _format_eta(rem)
+    else:
+        rec["eta_text"] = "남은 시간 계산 중..."
+    return rec
 
 
 def _ensure_lan_server_running() -> int:
@@ -146,6 +205,118 @@ def _pick_folder_native() -> str:
     return (cp.stdout or "").strip()
 
 
+def _pick_zip_native() -> str:
+    """Pick a local .zip file natively WITHOUT reading hundreds of MB into browser RAM."""
+    if _ACTIVE_WEBVIEW_WINDOW is not None:
+        try:
+            import webview
+
+            dialog_type = getattr(getattr(webview, "FileDialog", None), "OPEN", getattr(webview, "OPEN_DIALOG", 10))
+            picked = _ACTIVE_WEBVIEW_WINDOW.create_file_dialog(
+                dialog_type, allow_multiple=False, file_types=("ZIP 압축파일 (*.zip)",)
+            )
+            if isinstance(picked, (list, tuple)) and picked:
+                return str(picked[0])
+            if isinstance(picked, str) and picked:
+                return picked
+            return ""
+        except Exception:
+            pass
+
+    try:
+        import tkinter as tk
+        from tkinter import filedialog
+
+        root = tk.Tk()
+        root.withdraw()
+        root.attributes("-topmost", True)
+        picked = filedialog.askopenfilename(
+            title="검토할 ZIP 파일 선택",
+            filetypes=[("ZIP 압축파일", "*.zip"), ("모든 파일", "*.*")],
+        )
+        root.destroy()
+        return picked or ""
+    except Exception:
+        pass
+
+    ps_script = (
+        "Add-Type -AssemblyName System.Windows.Forms; "
+        "$d = New-Object System.Windows.Forms.OpenFileDialog; "
+        "$d.Title = '검토할 ZIP 파일 선택'; "
+        "$d.Filter = 'ZIP 파일 (*.zip)|*.zip|모든 파일 (*.*)|*.*'; "
+        "if ($d.ShowDialog() -eq 'OK') { [Console]::OutputEncoding=[System.Text.Encoding]::UTF8; Write-Output $d.FileName }"
+    )
+    cp = subprocess.run(
+        ["powershell", "-NoProfile", "-STA", "-Command", ps_script],
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="ignore",
+        creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+        timeout=120,
+    )
+    return (cp.stdout or "").strip()
+
+
+def _pick_save_qto_native(default_filename: str) -> str:
+    """Open native Windows Save File dialog for saving a .qto.json review snapshot."""
+    if _ACTIVE_WEBVIEW_WINDOW is not None:
+        try:
+            import webview
+
+            dialog_type = getattr(getattr(webview, "FileDialog", None), "SAVE", getattr(webview, "SAVE_DIALOG", 30))
+            picked = _ACTIVE_WEBVIEW_WINDOW.create_file_dialog(
+                dialog_type,
+                save_filename=default_filename,
+                file_types=("QTO 검토 저장파일 (*.qto.json)",),
+            )
+            if isinstance(picked, (list, tuple)) and picked:
+                return str(picked[0])
+            if isinstance(picked, str) and picked:
+                return picked
+            return ""
+        except Exception:
+            pass
+
+    try:
+        import tkinter as tk
+        from tkinter import filedialog
+
+        root = tk.Tk()
+        root.withdraw()
+        root.attributes("-topmost", True)
+        picked = filedialog.asksaveasfilename(
+            title="검토사항 저장 위치 선택",
+            initialfile=default_filename,
+            defaultextension=".qto.json",
+            filetypes=[("QTO 검토 저장파일", "*.qto.json"), ("JSON 파일", "*.json")],
+        )
+        root.destroy()
+        return picked or ""
+    except Exception:
+        pass
+
+    safe_def = default_filename.replace("'", "")
+    ps_script = (
+        "Add-Type -AssemblyName System.Windows.Forms; "
+        "$d = New-Object System.Windows.Forms.SaveFileDialog; "
+        "$d.Title = '검토사항 저장 위치 선택'; "
+        f"$d.FileName = '{safe_def}'; "
+        "$d.Filter = 'QTO 검토 저장파일 (*.qto.json)|*.qto.json|모든 파일 (*.*)|*.*'; "
+        "if ($d.ShowDialog() -eq 'OK') { [Console]::OutputEncoding=[System.Text.Encoding]::UTF8; Write-Output $d.FileName }"
+    )
+    cp = subprocess.run(
+        ["powershell", "-NoProfile", "-STA", "-Command", ps_script],
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="ignore",
+        creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+        timeout=120,
+    )
+    return (cp.stdout or "").strip()
+
+
 def _check_excel_com_available() -> bool:
     try:
         import win32com.client  # noqa: F401
@@ -203,12 +374,27 @@ def _report_from_dict(d: Dict[str, Any]) -> ReviewReport:
     )
 
 
-def _safe_extract_zip(zip_bytes: bytes, dest_dir: str) -> str:
+def _win_long_path(p: str) -> str:
+    if os.name == "nt":
+        ap = os.path.abspath(p)
+        if len(ap) >= 240 and not ap.startswith("\\\\?\\"):
+            return "\\\\?\\" + ap
+    return p
+
+
+def _safe_extract_zip_file(zip_src: Any, dest_dir: str, progress_cb: Optional[Any] = None) -> str:
+    """
+    Safely extract a ZIP (from disk path or file-like object) with:
+      - Korean CP949/UTF-8 filename decoding
+      - Zip-Slip path traversal protection
+      - Windows >260 char long-path support (important for nested 도면/수량 folders!)
+      - Multi-root folder preservation (e.g. 도면/ + 수량/ at root of ZIP)
+    """
     os.makedirs(dest_dir, exist_ok=True)
-    with zipfile.ZipFile(io.BytesIO(zip_bytes)) as zf:
-        for info in zf.infolist():
-            if info.is_dir():
-                continue
+    with zipfile.ZipFile(zip_src) as zf:
+        infos = [i for i in zf.infolist() if not i.is_dir()]
+        total = max(len(infos), 1)
+        for idx, info in enumerate(infos, 1):
             raw_name = info.filename
             if not (info.flag_bits & 0x800):
                 try:
@@ -216,16 +402,64 @@ def _safe_extract_zip(zip_bytes: bytes, dest_dir: str) -> str:
                 except Exception:
                     pass
             norm = os.path.normpath(raw_name).lstrip("\\/")
-            if norm.startswith("..") or os.path.isabs(norm):
+            if not norm or norm.startswith("..") or os.path.isabs(norm) or "__MACOSX" in norm.split(os.sep):
                 continue
             target_path = os.path.join(dest_dir, norm)
-            os.makedirs(os.path.dirname(target_path), exist_ok=True)
-            with zf.open(info) as src, open(target_path, "wb") as dst:
-                shutil.copyfileobj(src, dst)
+            try:
+                os.makedirs(_win_long_path(os.path.dirname(target_path)), exist_ok=True)
+                with zf.open(info) as src, open(_win_long_path(target_path), "wb") as dst:
+                    shutil.copyfileobj(src, dst, length=1024 * 1024)
+            except Exception:
+                continue
+            if progress_cb and (idx == 1 or idx == total or idx % 5 == 0):
+                try:
+                    progress_cb(idx, total, os.path.basename(norm))
+                except Exception:
+                    pass
     entries = [e for e in os.listdir(dest_dir) if not e.startswith("__MACOSX")]
     if len(entries) == 1 and os.path.isdir(os.path.join(dest_dir, entries[0])):
         return os.path.join(dest_dir, entries[0])
     return dest_dir
+
+
+def _resolve_excel_paths_for_issue(rep: ReviewReport, it: AuditIssue) -> Tuple[Optional[str], Optional[str]]:
+    """
+    Resolve (readable_xlsx_path, original_file_path) for an Excel-related issue.
+    Handles .xlsx/.xlsm directly and legacy .xls via cached converted .xlsx.
+    """
+    orig = None
+    if it.file_path and os.path.isfile(it.file_path):
+        orig = it.file_path
+    else:
+        for p in rep.audited_excel_files:
+            if os.path.basename(p) == it.file_name and os.path.isfile(p):
+                orig = p
+                break
+        if orig is None and rep.project_dir and os.path.isdir(rep.project_dir):
+            cand = os.path.join(rep.project_dir, it.file_name)
+            if os.path.isfile(cand):
+                orig = cand
+
+    readable = orig
+    if orig and orig.lower().endswith(".xls"):
+        xls_map = (rep.stats or {}).get("xls_map", {})
+        mapped = xls_map.get(os.path.basename(orig))
+        if mapped and os.path.isfile(mapped):
+            readable = mapped
+        else:
+            # Look inside .qto_cache/xls_converted by filename prefix
+            xls_cache = os.path.join(CACHE_ROOT, "xls_converted")
+            stem = os.path.splitext(os.path.basename(orig))[0]
+            if os.path.isdir(xls_cache):
+                for fn in os.listdir(xls_cache):
+                    if fn.startswith(stem + "_") and fn.lower().endswith(".xlsx"):
+                        readable = os.path.join(xls_cache, fn)
+                        break
+    return readable, orig
+
+
+def _safe_extract_zip(zip_bytes: bytes, dest_dir: str) -> str:
+    return _safe_extract_zip_file(io.BytesIO(zip_bytes), dest_dir)
 
 
 HTML_PAGE = r"""<!DOCTYPE html>
@@ -289,7 +523,45 @@ HTML_PAGE = r"""<!DOCTYPE html>
   .main { flex: 1; display: flex; overflow: hidden; padding: 0 18px 10px; gap: 10px; }
   .pane-left { width: 49%; background: var(--card); border: 1px solid var(--border); border-radius: 0 8px 8px 8px; display: flex; flex-direction: column; overflow: hidden; }
   .pane-right { flex: 1; background: var(--card); border: 1px solid var(--border); border-radius: 8px; padding: 13px; overflow-y: auto; }
-  .pane-full { flex: 1; background: var(--card); border: 1px solid var(--border); border-radius: 0 8px 8px 8px; overflow: auto; padding: 12px; display: none; }
+  .pane-full { flex: 1; background: var(--card); border: 1px solid var(--border); border-radius: 0 8px 8px 8px; overflow: hidden; padding: 10px; display: none; gap: 10px; }
+  .cad-table-wrap { flex: 1; overflow: auto; min-width: 0; }
+  .cad-drawer { width: 45%; min-width: 400px; display: none; flex-direction: column; border-left: 1px solid var(--border); padding-left: 10px; overflow: hidden; }
+  .cad-drawer.open { display: flex; }
+  .svg-ctrl { display: flex; align-items: center; justify-content: space-between; gap: 6px; margin-bottom: 6px; flex-wrap: wrap; }
+  .svg-ctrl-btns { display: flex; align-items: center; gap: 4px; }
+  .svg-ctrl-btns button { padding: 3px 8px; font-size: 11px; border: 1px solid #cbd5e1; background: #fff; color: #1e293b; border-radius: 5px; cursor: pointer; font-weight: 700; }
+  .svg-ctrl-btns button:hover { background: #e0f2fe; border-color: #38bdf8; color: #0369a1; }
+  .svg-viewport { position: relative; width: 100%; height: 340px; overflow: hidden; border: 1px solid #cbd5e1; border-radius: 6px; background: #0f172a; cursor: grab; user-select: none; }
+  .cad-drawer .svg-viewport { flex: 1; height: auto; min-height: 360px; }
+  .svg-viewport.dragging { cursor: grabbing; }
+  .svg-stage { width: 100%; height: 100%; transform-origin: 0 0; display: flex; align-items: center; justify-content: center; }
+  .svg-stage svg { max-width: 100%; max-height: 100%; width: 100%; height: auto; pointer-events: none; display: block; }
+  .cad-modal-box { background: #fff; border-radius: 12px; width: 92vw; height: 88vh; max-width: 1600px; padding: 14px 16px; display: flex; flex-direction: column; box-shadow: 0 24px 60px rgba(0,0,0,0.45); }
+  .cad-modal-box .svg-viewport { flex: 1; height: auto; }
+  tr.cad-row { cursor: pointer; }
+  tr.cad-row:hover { background: #f5f9ff; }
+  tr.cad-row.selected { background: #dbeafe; }
+  .xl-box { margin-top: 10px; border: 1px solid #bbf7d0; border-radius: 8px; padding: 8px; background: #f8fafc; }
+  .xl-fxbar { display: flex; align-items: center; gap: 6px; background: #fff; border: 1px solid #cbd5e1; border-radius: 5px; padding: 4px 8px; margin-bottom: 6px; font-size: 11.5px; font-family: Consolas, "Malgun Gothic", monospace; }
+  .xl-fxaddr { font-weight: 700; color: #166534; background: #dcfce7; padding: 1px 7px; border-radius: 4px; min-width: 44px; text-align: center; }
+  .xl-fxtag { color: #64748b; font-style: italic; font-weight: 700; }
+  .xl-fxexpr { flex: 1; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: #0f172a; }
+  .xl-grid-wrap { overflow: auto; max-height: 310px; border: 1px solid #cbd5e1; border-radius: 5px; background: #fff; }
+  .cad-modal-box .xl-grid-wrap { flex: 1; max-height: none; }
+  table.xl-grid { border-collapse: collapse; font-size: 11.5px; width: max-content; min-width: 100%; }
+  table.xl-grid th { position: sticky; top: 0; z-index: 2; background: #e2e8f0; color: #334155; border: 1px solid #cbd5e1; padding: 3px 7px; text-align: center; font-weight: 700; font-size: 11px; }
+  table.xl-grid th.xl-hid-hdr { background: #fef3c7; color: #92400e; border-style: dashed; }
+  table.xl-grid td { border: 1px solid #e2e8f0; padding: 3px 7px; max-width: 210px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; cursor: pointer; }
+  table.xl-grid td.xl-rnum { position: sticky; left: 0; z-index: 1; background: #f1f5f9; color: #475569; font-weight: 700; text-align: right; min-width: 38px; cursor: default; border-right: 1px solid #cbd5e1; }
+  table.xl-grid tr.xl-hdr-row td { background: #eff6ff; font-weight: 700; color: #1e3a8a; border-bottom: 2px solid #93c5fd; }
+  table.xl-grid tr.xl-hid-row td { background: #fffbeb; color: #92400e; }
+  table.xl-grid tr.xl-hid-row td.xl-rnum { background: #fef3c7; color: #92400e; }
+  table.xl-grid td.xl-hid-col { background: #fffbeb; }
+  table.xl-grid td.xl-num { text-align: right; font-variant-numeric: tabular-nums; }
+  table.xl-grid td.xl-err { color: #b91c1c; font-weight: 700; background: #fef2f2; }
+  table.xl-grid td.xl-target { background: #fee2e2 !important; color: #991b1b !important; font-weight: 700; outline: 2px solid #dc2626; outline-offset: -2px; }
+  table.xl-grid td.xl-selected { box-shadow: inset 0 0 0 2px #16a34a; }
+  table.xl-grid td.xl-gap, table.xl-grid th.xl-gap { background: #f1f5f9; color: #94a3b8; text-align: center; padding: 2px 5px; font-weight: 700; }
   .filter-bar { padding: 7px 9px; border-bottom: 1px solid var(--border); display: flex; gap: 6px; flex-wrap: wrap; align-items: center; background: #fafbfd; }
   .filter-bar select, .filter-bar input { padding: 4px 7px; font-size: 12px; border: 1px solid var(--border); border-radius: 5px; }
   .list-wrap { flex: 1; overflow-y: auto; }
@@ -348,6 +620,37 @@ HTML_PAGE = r"""<!DOCTYPE html>
   .btn-danger-sm:hover { background: #fee2e2; }
   details.adv-box { border: 1px dashed var(--border); border-radius: 6px; padding: 7px 10px; margin-bottom: 10px; font-size: 12px; }
   details.adv-box summary { cursor: pointer; color: var(--muted); font-weight: 600; }
+  .progress-banner { display: none; background: #eff6ff; border-bottom: 1px solid #bfdbfe; padding: 9px 18px; }
+  .progress-banner.show { display: block; }
+  .progress-banner.done { background: #ecfdf5; border-bottom-color: #a7f3d0; }
+  .progress-banner.err { background: #fef2f2; border-bottom-color: #fecaca; }
+  .prog-steps { display: flex; align-items: center; justify-content: space-between; gap: 10px; margin-bottom: 6px; flex-wrap: wrap; }
+  .step-pills { display: flex; align-items: center; gap: 5px; flex-wrap: wrap; }
+  .step-pill { font-size: 11px; font-weight: 700; padding: 2px 9px; border-radius: 99px; background: #e2e8f0; color: #64748b; }
+  .step-pill.active { background: #2563eb; color: #fff; box-shadow: 0 0 0 2px rgba(37,99,235,0.2); }
+  .step-pill.done { background: #dcfce7; color: #166534; }
+  .step-sep { color: #94a3b8; font-size: 11px; font-weight: 700; }
+  .prog-top { display: flex; align-items: center; justify-content: space-between; gap: 12px; margin-bottom: 5px; font-size: 12.5px; }
+  .prog-left { display: flex; align-items: center; gap: 8px; min-width: 0; }
+  .prog-spinner { width: 15px; height: 15px; border: 2.5px solid #93c5fd; border-top-color: #1d4ed8; border-radius: 50%; animation: qtoSpin 0.8s linear infinite; flex-shrink: 0; }
+  .progress-banner.done .prog-spinner, .progress-banner.err .prog-spinner { display: none; }
+  @keyframes qtoSpin { to { transform: rotate(360deg); } }
+  .prog-stage { font-weight: 700; color: #1e3a8a; white-space: nowrap; }
+  .progress-banner.done .prog-stage { color: #065f46; }
+  .progress-banner.err .prog-stage { color: #991b1b; }
+  .prog-trade { display: none; font-size: 11px; font-weight: 700; padding: 2px 8px; border-radius: 6px; background: #dbeafe; color: #1e40af; white-space: nowrap; }
+  .prog-trade.show { display: inline-block; }
+  .progress-banner.done .prog-trade { background: #d1fae5; color: #065f46; }
+  .prog-detail { color: #475569; font-size: 12px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .prog-right { display: flex; align-items: center; gap: 10px; font-size: 12px; font-weight: 700; color: #1e40af; white-space: nowrap; }
+  .progress-banner.done .prog-right { color: #047857; }
+  .prog-eta { background: #fff; border: 1px solid #bfdbfe; color: #1d4ed8; padding: 1px 8px; border-radius: 99px; font-size: 11.5px; }
+  .progress-banner.done .prog-eta { border-color: #a7f3d0; color: #047857; }
+  .prog-track { width: 100%; height: 8px; background: #dbeafe; border-radius: 99px; overflow: hidden; }
+  .progress-banner.done .prog-track { background: #d1fae5; }
+  .prog-fill { height: 100%; width: 0%; background: linear-gradient(90deg, #2563eb, #0ea5e9); border-radius: 99px; transition: width 0.25s ease; }
+  .progress-banner.done .prog-fill { background: linear-gradient(90deg, #16a34a, #10b981); }
+  .progress-banner.err .prog-fill { background: #dc2626; }
 </style>
 </head>
 <body>
@@ -377,18 +680,44 @@ HTML_PAGE = r"""<!DOCTYPE html>
   </div>
 </header>
 
+<div class="progress-banner" id="progressBanner">
+  <div class="prog-steps">
+    <div class="step-pills">
+      <span class="step-pill active" id="pStep1">① 파일 탐색</span>
+      <span class="step-sep">›</span>
+      <span class="step-pill" id="pStep2">② 엑셀 수량 검토</span>
+      <span class="step-sep">›</span>
+      <span class="step-pill" id="pStep3">③ CAD 도면 분석</span>
+      <span class="step-sep">›</span>
+      <span class="step-pill" id="pStep4">④ 교차 대조·저장</span>
+    </div>
+    <div class="prog-right">
+      <span id="progPct">0%</span>
+      <span id="progTime" style="color:#64748b;font-weight:600;">경과 0.0초</span>
+      <span class="prog-eta" id="progEta">남은 시간 계산 중...</span>
+    </div>
+  </div>
+  <div class="prog-top">
+    <div class="prog-left">
+      <div class="prog-spinner" id="progSpinner"></div>
+      <span class="prog-stage" id="progStage">검토 준비 중...</span>
+      <span class="prog-trade" id="progTrade"></span>
+      <span class="prog-detail" id="progDetail"></span>
+    </div>
+  </div>
+  <div class="prog-track"><div class="prog-fill" id="progFill"></div></div>
+</div>
+
 <div class="toolbar">
   <label>빠른 선택:
     <select id="presetSelect" onchange="onPresetChange()"><option value="">-- 샘플/폴더 --</option></select>
   </label>
   <label>폴더:
-    <input type="text" id="projectDir" placeholder="프로젝트 폴더 경로 또는 [찾아보기]/[ZIP 업로드]" />
+    <input type="text" id="projectDir" placeholder="프로젝트 폴더 경로 또는 [찾아보기]/[ZIP 검토]" />
   </label>
   <button class="btn btn-outline" id="browseBtn" onclick="pickFolder()">📂 찾아보기</button>
-  <label class="btn btn-outline" style="margin:0;cursor:pointer;" title="프로젝트 폴더를 ZIP으로 압축해 업로드 검토">
-    📦 ZIP 검토
-    <input type="file" id="zipUpload" accept=".zip" style="display:none" onchange="runZipUpload(this)" />
-  </label>
+  <button class="btn btn-outline" id="zipBtn" onclick="onZipButtonClick()" title="도면·수량 폴더가 들어있는 ZIP 파일을 바로 선택해 검토합니다">📦 ZIP 검토</button>
+  <input type="file" id="zipUpload" accept=".zip" style="display:none" onchange="runZipUpload(this)" />
   <div class="pack-group" id="packCheckboxes"></div>
   <label><input type="checkbox" id="includeCad" checked /> CAD</label>
   <label><input type="checkbox" id="printAreaOnly" checked /> 인쇄영역한정</label>
@@ -415,13 +744,13 @@ HTML_PAGE = r"""<!DOCTYPE html>
   <div class="tab active" id="tabIssues" onclick="switchTab('issues')">검토 이슈 목록 & 팀 검수</div>
   <div class="tab" id="tabCad" onclick="switchTab('cad')">CAD 재료표 KS 검산 (<span id="cadTblCnt">0</span>)</div>
   <div class="collab-bar">
-    <button class="btn btn-outline" style="padding:4px 9px;font-size:11.5px;" onclick="copyCollabLink()" title="서버모드 실행 중일 때 같은 사내망 팀원에게 공유할 실시간 협업 주소 복사">🔗 협업 링크 복사</button>
-    <button class="btn btn-outline" style="padding:4px 9px;font-size:11.5px;" onclick="syncSharedRun()" title="팀원이 수정한 최신 상태·메모 불러오기">🔄 동기화</button>
-    <button class="btn btn-outline" style="padding:4px 9px;font-size:11.5px;" onclick="exportQtoJson()" title="내 검수 상태·코멘트를 .qto.json 파일로 저장해 팀원에게 전달">💾 검수저장</button>
-    <label class="btn btn-outline" style="padding:4px 9px;font-size:11.5px;margin:0;cursor:pointer;" title="팀원의 .qto.json 파일을 현재 검토 결과에 병합(또는 새 불러오기)">
-      🔀 팀원파일 병합
+    <button class="btn btn-primary" style="padding:4px 10px;font-size:11.5px;" onclick="exportQtoJson()" title="현재 검토 결과와 체크·상태·메모를 파일(.qto.json)로 저장해 나중에 다시 이어서 볼 수 있습니다">💾 검토 저장</button>
+    <label class="btn btn-outline" style="padding:4px 10px;font-size:11.5px;margin:0;cursor:pointer;" title="저장해 둔 검토 파일(.qto.json)을 불러오거나 팀원 검수 내용을 병합합니다">
+      📂 불러오기 / 병합
       <input type="file" id="mergeJsonInput" accept=".json,.qto.json" style="display:none" onchange="mergeQtoJson(this)" />
     </label>
+    <button class="btn btn-outline" style="padding:4px 9px;font-size:11.5px;" onclick="copyCollabLink()" title="같은 사내망 팀원에게 공유할 실시간 협업 주소 복사">🔗 협업 링크 복사</button>
+    <button class="btn btn-outline" style="padding:4px 9px;font-size:11.5px;" onclick="syncSharedRun()" title="팀원이 수정한 최신 상태·메모 불러오기">🔄 동기화</button>
   </div>
 </div>
 
@@ -472,6 +801,7 @@ HTML_PAGE = r"""<!DOCTYPE html>
 
   <div class="pane-right" id="paneRight">
     <div class="welcome-card">
+      <div id="recentRunsBox" style="display:none;margin-bottom:14px;"></div>
       <h2>👋 처음 사용하시나요? 딱 3단계면 끝납니다</h2>
       <div class="info-box ok" style="margin-bottom:12px;">
         <b>별도 설정(AI·규칙·업데이트)을 전혀 만지지 않아도 바로 실행됩니다!</b><br/>
@@ -506,16 +836,58 @@ HTML_PAGE = r"""<!DOCTYPE html>
   </div>
 
   <div class="pane-full" id="paneCad">
-    <div id="cadPreviewDrawer" style="display:none;margin-bottom:10px;"></div>
-    <table>
-      <thead>
-        <tr>
-          <th>도면 파일</th><th>도면명</th><th>구분</th><th>규격/직경</th>
-          <th>총길이(m)</th><th>CAD 단위중량</th><th>KS 표준</th><th>CAD 중량</th><th>KS 적정중량</th><th>판정</th><th>보기</th>
-        </tr>
-      </thead>
-      <tbody id="cadTbody"></tbody>
-    </table>
+    <div class="cad-table-wrap">
+      <table>
+        <thead>
+          <tr>
+            <th>도면 파일</th><th>도면명</th><th>구분</th><th>규격/직경</th>
+            <th>총길이(m)</th><th>CAD 단위중량</th><th>KS 표준</th><th>CAD 중량</th><th>KS 적정중량</th><th>판정</th><th>보기</th>
+          </tr>
+        </thead>
+        <tbody id="cadTbody"></tbody>
+      </table>
+    </div>
+    <div class="cad-drawer" id="cadPreviewDrawer"></div>
+  </div>
+</div>
+
+<!-- Fullscreen CAD Zoom Modal -->
+<div class="modal-bg" id="cadZoomModal" onclick="if(event.target===this) closeCadZoomModal()">
+  <div class="cad-modal-box">
+    <div class="svg-ctrl" style="border-bottom:1px solid var(--border);padding-bottom:8px;margin-bottom:8px;">
+      <b id="cadModalTitle" style="color:var(--primary);font-size:14px;">📍 CAD 도면 크게 보기</b>
+      <div class="svg-ctrl-btns">
+        <span style="font-size:11px;color:#64748b;margin-right:6px;">마우스 휠: 확대/축소 · 드래그: 이동</span>
+        <button onclick="zoomSvgHost('cadModalHost', 0.8)">➖ 축소</button>
+        <button id="cadModalHost_lbl" onclick="resetSvgHost('cadModalHost')">100%</button>
+        <button onclick="zoomSvgHost('cadModalHost', 1.25)">➕ 확대</button>
+        <button onclick="resetSvgHost('cadModalHost')">↺ 초기화</button>
+        <button onclick="closeCadZoomModal()" style="background:#f1f5f9;">✕ 닫기</button>
+      </div>
+    </div>
+    <div class="svg-viewport" id="cadModalHost_vp">
+      <div class="svg-stage" id="cadModalHost"></div>
+    </div>
+  </div>
+</div>
+
+<!-- Fullscreen Excel Cell Preview Modal -->
+<div class="modal-bg" id="excelZoomModal" onclick="if(event.target===this) closeExcelZoomModal()">
+  <div class="cad-modal-box">
+    <div class="svg-ctrl" style="border-bottom:1px solid var(--border);padding-bottom:8px;margin-bottom:8px;">
+      <b id="excelModalTitle" style="color:#166534;font-size:14px;">📊 엑셀 시트 크게 보기</b>
+      <div class="svg-ctrl-btns">
+        <button id="excelModalModeBtn" onclick="toggleExcelFormulaMode('excelModalHost')">ƒx 수식 보기</button>
+        <button id="excelModalOpenBtn" onclick="openIssueExcelFile()">📂 원본 엑셀 열기</button>
+        <button onclick="closeExcelZoomModal()" style="background:#f1f5f9;">✕ 닫기</button>
+      </div>
+    </div>
+    <div class="xl-fxbar" id="excelModalHost_fx">
+      <span class="xl-fxaddr" id="excelModalHost_addr">-</span>
+      <span class="xl-fxtag">fx</span>
+      <span class="xl-fxexpr" id="excelModalHost_expr">셀을 클릭하면 수식과 계산값이 표시됩니다.</span>
+    </div>
+    <div class="xl-grid-wrap" id="excelModalHost"></div>
   </div>
 </div>
 
@@ -803,6 +1175,47 @@ function refreshHistoryDropdown(runs) {
     opt.textContent = `#${r.id} [${r.date}] ${r.project_name} (${r.issue_count}건)`;
     hsel.appendChild(opt);
   });
+  renderRecentRunsCard(runs);
+}
+
+function renderRecentRunsCard(runs) {
+  const box = document.getElementById('recentRunsBox');
+  if (!box) return;
+  if (!runs || !runs.length) {
+    box.style.display = 'none';
+    return;
+  }
+  const top5 = runs.slice(0, 5);
+  box.style.display = 'block';
+  box.innerHTML = `
+    <div style="border:1px solid #bfdbfe;background:#eff6ff;border-radius:10px;padding:11px 13px;">
+      <div style="display:flex;align-items:center;justify-content:space-between;margin-bottom:8px;">
+        <b style="font-size:13.5px;color:#1e3a8a;">🕒 최근 검토 이어서 보기 <span style="font-weight:400;font-size:11.5px;color:#475569;">(자동 저장됨 · 클릭하면 다시 검토 없이 바로 열림)</span></b>
+      </div>
+      ${top5.map(r => `
+        <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;background:#fff;border:1px solid #dbeafe;border-radius:7px;padding:6px 10px;margin-bottom:5px;font-size:12px;">
+          <div style="min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">
+            <b>${esc(r.project_name)}</b>
+            <span style="color:#64748b;margin-left:6px;">${esc(r.date)} · 이슈 ${r.issue_count}건</span>
+          </div>
+          <div style="display:flex;gap:5px;flex-shrink:0;">
+            <button class="btn btn-primary" style="padding:3px 9px;font-size:11.5px;" onclick="loadHistory('${r.id}')">▶ 이어서 보기</button>
+            <button class="btn-danger-sm" onclick="deleteHistoryRun('${r.id}', '${esc(r.project_name)}')" title="이력 삭제">🗑️</button>
+          </div>
+        </div>
+      `).join('')}
+    </div>`;
+}
+
+async function deleteHistoryRun(runId, pname) {
+  if (!confirm(`'${pname}' 검토 이력을 삭제할까요?`)) return;
+  const res = await apiFetch('/api/history_delete', {
+    method: 'POST', headers: {'Content-Type': 'application/json'},
+    body: JSON.stringify({ run_id: Number(runId) }),
+  });
+  if (!res.ok) return alert('삭제 실패');
+  const hRes = await apiFetch('/api/history');
+  refreshHistoryDropdown((await hRes.json()).runs || []);
 }
 
 async function openReleasePage() {
@@ -899,31 +1312,184 @@ async function pickFolder() {
   }
 }
 
+// Prevent WebView2 / browser accidental drag-and-drop navigation to file:///...
+window.addEventListener('dragover', e => e.preventDefault());
+window.addEventListener('drop', e => e.preventDefault());
+
+let _PROG_POLL = null;
+let _PROG_TIMER = null;
+let _PROG_HIDE = null;
+let _PROG_START = 0;
+
+function updateStepPills(activeStep, isDone) {
+  for (let i = 1; i <= 4; i++) {
+    const pill = document.getElementById('pStep' + i);
+    if (!pill) continue;
+    pill.classList.remove('active', 'done');
+    if (isDone || i < activeStep) pill.classList.add('done');
+    else if (i === activeStep) pill.classList.add('active');
+  }
+}
+
+function setTradeBadge(txt) {
+  const el = document.getElementById('progTrade');
+  if (!el) return;
+  if (txt) {
+    el.textContent = txt;
+    el.classList.add('show');
+  } else {
+    el.textContent = '';
+    el.classList.remove('show');
+  }
+}
+
+function startTopProgress(initialStage, initialDetail) {
+  stopTopProgress();
+  if (_PROG_HIDE) { clearTimeout(_PROG_HIDE); _PROG_HIDE = null; }
+  _PROG_START = Date.now();
+  const el = document.getElementById('progressBanner');
+  el.className = 'progress-banner show';
+  updateStepPills(1, false);
+  setTradeBadge('');
+  document.getElementById('progStage').textContent = initialStage || '1/4 단계 · 검토 시작 중...';
+  document.getElementById('progDetail').textContent = initialDetail || '';
+  document.getElementById('progPct').textContent = '2%';
+  document.getElementById('progFill').style.width = '2%';
+  document.getElementById('progTime').textContent = '경과 0.0초';
+  document.getElementById('progEta').textContent = '남은 시간 계산 중...';
+
+  _PROG_TIMER = setInterval(() => {
+    const sec = ((Date.now() - _PROG_START) / 1000).toFixed(1);
+    document.getElementById('progTime').textContent = `경과 ${sec}초`;
+  }, 200);
+
+  _PROG_POLL = setInterval(async () => {
+    try {
+      const r = await apiFetch('/api/progress');
+      const p = await r.json();
+      if (p && (p.running || p.percent > 0)) {
+        updateStepPills(p.step || 1, false);
+        if (p.stage) document.getElementById('progStage').textContent = p.stage;
+        setTradeBadge(p.trade || '');
+        if (p.detail !== undefined) document.getElementById('progDetail').textContent = p.detail;
+        const pct = Math.max(2, Math.min(99, p.percent || 0));
+        document.getElementById('progPct').textContent = `${pct}%`;
+        document.getElementById('progFill').style.width = `${pct}%`;
+        if (p.eta_text) document.getElementById('progEta').textContent = p.eta_text;
+        document.getElementById('statusPill').textContent = `${pct}% · ${p.trade || p.stage || '분석 중'}`;
+      }
+    } catch (e) {}
+  }, 300);
+}
+
+function stopTopProgress() {
+  if (_PROG_POLL) { clearInterval(_PROG_POLL); _PROG_POLL = null; }
+  if (_PROG_TIMER) { clearInterval(_PROG_TIMER); _PROG_TIMER = null; }
+}
+
+function finishTopProgress(ok, stageText, detailText) {
+  stopTopProgress();
+  const el = document.getElementById('progressBanner');
+  const sec = ((Date.now() - _PROG_START) / 1000).toFixed(1);
+  el.className = 'progress-banner show ' + (ok ? 'done' : 'err');
+  updateStepPills(4, ok);
+  setTradeBadge(ok ? '전체 완료' : '오류');
+  document.getElementById('progStage').textContent = (ok ? '✅ ' : '⚠️ ') + stageText;
+  document.getElementById('progDetail').textContent = detailText || '';
+  document.getElementById('progPct').textContent = ok ? '100%' : '중단';
+  document.getElementById('progFill').style.width = '100%';
+  document.getElementById('progTime').textContent = `총 ${sec}초`;
+  document.getElementById('progEta').textContent = ok ? '완료됨' : '확인 필요';
+  _PROG_HIDE = setTimeout(() => { el.classList.remove('show'); }, ok ? 5000 : 7000);
+}
+
+async function onZipButtonClick() {
+  if (HEALTH && HEALTH.is_local_client) {
+    document.getElementById('statusPill').textContent = 'ZIP 파일 선택 창 대기 중...';
+    try {
+      const pRes = await apiFetch('/api/pick_zip', { method: 'POST' });
+      const pData = await pRes.json();
+      if (!pData.path) {
+        document.getElementById('statusPill').textContent = '취소됨';
+        return;
+      }
+      await runLocalZipPath(pData.path);
+    } catch (e) {
+      alert('ZIP 선택 오류: ' + e.message);
+      document.getElementById('statusPill').textContent = '오류 발생';
+    }
+  } else {
+    document.getElementById('zipUpload').click();
+  }
+}
+
+async function runLocalZipPath(zipPath) {
+  const btn = document.getElementById('runBtn');
+  const zbtn = document.getElementById('zipBtn');
+  btn.disabled = true;
+  if (zbtn) zbtn.disabled = true;
+  const fname = zipPath.split(/[\\/]/).pop() || zipPath;
+  startTopProgress('1/4 단계 · ZIP 압축 해제 중...', fname);
+  document.getElementById('statusPill').textContent = `ZIP 분석 중... (${fname})`;
+  try {
+    const res = await apiFetch('/api/run_zip_local', {
+      method: 'POST', headers: {'Content-Type': 'application/json'},
+      body: JSON.stringify({
+        zip_path: zipPath,
+        rule_packs: getSelectedPacks(),
+        include_cad: document.getElementById('includeCad').checked,
+        print_area_only: document.getElementById('printAreaOnly').checked,
+      })
+    });
+    const data = await res.json();
+    if (!res.ok) throw new Error(data.error || 'ZIP 검토 실패');
+    applyReport(data);
+    finishTopProgress(true, '검토 완료!', `엑셀 ${data.audited_excel_files.length}개 · CAD ${data.audited_cad_files.length}개 · 이슈 ${data.issues.length}건`);
+    const hRes = await apiFetch('/api/history');
+    refreshHistoryDropdown((await hRes.json()).runs || []);
+  } catch (e) {
+    finishTopProgress(false, 'ZIP 검토 중 오류 발생', e.message);
+    alert('오류: ' + e.message);
+    document.getElementById('statusPill').textContent = '오류 발생';
+  } finally {
+    btn.disabled = false;
+    if (zbtn) zbtn.disabled = false;
+  }
+}
+
 async function runZipUpload(inputEl) {
   const file = inputEl.files && inputEl.files[0];
   if (!file) return;
   const btn = document.getElementById('runBtn');
+  const zbtn = document.getElementById('zipBtn');
   btn.disabled = true;
+  if (zbtn) zbtn.disabled = true;
+  startTopProgress('1/4 단계 · ZIP 전송 및 압축 해제 중...', `${file.name} (${(file.size / 1048576).toFixed(1)}MB)`);
   document.getElementById('statusPill').textContent = `ZIP 분석 중... (${file.name})`;
   try {
-    const buf = await file.arrayBuffer();
     const qs = new URLSearchParams({
       filename: file.name,
       packs: getSelectedPacks().join(','),
       include_cad: document.getElementById('includeCad').checked ? '1' : '0',
       print_area_only: document.getElementById('printAreaOnly').checked ? '1' : '0',
     });
+    // Stream File directly without file.arrayBuffer() RAM spike!
     const res = await apiFetch('/api/upload_zip?' + qs.toString(), {
-      method: 'POST', headers: {'Content-Type': 'application/zip'}, body: buf,
+      method: 'POST', headers: {'Content-Type': 'application/zip'}, body: file,
     });
     const data = await res.json();
     if (!res.ok) throw new Error(data.error || 'ZIP 검토 실패');
     applyReport(data);
+    finishTopProgress(true, '검토 완료!', `엑셀 ${data.audited_excel_files.length}개 · CAD ${data.audited_cad_files.length}개 · 이슈 ${data.issues.length}건`);
+    const hRes = await apiFetch('/api/history');
+    refreshHistoryDropdown((await hRes.json()).runs || []);
   } catch (e) {
+    finishTopProgress(false, 'ZIP 검토 중 오류 발생', e.message);
     alert('오류: ' + e.message);
     document.getElementById('statusPill').textContent = '오류 발생';
   } finally {
     btn.disabled = false;
+    if (zbtn) zbtn.disabled = false;
     inputEl.value = '';
   }
 }
@@ -933,7 +1499,7 @@ function switchTab(t) {
   document.getElementById('tabCad').classList.toggle('active', t === 'cad');
   document.getElementById('paneLeft').style.display = t === 'issues' ? 'flex' : 'none';
   document.getElementById('paneRight').style.display = t === 'issues' ? 'block' : 'none';
-  document.getElementById('paneCad').style.display = t === 'cad' ? 'block' : 'none';
+  document.getElementById('paneCad').style.display = t === 'cad' ? 'flex' : 'none';
 }
 
 function applyReport(data) {
@@ -954,7 +1520,8 @@ async function runReview() {
   if (!pdir) return alert('폴더 경로를 입력하거나 [찾아보기]/[ZIP 검토]를 이용하세요.');
   const btn = document.getElementById('runBtn');
   btn.disabled = true;
-  document.getElementById('statusPill').textContent = '검토 실행 중... (엑셀·CAD 분석 중)';
+  startTopProgress('1/4 단계 · 검토 시작 중...', pdir);
+  document.getElementById('statusPill').textContent = '검토 실행 중...';
   try {
     const res = await apiFetch('/api/run', {
       method: 'POST', headers: {'Content-Type': 'application/json'},
@@ -968,9 +1535,11 @@ async function runReview() {
     const data = await res.json();
     if (!res.ok) throw new Error(data.error || '실행 실패');
     applyReport(data);
+    finishTopProgress(true, '검토 완료!', `엑셀 ${data.audited_excel_files.length}개 · CAD ${data.audited_cad_files.length}개 · 이슈 ${data.issues.length}건`);
     const hRes = await apiFetch('/api/history');
     refreshHistoryDropdown((await hRes.json()).runs || []);
   } catch (e) {
+    finishTopProgress(false, '검토 중 오류 발생', e.message);
     alert('오류: ' + e.message);
     document.getElementById('statusPill').textContent = '오류 발생';
   } finally {
@@ -1084,6 +1653,8 @@ function selectIssue(id) {
   SELECTED_ID = id;
   renderIssueList();
   renderDetail();
+  const pr = document.getElementById('paneRight');
+  if (pr) pr.scrollTop = 0;
 }
 
 async function updateIssueField(id, patch) {
@@ -1134,12 +1705,126 @@ async function aiPolish(id) {
   document.getElementById('statusPill').textContent = 'AI 문구 제안 완료 (저장 버튼을 누르세요)';
 }
 
+const _SVG_STATE = {};
+let _SVG_DRAG_HOST = null;
+let SELECTED_CAD_IDX = null;
+
+window.addEventListener('mousemove', e => {
+  if (!_SVG_DRAG_HOST) return;
+  const st = _SVG_STATE[_SVG_DRAG_HOST];
+  if (!st || !st.drag) return;
+  st.tx = e.clientX - st.sx;
+  st.ty = e.clientY - st.sy;
+  _applySvgTransform(_SVG_DRAG_HOST);
+});
+
+window.addEventListener('mouseup', () => {
+  if (!_SVG_DRAG_HOST) return;
+  const st = _SVG_STATE[_SVG_DRAG_HOST];
+  if (st) st.drag = false;
+  const vpEl = document.getElementById(_SVG_DRAG_HOST + '_vp');
+  if (vpEl) vpEl.classList.remove('dragging');
+  _SVG_DRAG_HOST = null;
+});
+
+window.addEventListener('keydown', e => {
+  if (e.key === 'Escape') {
+    closeCadZoomModal();
+    closeExcelZoomModal();
+  }
+});
+
+function _applySvgTransform(hostId) {
+  const st = _SVG_STATE[hostId];
+  const stage = document.getElementById(hostId);
+  if (!st || !stage) return;
+  stage.style.transform = `translate(${st.tx}px, ${st.ty}px) scale(${st.scale})`;
+  const lbl = document.getElementById(hostId + '_lbl');
+  if (lbl) lbl.textContent = Math.round(st.scale * 100) + '%';
+}
+
+function initSvgPanZoom(hostId) {
+  const vp = document.getElementById(hostId + '_vp');
+  if (!vp) return;
+  _SVG_STATE[hostId] = { scale: 1, tx: 0, ty: 0, drag: false, sx: 0, sy: 0, rawSvg: '' };
+  _applySvgTransform(hostId);
+  if (vp.dataset.pzBound) return;
+  vp.dataset.pzBound = '1';
+
+  vp.addEventListener('wheel', e => {
+    e.preventDefault();
+    const st = _SVG_STATE[hostId];
+    if (!st) return;
+    const rect = vp.getBoundingClientRect();
+    const mx = e.clientX - rect.left;
+    const my = e.clientY - rect.top;
+    const factor = e.deltaY < 0 ? 1.22 : 0.82;
+    const newScale = Math.max(0.5, Math.min(8.0, st.scale * factor));
+    const ratio = newScale / st.scale;
+    st.tx = mx - (mx - st.tx) * ratio;
+    st.ty = my - (my - st.ty) * ratio;
+    st.scale = newScale;
+    _applySvgTransform(hostId);
+  }, { passive: false });
+
+  vp.addEventListener('mousedown', e => {
+    const st = _SVG_STATE[hostId];
+    if (!st) return;
+    st.drag = true;
+    st.sx = e.clientX - st.tx;
+    st.sy = e.clientY - st.ty;
+    _SVG_DRAG_HOST = hostId;
+    vp.classList.add('dragging');
+  });
+}
+
+function zoomSvgHost(hostId, factor) {
+  const st = _SVG_STATE[hostId];
+  const vp = document.getElementById(hostId + '_vp');
+  if (!st || !vp) return;
+  const cx = vp.clientWidth / 2;
+  const cy = vp.clientHeight / 2;
+  const newScale = Math.max(0.5, Math.min(8.0, st.scale * factor));
+  const ratio = newScale / st.scale;
+  st.tx = cx - (cx - st.tx) * ratio;
+  st.ty = cy - (cy - st.ty) * ratio;
+  st.scale = newScale;
+  _applySvgTransform(hostId);
+}
+
+function resetSvgHost(hostId) {
+  const st = _SVG_STATE[hostId];
+  if (!st) return;
+  st.scale = 1; st.tx = 0; st.ty = 0;
+  _applySvgTransform(hostId);
+}
+
+function openCadZoomModal(sourceHostId, titleText) {
+  const st = _SVG_STATE[sourceHostId];
+  const raw = (st && st.rawSvg) ? st.rawSvg : (document.getElementById(sourceHostId)?.innerHTML || '');
+  if (!raw) return;
+  document.getElementById('cadModalTitle').textContent = '📍 ' + (titleText || 'CAD 도면 크게 보기');
+  document.getElementById('cadZoomModal').classList.add('open');
+  initSvgPanZoom('cadModalHost');
+  document.getElementById('cadModalHost').innerHTML = raw;
+  _SVG_STATE['cadModalHost'].rawSvg = raw;
+  resetSvgHost('cadModalHost');
+}
+
+function closeCadZoomModal() {
+  document.getElementById('cadZoomModal').classList.remove('open');
+}
+
 async function loadCadSvgInto(containerId, params) {
   const el = document.getElementById(containerId);
   if (!el) return;
-  el.innerHTML = '<div style="padding:18px;text-align:center;color:#64748b;font-size:12px;">CAD 도면 SVG 렌더링 중...</div>';
+  initSvgPanZoom(containerId);
+  el.innerHTML = '<div style="padding:18px;text-align:center;color:#94a3b8;font-size:12px;">CAD 도면 SVG 렌더링 중...</div>';
   const res = await apiFetch('/api/cad_svg?' + new URLSearchParams(params).toString());
-  el.innerHTML = await res.text();
+  const svgTxt = await res.text();
+  el.innerHTML = svgTxt;
+  if (_SVG_STATE[containerId]) _SVG_STATE[containerId].rawSvg = svgTxt;
+  resetSvgHost(containerId);
 }
 
 async function loadCadGeom(fileName) {
@@ -1159,6 +1844,154 @@ async function loadCadGeom(fileName) {
     <div style="margin-top:4px"><b>🧱 주요 블록 개수:</b> ${blks || '없음'}</div>`;
 }
 
+const _XL_PREVIEW_STATE = {};
+let _XL_MODAL_ISSUE_ID = null;
+
+function _renderExcelGridInto(hostId) {
+  const st = _XL_PREVIEW_STATE[hostId];
+  const host = document.getElementById(hostId);
+  if (!st || !st.data || !host) return;
+  const d = st.data;
+  const showFormula = !!st.showFormula;
+
+  const colHdrs = [];
+  d.columns.forEach(c => {
+    colHdrs.push(`<th class="${c.is_hidden ? 'xl-hid-hdr' : ''}">${esc(c.letter)}${c.is_hidden ? ' [숨김]' : ''}</th>`);
+    if (d.col_gap_after && c.col === d.col_gap_after) {
+      colHdrs.push('<th class="xl-gap">…</th>');
+    }
+  });
+
+  const bodyRows = [];
+  d.rows.forEach(r => {
+    const rCls = (r.is_header ? 'xl-hdr-row ' : '') + (r.is_hidden_row ? 'xl-hid-row' : '');
+    const tds = [`<td class="xl-rnum">${r.row}${r.is_hidden_row ? ' 숨김' : ''}</td>`];
+    r.cells.forEach(cell => {
+      const disp = (showFormula && cell.formula) ? cell.formula : cell.val;
+      const tip = cell.formula
+        ? `[${cell.addr}] 수식: ${cell.formula} | 값: ${cell.val}`
+        : `[${cell.addr}] ${cell.val}`;
+      let cls = [];
+      if (cell.is_num && !(showFormula && cell.formula)) cls.push('xl-num');
+      if (cell.is_hidden_col) cls.push('xl-hid-col');
+      if (cell.is_error) cls.push('xl-err');
+      if (cell.is_target) cls.push('xl-target');
+      if (st.selectedAddr && st.selectedAddr === cell.addr) cls.push('xl-selected');
+      tds.push(
+        `<td class="${cls.join(' ')}" title="${esc(tip)}" onclick="selectExcelPreviewCell('${esc(hostId)}','${esc(cell.addr)}')">${esc(disp)}</td>`
+      );
+      if (d.col_gap_after && cell.col === d.col_gap_after) {
+        tds.push('<td class="xl-gap">…</td>');
+      }
+    });
+    bodyRows.push(`<tr class="${rCls}">${tds.join('')}</tr>`);
+    if (d.row_gap_after && r.row === d.row_gap_after) {
+      bodyRows.push(`<tr><td class="xl-gap" colspan="${colHdrs.length + 1}">⋮ (중간 행 생략)</td></tr>`);
+    }
+  });
+
+  host.innerHTML = `<table class="xl-grid"><thead><tr><th style="width:42px;">행</th>${colHdrs.join('')}</tr></thead><tbody>${bodyRows.join('')}</tbody></table>`;
+
+  // Update fx bar for focused/selected cell
+  const focus = _findExcelCell(d, st.selectedAddr) || d.focus_cell;
+  const addrEl = document.getElementById(hostId + '_addr');
+  const exprEl = document.getElementById(hostId + '_expr');
+  if (addrEl && exprEl && focus) {
+    addrEl.textContent = focus.addr;
+    exprEl.textContent = focus.formula
+      ? `${focus.formula}   (계산값: ${focus.val || '-'})`
+      : (focus.val || '(빈 셀)');
+  }
+
+  // Auto-scroll target cell into center view on initial render
+  if (!st.scrolledOnce) {
+    st.scrolledOnce = true;
+    const tgt = host.querySelector('td.xl-target');
+    if (tgt && tgt.scrollIntoView) {
+      tgt.scrollIntoView({ block: 'center', inline: 'center' });
+    }
+  }
+}
+
+function _findExcelCell(data, addr) {
+  if (!data || !addr) return null;
+  for (const r of (data.rows || [])) {
+    for (const c of (r.cells || [])) {
+      if (c.addr === addr) return c;
+    }
+  }
+  return null;
+}
+
+function selectExcelPreviewCell(hostId, addr) {
+  const st = _XL_PREVIEW_STATE[hostId];
+  if (!st) return;
+  st.selectedAddr = addr;
+  _renderExcelGridInto(hostId);
+}
+
+function toggleExcelFormulaMode(hostId) {
+  const st = _XL_PREVIEW_STATE[hostId];
+  if (!st) return;
+  st.showFormula = !st.showFormula;
+  const btnId = hostId === 'excelModalHost' ? 'excelModalModeBtn' : (hostId + '_modeBtn');
+  const btn = document.getElementById(btnId);
+  if (btn) btn.textContent = st.showFormula ? '🔢 값 보기' : 'ƒx 수식 보기';
+  _renderExcelGridInto(hostId);
+}
+
+async function loadExcelPreviewInto(hostId, issueId, wide) {
+  const host = document.getElementById(hostId);
+  if (!host) return;
+  host.innerHTML = '<div style="padding:18px;text-align:center;color:#64748b;font-size:12px;">엑셀 시트 위치 불러오는 중...</div>';
+  try {
+    const res = await apiFetch('/api/excel_preview?issue_id=' + encodeURIComponent(issueId) + '&wide=' + (wide ? '1' : '0'));
+    const data = await res.json();
+    if (!res.ok) {
+      host.innerHTML = `<div style="padding:14px;color:#64748b;font-size:12px;">${esc(data.error || '엑셀 미리보기를 표시할 수 없습니다.')}</div>`;
+      return;
+    }
+    _XL_PREVIEW_STATE[hostId] = {
+      data,
+      showFormula: false,
+      selectedAddr: data.focus_cell ? data.focus_cell.addr : null,
+      scrolledOnce: false,
+      issueId,
+    };
+    _renderExcelGridInto(hostId);
+  } catch (e) {
+    host.innerHTML = `<div style="padding:14px;color:#b91c1c;font-size:12px;">미리보기 로드 오류: ${esc(e.message)}</div>`;
+  }
+}
+
+function openExcelZoomModal(issueId, titleText) {
+  _XL_MODAL_ISSUE_ID = issueId;
+  document.getElementById('excelModalTitle').textContent = '📊 ' + (titleText || '엑셀 시트 크게 보기');
+  const modeBtn = document.getElementById('excelModalModeBtn');
+  if (modeBtn) modeBtn.textContent = 'ƒx 수식 보기';
+  const openBtn = document.getElementById('excelModalOpenBtn');
+  if (openBtn) openBtn.style.display = (HEALTH && HEALTH.is_local_client) ? 'inline-block' : 'none';
+  document.getElementById('excelZoomModal').classList.add('open');
+  loadExcelPreviewInto('excelModalHost', issueId, true);
+}
+
+function closeExcelZoomModal() {
+  document.getElementById('excelZoomModal').classList.remove('open');
+}
+
+async function openIssueExcelFile(issueId) {
+  const iid = issueId || _XL_MODAL_ISSUE_ID || SELECTED_ID;
+  if (!iid) return;
+  const res = await apiFetch('/api/open_external', {
+    method: 'POST', headers: {'Content-Type': 'application/json'},
+    body: JSON.stringify({ open_issue_file: iid }),
+  });
+  if (!res.ok) {
+    const d = await res.json().catch(() => ({}));
+    alert(d.error || '원본 파일을 열 수 없습니다.');
+  }
+}
+
 function renderDetail() {
   const pane = document.getElementById('paneRight');
   if (!REPORT || !SELECTED_ID) {
@@ -1169,6 +2002,7 @@ function renderDetail() {
   if (!it) return;
   const hasCadMeta = it.meta && it.meta.dxf_path;
   const isCadRelated = hasCadMeta || it.source === 'CAD' || it.source === 'CAD-EXCEL';
+  const isExcelRelated = (it.source === 'EXCEL' || it.source === 'CAD-EXCEL' || /\.(xlsx|xlsm|xls)$/i.test(it.file_name || ''));
   const curSt = it.status || '검토중';
 
   pane.innerHTML = `
@@ -1208,9 +2042,42 @@ function renderDetail() {
         <div id="cadGeomBox" class="geom-box" style="display:none"></div>
       </div>
     </div>
-    ${hasCadMeta ? `<div class="svg-box"><div style="font-size:12px;font-weight:700;color:#1f4e78;margin-bottom:6px;">📍 CAD 도면 해당 위치 미리보기 (오류 행 빨간색 강조)</div><div id="issueSvgHost"></div></div>` : ''}
+    ${isExcelRelated ? `<div class="xl-box">
+      <div class="svg-ctrl">
+        <b style="font-size:12px;color:#166534;">📊 엑셀 해당 위치 미리보기 <span style="font-weight:400;color:#64748b;">(문제 셀 빨간색 강조 · 셀 클릭 시 수식 표시)</span></b>
+        <div class="svg-ctrl-btns">
+          <button id="issueExcelHost_modeBtn" onclick="toggleExcelFormulaMode('issueExcelHost')">ƒx 수식 보기</button>
+          <button onclick="openExcelZoomModal('${esc(it.issue_id)}', '${esc(it.file_name)} | ${esc(it.sheet_or_drawing)} ! ${esc(it.location)}')">🔍 크게 보기</button>
+          ${HEALTH && HEALTH.is_local_client ? `<button onclick="openIssueExcelFile('${esc(it.issue_id)}')">📂 엑셀 열기</button>` : ''}
+        </div>
+      </div>
+      <div class="xl-fxbar" id="issueExcelHost_fx">
+        <span class="xl-fxaddr" id="issueExcelHost_addr">-</span>
+        <span class="xl-fxtag">fx</span>
+        <span class="xl-fxexpr" id="issueExcelHost_expr">셀을 클릭하면 수식과 계산값이 표시됩니다.</span>
+      </div>
+      <div class="xl-grid-wrap" id="issueExcelHost"></div>
+    </div>` : ''}
+    ${hasCadMeta ? `<div class="svg-box">
+      <div class="svg-ctrl">
+        <b style="font-size:12px;color:#1f4e78;">📍 CAD 도면 미리보기 <span style="font-weight:400;color:#64748b;">(휠 확대/축소 · 드래그 이동)</span></b>
+        <div class="svg-ctrl-btns">
+          <button onclick="zoomSvgHost('issueSvgHost', 0.8)">➖</button>
+          <button id="issueSvgHost_lbl" onclick="resetSvgHost('issueSvgHost')">100%</button>
+          <button onclick="zoomSvgHost('issueSvgHost', 1.25)">➕</button>
+          <button onclick="resetSvgHost('issueSvgHost')">↺</button>
+          <button onclick="openCadZoomModal('issueSvgHost', '${esc(it.file_name)} | ${esc(it.location)}')">🔍 크게 보기</button>
+        </div>
+      </div>
+      <div class="svg-viewport" id="issueSvgHost_vp" ondblclick="openCadZoomModal('issueSvgHost', '${esc(it.file_name)} | ${esc(it.location)}')">
+        <div class="svg-stage" id="issueSvgHost"></div>
+      </div>
+    </div>` : ''}
   `;
 
+  if (isExcelRelated) {
+    loadExcelPreviewInto('issueExcelHost', it.issue_id, false);
+  }
   if (hasCadMeta) {
     loadCadSvgInto('issueSvgHost', {issue_id: it.issue_id});
   }
@@ -1224,7 +2091,8 @@ function renderCadTables() {
   }
   tbody.innerHTML = REPORT.cad_material_tables.map((t, idx) => {
     const ng = t.ks_unit_weight && t.cad_unit_weight && Math.abs(t.cad_unit_weight - t.ks_unit_weight) / t.ks_unit_weight > 0.03;
-    return `<tr>
+    const selCls = idx === SELECTED_CAD_IDX ? 'selected' : '';
+    return `<tr class="cad-row ${selCls}" onclick="previewCadRow(${idx})">
       <td>${esc(t.drawing_file)}</td><td>${esc(t.drawing_title)}</td><td>${esc(t.material_type)}</td><td><b>${esc(t.spec)}</b></td>
       <td style="text-align:right">${t.total_length ?? '-'}</td>
       <td style="text-align:right;${ng ? 'color:#c0392b;font-weight:700' : ''}">${t.cad_unit_weight ?? '-'}</td>
@@ -1232,15 +2100,42 @@ function renderCadTables() {
       <td style="text-align:right">${t.cad_weight ?? '-'} ${esc(t.unit)}</td>
       <td style="text-align:right">${t.ks_expected_weight ?? '-'} ${esc(t.unit)}</td>
       <td>${ng ? '<span class="badge b-err">단위중량오기</span>' : '<span class="badge b-ok">정상</span>'}</td>
-      <td><button class="btn btn-outline" style="padding:3px 7px;font-size:11px;" onclick="previewCadRow(${idx})">도면보기</button></td>
+      <td><button class="btn btn-outline" style="padding:3px 7px;font-size:11px;" onclick="event.stopPropagation();previewCadRow(${idx})">도면보기</button></td>
     </tr>`;
   }).join('');
 }
 
-function previewCadRow(idx) {
+function closeCadDrawer() {
+  SELECTED_CAD_IDX = null;
   const drawer = document.getElementById('cadPreviewDrawer');
-  drawer.style.display = 'block';
-  drawer.innerHTML = `<div class="svg-box"><div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:6px;"><b>📍 CAD 재료표 위치 하이라이트</b><button class="btn btn-outline" style="padding:2px 8px;" onclick="document.getElementById('cadPreviewDrawer').style.display='none'">닫기</button></div><div id="cadDrawerSvg"></div></div>`;
+  drawer.classList.remove('open');
+  renderCadTables();
+}
+
+function previewCadRow(idx) {
+  SELECTED_CAD_IDX = idx;
+  const rows = document.querySelectorAll('#cadTbody tr.cad-row');
+  rows.forEach((tr, i) => tr.classList.toggle('selected', i === idx));
+  const tb = REPORT && REPORT.cad_material_tables ? REPORT.cad_material_tables[idx] : null;
+  const title = tb ? `${tb.drawing_file} | ${tb.spec}` : 'CAD 재료표 위치';
+  const drawer = document.getElementById('cadPreviewDrawer');
+  drawer.classList.add('open');
+  drawer.innerHTML = `
+    <div class="svg-ctrl">
+      <b style="font-size:12.5px;color:#1f4e78;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">📍 ${esc(title)}</b>
+      <div class="svg-ctrl-btns">
+        <button onclick="zoomSvgHost('cadDrawerSvg', 0.8)">➖</button>
+        <button id="cadDrawerSvg_lbl" onclick="resetSvgHost('cadDrawerSvg')">100%</button>
+        <button onclick="zoomSvgHost('cadDrawerSvg', 1.25)">➕</button>
+        <button onclick="resetSvgHost('cadDrawerSvg')">↺</button>
+        <button onclick="openCadZoomModal('cadDrawerSvg', '${esc(title)}')">🔍 크게</button>
+        <button onclick="closeCadDrawer()" style="background:#f1f5f9;">✕</button>
+      </div>
+    </div>
+    <div style="font-size:11px;color:#64748b;margin-bottom:6px;">마우스 휠: 확대/축소 · 드래그: 이동 · 더블클릭: 전체화면</div>
+    <div class="svg-viewport" id="cadDrawerSvg_vp" ondblclick="openCadZoomModal('cadDrawerSvg', '${esc(title)}')">
+      <div class="svg-stage" id="cadDrawerSvg"></div>
+    </div>`;
   loadCadSvgInto('cadDrawerSvg', {table_idx: idx});
 }
 
@@ -1289,12 +2184,29 @@ async function exportAnnotated() {
 }
 
 async function exportQtoJson() {
-  if (!REPORT) return alert('먼저 검토를 실행하세요.');
+  if (!REPORT) return alert('먼저 검토를 실행하거나 이력을 불러오세요.');
+  // Save any pending detail edits on the currently selected issue first
+  if (SELECTED_ID && document.getElementById('stSelect') && document.getElementById('instBox')) {
+    await saveDetailEdits(SELECTED_ID);
+  }
+  if (HEALTH && HEALTH.is_local_client) {
+    document.getElementById('statusPill').textContent = '검토 저장 위치 선택 중...';
+    const res = await apiFetch('/api/save_review_file', {method: 'POST'});
+    const data = await res.json();
+    if (!res.ok) return alert(data.error || '저장 실패');
+    if (data.cancelled) {
+      document.getElementById('statusPill').textContent = '로컬 DB 자동 저장됨';
+      return;
+    }
+    document.getElementById('statusPill').textContent = '검토 파일 저장 완료';
+    alert('검토사항이 파일로 저장되었습니다!\n(언제든 [📂 불러오기 / 병합]으로 다시 열 수 있습니다)\n\n저장 위치: ' + data.path);
+    return;
+  }
   const res = await apiFetch('/api/export_qto_json', {method: 'POST'});
   const data = await res.json();
   if (!res.ok) return alert(data.error);
-  triggerDownload(data.download_url, '검수파일(.qto.json) 저장 완료');
-  alert('협업용 검수파일 저장 완료:\n' + data.path);
+  triggerDownload(data.download_url, '검토 파일(.qto.json) 저장 완료');
+  alert('검토사항 파일 저장 완료:\n' + data.path);
 }
 
 async function mergeQtoJson(inputEl) {
@@ -1302,15 +2214,26 @@ async function mergeQtoJson(inputEl) {
   if (!file) return;
   try {
     const txt = await file.text();
-    const res = await apiFetch('/api/merge_qto_json', {
+    let endpoint = '/api/merge_qto_json';
+    if (REPORT) {
+      const replaceMode = confirm(
+        '현재 검토 화면이 열려 있습니다.\n\n' +
+        '• [확인]: 선택한 파일로 새로 불러오기 (저장해 둔 검토 이어서 보기)\n' +
+        '• [취소]: 현재 검토 화면에 팀원 메모·상태만 병합하기'
+      );
+      if (replaceMode) endpoint = '/api/load_qto_json';
+    }
+    const res = await apiFetch(endpoint, {
       method: 'POST', headers: {'Content-Type': 'application/json'}, body: txt
     });
     const data = await res.json();
-    if (!res.ok) throw new Error(data.error || '병합 실패');
+    if (!res.ok) throw new Error(data.error || '불러오기 실패');
     applyReport(data.report);
+    const hRes = await apiFetch('/api/history');
+    refreshHistoryDropdown((await hRes.json()).runs || []);
     alert(data.message);
   } catch (e) {
-    alert('파일 병합 오류: ' + e.message);
+    alert('파일 불러오기 오류: ' + e.message);
   } finally {
     inputEl.value = '';
   }
@@ -1674,6 +2597,9 @@ class WorkbenchHandler(BaseHTTPRequestHandler):
                 "lan_ip": _get_local_lan_ip(),
             })
 
+        elif parsed.path == "/api/progress":
+            self._send_json(_get_progress(self._sid()))
+
         elif parsed.path == "/api/startup_update":
             self._send_json(wait_for_startup_update_status(timeout=5.0))
 
@@ -1774,6 +2700,30 @@ class WorkbenchHandler(BaseHTTPRequestHandler):
                     return self._send_text(svg, "image/svg+xml; charset=utf-8")
             self._send_text("<svg></svg>", "image/svg+xml", 404)
 
+        elif parsed.path == "/api/excel_preview":
+            rep = self._get_report()
+            issue_id = qs.get("issue_id", [""])[0]
+            wide = qs.get("wide", ["0"])[0] == "1"
+            if not rep or not issue_id:
+                return self._send_json({"error": "활성 검토 결과 또는 이슈가 없습니다."}, 404)
+            it = next((x for x in rep.issues if x.issue_id == issue_id), None)
+            if not it:
+                return self._send_json({"error": "이슈를 찾을 수 없습니다."}, 404)
+            readable, _ = _resolve_excel_paths_for_issue(rep, it)
+            if not readable or not os.path.isfile(readable):
+                return self._send_json({"error": f"엑셀 원본/캐시 파일을 찾을 수 없습니다 ({it.file_name})."}, 404)
+            try:
+                prev = extract_excel_preview(
+                    readable,
+                    it.sheet_or_drawing,
+                    it.location,
+                    pad_rows=14 if wide else 6,
+                    pad_cols=8 if wide else 5,
+                )
+                self._send_json(prev)
+            except Exception as exc:
+                self._send_json({"error": f"엑셀 미리보기 생성 실패: {exc}"}, 400)
+
         elif parsed.path == "/api/cad_geometry":
             rep = self._get_report()
             fname = qs.get("file", [""])[0]
@@ -1810,33 +2760,69 @@ class WorkbenchHandler(BaseHTTPRequestHandler):
         length = int(self.headers.get("Content-Length", "0"))
 
         if parsed.path == "/api/upload_zip":
-            if length <= 0 or length > 500 * 1024 * 1024:
-                return self._send_json({"error": "ZIP 파일 크기는 500MB 이하만 지원합니다."}, 400)
-            raw_zip = self.rfile.read(length)
+            if length <= 0 or length > 2048 * 1024 * 1024:
+                return self._send_json({"error": "ZIP 파일 크기는 2GB 이하만 지원합니다."}, 400)
             raw_fn = qs.get("filename", ["upload.zip"])[0]
             packs = [p for p in qs.get("packs", ["common_ks,pack_power_tunnel,pack_bridge"])[0].split(",") if p]
             include_cad = qs.get("include_cad", ["1"])[0] == "1"
             pa_only = qs.get("print_area_only", ["1"])[0] == "1"
 
-            safe_sid = re.sub(r"[^a-zA-Z0-9_]", "", self._sid())[:24] or "user"
-            sess_dir = os.path.join(UPLOAD_ROOT, f"{safe_sid}_{int(time.time())}")
+            sid = self._sid()
+            t_st = time.time()
+            _set_progress(sid, True, "1/4 단계 · ZIP 파일 수신 중", raw_fn, 2, started_at=t_st, step=1, trade="ZIP 수신")
+            os.makedirs(UPLOAD_ROOT, exist_ok=True)
+            sess_dir = os.path.join(UPLOAD_ROOT, f"u_{uuid.uuid4().hex[:8]}")
+            tmp_zip = os.path.join(UPLOAD_ROOT, f"_tmp_{uuid.uuid4().hex[:8]}.zip")
             try:
-                proj_dir = _safe_extract_zip(raw_zip, sess_dir)
+                # Stream request body in 4MB chunks directly to disk (ZERO RAM spike!)
+                remaining = length
+                with open(tmp_zip, "wb") as tf:
+                    while remaining > 0:
+                        chunk = self.rfile.read(min(4 * 1024 * 1024, remaining))
+                        if not chunk:
+                            break
+                        tf.write(chunk)
+                        remaining -= len(chunk)
+                _set_progress(sid, True, "1/4 단계 · ZIP 압축 해제 중", raw_fn, 4, started_at=t_st, step=1, trade="압축 해제")
+                proj_dir = _safe_extract_zip_file(
+                    tmp_zip,
+                    sess_dir,
+                    progress_cb=lambda idx, tot, fn: _set_progress(
+                        sid, True, f"1/4 단계 · ZIP 압축 해제 중 ({idx}/{tot})", fn,
+                        4 + int(5 * idx / max(tot, 1)), started_at=t_st, step=1, trade="압축 해제",
+                    ),
+                )
                 cfg = ScopeConfig(
                     restrict_to_print_area=pa_only,
                     exclude_hidden_sheets=pa_only,
                     exclude_hidden_rows=pa_only,
                     exclude_hidden_cols=pa_only,
                 )
-                rep = run_project_review(project_dir=proj_dir, rule_packs=packs, include_cad=include_cad, cfg=cfg)
+                rep = run_project_review(
+                    project_dir=proj_dir,
+                    rule_packs=packs,
+                    include_cad=include_cad,
+                    cfg=cfg,
+                    status_cb=lambda stg, det, pct, step=1, trade="": _set_progress(
+                        sid, True, stg, det, pct, started_at=t_st, step=step, trade=trade
+                    ),
+                )
                 if raw_fn:
                     rep.project_name = os.path.splitext(os.path.basename(raw_fn))[0]
                     if rep.stats.get("run_id"):
                         update_report_sqlite(rep.stats["run_id"], rep, HISTORY_DB)
                 self._set_report(rep)
+                _set_progress(sid, False, "검토 완료!", f"총 {len(rep.issues)}건 검출", 100, started_at=t_st, step=4, trade="완료")
                 return self._send_json(rep.to_dict())
             except Exception as exc:
+                _set_progress(sid, False, "오류 발생", str(exc), 0, started_at=t_st, step=1, trade="오류")
                 return self._send_json({"error": f"ZIP 처리 오류: {exc}"}, 500)
+            finally:
+                try:
+                    if os.path.exists(tmp_zip):
+                        os.remove(tmp_zip)
+                except Exception:
+                    pass
 
         body = json.loads(self.rfile.read(length).decode("utf-8")) if length > 0 else {}
 
@@ -1846,6 +2832,62 @@ class WorkbenchHandler(BaseHTTPRequestHandler):
                 return self._send_json({"path": picked or ""})
             except Exception as exc:
                 return self._send_json({"error": str(exc), "path": ""}, 500)
+
+        elif parsed.path == "/api/pick_zip":
+            try:
+                picked = _pick_zip_native()
+                return self._send_json({"path": picked or ""})
+            except Exception as exc:
+                return self._send_json({"error": str(exc), "path": ""}, 500)
+
+        elif parsed.path == "/api/run_zip_local":
+            client_ip = self.client_address[0] if self.client_address else ""
+            if client_ip not in ("127.0.0.1", "::1", "localhost"):
+                return self._send_json({"error": "로컬 실행 환경에서만 사용할 수 있습니다."}, 403)
+            zpath = str(body.get("zip_path") or "").strip()
+            if not zpath or not os.path.isfile(zpath):
+                return self._send_json({"error": f"ZIP 파일을 찾을 수 없습니다: {zpath}"}, 400)
+            pa_only = bool(body.get("print_area_only", True))
+            packs = body.get("rule_packs") or ["common_ks", "pack_power_tunnel", "pack_bridge"]
+            include_cad = bool(body.get("include_cad", True))
+            sid = self._sid()
+            t_st = time.time()
+            raw_fn = os.path.basename(zpath)
+            _set_progress(sid, True, "1/4 단계 · ZIP 압축 해제 중", raw_fn, 3, started_at=t_st, step=1, trade="압축 해제")
+            sess_dir = os.path.join(UPLOAD_ROOT, f"u_{uuid.uuid4().hex[:8]}")
+            try:
+                proj_dir = _safe_extract_zip_file(
+                    zpath,
+                    sess_dir,
+                    progress_cb=lambda idx, tot, fn: _set_progress(
+                        sid, True, f"1/4 단계 · ZIP 압축 해제 중 ({idx}/{tot})", fn,
+                        3 + int(6 * idx / max(tot, 1)), started_at=t_st, step=1, trade="압축 해제",
+                    ),
+                )
+                cfg = ScopeConfig(
+                    restrict_to_print_area=pa_only,
+                    exclude_hidden_sheets=pa_only,
+                    exclude_hidden_rows=pa_only,
+                    exclude_hidden_cols=pa_only,
+                )
+                rep = run_project_review(
+                    project_dir=proj_dir,
+                    rule_packs=packs,
+                    include_cad=include_cad,
+                    cfg=cfg,
+                    status_cb=lambda stg, det, pct, step=1, trade="": _set_progress(
+                        sid, True, stg, det, pct, started_at=t_st, step=step, trade=trade
+                    ),
+                )
+                rep.project_name = os.path.splitext(raw_fn)[0]
+                if rep.stats.get("run_id"):
+                    update_report_sqlite(rep.stats["run_id"], rep, HISTORY_DB)
+                self._set_report(rep)
+                _set_progress(sid, False, "검토 완료!", f"총 {len(rep.issues)}건 검출", 100, started_at=t_st, step=4, trade="완료")
+                return self._send_json(rep.to_dict())
+            except Exception as exc:
+                _set_progress(sid, False, "오류 발생", str(exc), 0, started_at=t_st, step=1, trade="오류")
+                return self._send_json({"error": f"ZIP 처리 오류: {exc}"}, 500)
 
         elif parsed.path == "/api/run":
             pdir = body.get("project_dir", "")
@@ -1858,16 +2900,24 @@ class WorkbenchHandler(BaseHTTPRequestHandler):
                 exclude_hidden_rows=pa_only,
                 exclude_hidden_cols=pa_only,
             )
+            sid = self._sid()
+            t_st = time.time()
+            _set_progress(sid, True, "1/4 단계 · 검토 시작 중", os.path.basename(pdir.rstrip("\\/")), 2, started_at=t_st, step=1, trade="준비 중")
             try:
                 rep = run_project_review(
                     project_dir=pdir,
                     rule_packs=body.get("rule_packs") or ["common_ks", "pack_power_tunnel", "pack_bridge"],
                     include_cad=bool(body.get("include_cad", True)),
                     cfg=cfg,
+                    status_cb=lambda stg, det, pct, step=1, trade="": _set_progress(
+                        sid, True, stg, det, pct, started_at=t_st, step=step, trade=trade
+                    ),
                 )
                 self._set_report(rep)
+                _set_progress(sid, False, "검토 완료!", f"총 {len(rep.issues)}건 검출", 100, started_at=t_st, step=4, trade="완료")
                 self._send_json(rep.to_dict())
             except Exception as exc:
+                _set_progress(sid, False, "오류 발생", str(exc), 0, started_at=t_st, step=1, trade="오류")
                 self._send_json({"error": str(exc)}, 500)
 
         elif parsed.path == "/api/update_issue":
@@ -1917,6 +2967,66 @@ class WorkbenchHandler(BaseHTTPRequestHandler):
                 "report": rep.to_dict(),
                 "message": f"팀원 검수 내용 병합 완료! (상태·지시문 {upd_cnt}건 반영, 팀 메모 {cmt_cnt}건 병합)",
             })
+
+        elif parsed.path == "/api/load_qto_json":
+            try:
+                loaded = _report_from_dict(body)
+                if not loaded.stats.get("run_id"):
+                    from .runner import _save_report_sqlite
+                    rid = _save_report_sqlite(loaded, HISTORY_DB)
+                    loaded.stats["run_id"] = rid
+                    update_report_sqlite(rid, loaded, HISTORY_DB)
+                self._set_report(loaded)
+                return self._send_json({
+                    "ok": True,
+                    "report": loaded.to_dict(),
+                    "message": f"저장된 검토 파일({loaded.project_name}, 이슈 {len(loaded.issues)}건)을 불러왔습니다.",
+                })
+            except Exception as exc:
+                return self._send_json({"error": f"검토 파일 형식 오류: {exc}"}, 400)
+
+        elif parsed.path == "/api/save_review_file":
+            client_ip = self.client_address[0] if self.client_address else ""
+            if client_ip not in ("127.0.0.1", "::1", "localhost"):
+                return self._send_json({"error": "로컬 실행 환경에서만 사용할 수 있습니다."}, 403)
+            rep = self._get_report()
+            if not rep:
+                return self._send_json({"error": "활성 검토 결과가 없습니다."}, 400)
+            # Persist to SQLite DB as well
+            rid = rep.stats.get("run_id") if isinstance(rep.stats, dict) else None
+            if rid:
+                update_report_sqlite(int(rid), rep, HISTORY_DB)
+            safe_name = re.sub(r'[<>:"/\\|?*]', "_", rep.project_name)
+            date_tag = time.strftime("%Y%m%d")
+            default_fn = f"{safe_name}_검토저장_{date_tag}.qto.json"
+            try:
+                picked = _pick_save_qto_native(default_fn)
+                if not picked:
+                    return self._send_json({"ok": True, "cancelled": True})
+                if not picked.lower().endswith(".json"):
+                    picked += ".qto.json"
+                os.makedirs(os.path.dirname(os.path.abspath(picked)), exist_ok=True)
+                with open(picked, "w", encoding="utf-8") as fp:
+                    json.dump(rep.to_dict(), fp, ensure_ascii=False, indent=2)
+                return self._send_json({"ok": True, "cancelled": False, "path": picked})
+            except Exception as exc:
+                return self._send_json({"error": f"파일 저장 오류: {exc}"}, 500)
+
+        elif parsed.path == "/api/history_delete":
+            rid = body.get("run_id")
+            if not isinstance(rid, int) or rid <= 0:
+                return self._send_json({"error": "유효하지 않은 이력 ID입니다."}, 400)
+            try:
+                if os.path.exists(HISTORY_DB):
+                    conn = sqlite3.connect(HISTORY_DB)
+                    conn.execute("DELETE FROM runs WHERE id = ?", (rid,))
+                    conn.commit()
+                    conn.close()
+                with _LOCK:
+                    _SHARED_RUNS.pop(rid, None)
+                return self._send_json({"ok": True})
+            except Exception as exc:
+                return self._send_json({"error": str(exc)}, 500)
 
         elif parsed.path == "/api/export_qto_json":
             rep = self._get_report()
@@ -2038,6 +3148,20 @@ class WorkbenchHandler(BaseHTTPRequestHandler):
                 except Exception:
                     pass
                 return self._send_json({"ok": True, "path": OUTPUT_ROOT})
+            if body.get("open_issue_file"):
+                rep = self._get_report()
+                iid = str(body.get("open_issue_file") or "")
+                it = next((x for x in (rep.issues if rep else []) if x.issue_id == iid), None)
+                if not rep or not it:
+                    return self._send_json({"error": "대상 이슈를 찾을 수 없습니다."}, 404)
+                _, orig = _resolve_excel_paths_for_issue(rep, it)
+                if not orig or not os.path.isfile(orig):
+                    return self._send_json({"error": "원본 엑셀 파일 경로를 찾을 수 없습니다."}, 404)
+                try:
+                    os.startfile(orig)
+                except Exception as exc:
+                    return self._send_json({"error": f"파일 열기 실패: {exc}"}, 500)
+                return self._send_json({"ok": True, "path": orig})
             url = str(body.get("url") or "").strip()
             if url.lower().startswith(("https://", "http://")):
                 webbrowser.open(url)

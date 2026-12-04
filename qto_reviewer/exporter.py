@@ -1,5 +1,6 @@
 import html as _html
 import json
+import math
 import os
 import re
 import shutil
@@ -10,6 +11,36 @@ from openpyxl.styles import Alignment, Border, Font, PatternFill, Side
 
 from .cad_geometry import render_dxf_region_svg
 from .models import AuditIssue, ReviewReport
+
+_ILLEGAL_XML_RE = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\ufffe\uffff]")
+
+
+def _write_safe_cell(ws, row: int, col: int, val: Any):
+    """
+    Write a cell safely to openpyxl WITHOUT ever letting display strings starting with '='
+    (e.g. formula_or_expr like '=[76]Sheet!I40' or '=SUM(...)') become live XML <f> formulas,
+    and stripping illegal XML control chars or NaN/Inf floats so Excel NEVER shows a repair prompt!
+    """
+    cell = ws.cell(row, col)
+    if val is None:
+        cell.value = ""
+        return cell
+    if isinstance(val, bool):
+        cell.value = val
+        return cell
+    if isinstance(val, (int, float)):
+        if isinstance(val, float) and not math.isfinite(val):
+            cell.value = ""
+        else:
+            cell.value = val
+        return cell
+    s = _ILLEGAL_XML_RE.sub("", str(val))
+    if len(s) > 32000:
+        s = s[:31997] + "..."
+    # Explicitly store as string type ('s') so leading '=' is pure text, NEVER a live formula <f>!
+    cell.value = s
+    cell.data_type = "s"
+    return cell
 
 
 def export_revision_order_excel(report: ReviewReport, out_path: str, only_accepted: bool = False) -> str:
@@ -37,11 +68,11 @@ def export_revision_order_excel(report: ReviewReport, out_path: str, only_accept
     border = Border(left=thin, right=thin, top=thin, bottom=thin)
 
     def setup_sheet(ws, title, hdr_row, headers, widths):
-        ws["A1"] = title
-        ws["A1"].font = font_title
+        c_title = _write_safe_cell(ws, 1, 1, title)
+        c_title.font = font_title
         ws.row_dimensions[1].height = 28
         for idx, h in enumerate(headers, 1):
-            c = ws.cell(hdr_row, idx, h)
+            c = _write_safe_cell(ws, hdr_row, idx, h)
             c.font = font_hdr
             c.fill = fill_hdr
             c.alignment = Alignment(horizontal="center", vertical="center", wrap_text=True)
@@ -77,7 +108,7 @@ def export_revision_order_excel(report: ReviewReport, out_path: str, only_accept
         ("검출 이슈 요약", f"총 {len(issues)}건 — 🔴 확정오류 {cnt_err}건 / 🟡 검토필요 {cnt_warn}건 / 🔵 참고알림 {cnt_info}건"),
     ]
     for idx, (k, v) in enumerate(rows1, 4):
-        c1, c2 = ws1.cell(idx, 1, k), ws1.cell(idx, 2, v)
+        c1, c2 = _write_safe_cell(ws1, idx, 1, k), _write_safe_cell(ws1, idx, 2, v)
         c1.font, c1.fill = font_bold, fill_sub
         c2.font = font_body
         for c in (c1, c2):
@@ -105,7 +136,7 @@ def export_revision_order_excel(report: ReviewReport, out_path: str, only_accept
             it.status, it.assignee, it.comment,
         ]
         for c_idx, val in enumerate(vals, 1):
-            cell = ws2.cell(r_idx, c_idx, val)
+            cell = _write_safe_cell(ws2, r_idx, c_idx, val)
             cell.border = border
             if c_idx == 3:
                 if val == "확정오류":
@@ -152,7 +183,7 @@ def export_revision_order_excel(report: ReviewReport, out_path: str, only_accept
             t.unit, verdict,
         ]
         for c_idx, val in enumerate(vals, 1):
-            cell = ws3.cell(idx, c_idx, val)
+            cell = _write_safe_cell(ws3, idx, c_idx, val)
             cell.border = border
             cell.font = font_body
             if c_idx == 12:
