@@ -31,15 +31,24 @@ _LIVE_MODELS_CACHE: Dict[Tuple[str, str, str], Tuple[float, List[Dict[str, str]]
 _LIVE_MODELS_TTL_SEC = 600.0
 
 
-def _score_gemini_model(mid: str) -> Tuple[int, float, int, int, str]:
-    """Rank Gemini models: newest major.minor version first, stable flash/pro preferred over preview/exp."""
+_GEMINI_STANDARD_RE = re.compile(
+    r"^gemini-(?:\d+(?:\.\d+)?-(?:flash-lite|flash|pro)(?:-(?:preview|latest)(?:-\d{2}-\d{2,4})?)?|(?:flash-lite|flash|pro)-latest)$",
+    re.IGNORECASE,
+)
+
+
+def _score_gemini_model(mid: str) -> Tuple[int, int, float, int, str]:
+    """
+    Rank Gemini models cleanly:
+    1) Standard official text models first (stable GA strictly above preview/latest)
+    2) Newest major.minor version first
+    3) flash > flash-lite > pro
+    """
     low = mid.lower()
-    # Extract version like 3.0, 2.5, 2.0, 1.5
     m_ver = re.search(r"gemini-(\d+(?:\.\d+)?)", low)
     ver = float(m_ver.group(1)) if m_ver else 0.0
-    is_gemini = 1 if low.startswith("gemini-") else 0
+    is_standard = 1 if _GEMINI_STANDARD_RE.match(low) else 0
     is_stable = 0 if any(k in low for k in ("exp", "preview", "alpha", "beta", "latest")) else 1
-    # Prefer flash > flash-lite > pro (fast & reliable for QTO analysis, with pro right after)
     if "flash-lite" in low:
         tier = 2
     elif "flash" in low:
@@ -48,7 +57,7 @@ def _score_gemini_model(mid: str) -> Tuple[int, float, int, int, str]:
         tier = 1
     else:
         tier = 0
-    return (is_gemini, ver, is_stable, tier, low)
+    return (is_standard, is_stable, ver, tier, low)
 
 
 def _score_openai_model(mid: str) -> Tuple[int, float, int, str]:
@@ -165,6 +174,7 @@ class AIClient:
     def __init__(self, settings: Optional[Dict[str, Any]] = None):
         self.settings = settings or load_ai_settings()
         self.last_used_model: str = ""
+        self.fallback_from: str = ""
 
     def list_available_models(self, timeout: int = 12, force_refresh: bool = False) -> List[Dict[str, str]]:
         """
@@ -197,8 +207,9 @@ class AIClient:
                 with urllib.request.urlopen(req, timeout=timeout) as resp:
                     data = json.loads(resp.read().decode("utf-8"))
                 skip_kw = (
-                    "embedding", "aqa", "imagen", "veo", "tts", "audio", "robotics",
-                    "computer-use", "vision", "learnlm", "deep-research", "001", "002",
+                    "embedding", "aqa", "imagen", "image", "veo", "tts", "audio", "live",
+                    "robotics", "computer-use", "vision", "learnlm", "deep-research",
+                    "customtools", "thinking", "tuning", "-001", "-002", "-exp",
                 )
                 raw_items = []
                 for m in data.get("models", []):
@@ -211,6 +222,9 @@ class AIClient:
                         continue
                     if any(sk in low for sk in skip_kw):
                         continue
+                    # Keep ONLY official Gemini text-generation models (filters out internal/codename models)
+                    if not _GEMINI_STANDARD_RE.match(low):
+                        continue
                     disp = str(m.get("displayName") or mid).strip()
                     raw_items.append((mid, disp))
                 raw_items.sort(key=lambda x: _score_gemini_model(x[0]), reverse=True)
@@ -219,7 +233,8 @@ class AIClient:
                     if mid in seen:
                         continue
                     seen.add(mid)
-                    lbl = f"{disp} ({mid})" if disp.lower() != mid.lower() else mid
+                    tag = " [미리보기]" if "preview" in mid.lower() else ""
+                    lbl = f"{disp} ({mid}){tag}" if disp.lower() != mid.lower() else f"{mid}{tag}"
                     out.append({"id": mid, "label": lbl})
 
             elif prov == "openai":
@@ -331,18 +346,26 @@ class AIClient:
 
         raise RuntimeError(f"지원하지 않는 AI 제공자입니다: {prov}")
 
-    def generate_text(self, system_prompt: str, user_prompt: str, timeout: int = 35) -> str:
+    def generate_text(
+        self,
+        system_prompt: str,
+        user_prompt: str,
+        timeout: int = 35,
+        allow_fallback: bool = True,
+    ) -> str:
         prov = (self.settings.get("provider") or "disabled").lower()
         if prov == "disabled":
             raise RuntimeError(
                 "현재 AI 보조가 꺼져 있습니다. (AI 없이도 수량 검토는 100% 작동합니다. AI 심층 진단·문구 다듬기를 쓰려면 상단 [⚙️ 설정]에서 AI를 켜주세요.)"
             )
 
+        self.last_used_model = ""
+        self.fallback_from = ""
         configured_model = (self.settings.get("model") or "").strip()
         api_key = (self.settings.get("api_key") or "").strip()
         base_url = (self.settings.get("base_url") or "").strip().rstrip("/")
 
-        # Resolve primary model: if blank ("자동 최신 선택"), fetch live newest available model first!
+        # Resolve primary model: if blank ("자동 최신 선택"), fetch live newest stable model first!
         live_models_fetched: Optional[List[Dict[str, str]]] = None
         if not configured_model:
             live_models_fetched = self.list_available_models(timeout=10)
@@ -352,25 +375,28 @@ class AIClient:
 
         models_to_try: List[str] = [primary_model]
         tried_live_discovery = live_models_fetched is not None
-        if live_models_fetched:
+        if allow_fallback and live_models_fetched:
             for item in live_models_fetched:
                 if item["id"] not in models_to_try and len(models_to_try) < 4:
                     models_to_try.append(item["id"])
 
+        primary_http_err: Optional[urllib.error.HTTPError] = None
         last_http_err: Optional[urllib.error.HTTPError] = None
-        last_model = primary_model
         idx = 0
 
         while idx < len(models_to_try):
             cur_model = models_to_try[idx]
-            last_model = cur_model
             max_tries = 2 if idx == 0 else 1
             for attempt in range(max_tries):
                 try:
                     res_text = self._call_once(prov, cur_model, api_key, base_url, system_prompt, user_prompt, timeout)
                     self.last_used_model = cur_model
+                    if cur_model != primary_model:
+                        self.fallback_from = primary_model
                     return res_text
                 except urllib.error.HTTPError as he:
+                    if idx == 0 and primary_http_err is None:
+                        primary_http_err = he
                     last_http_err = he
                     if he.code in (401, 403):
                         raise RuntimeError("API Key가 올바르지 않거나 권한이 없습니다. 키를 다시 확인해 주세요.") from he
@@ -378,6 +404,8 @@ class AIClient:
                         if he.code in TRANSIENT_HTTP_CODES and attempt + 1 < max_tries:
                             time.sleep(1.5 * (attempt + 1))
                             continue
+                        if not allow_fallback:
+                            break
                         # Dynamically fetch live usable models when primary hits 404 (deprecated) or 503 (overloaded)
                         if not tried_live_discovery:
                             tried_live_discovery = True
@@ -395,28 +423,34 @@ class AIClient:
                     if attempt + 1 < max_tries:
                         time.sleep(1.0)
                         continue
-                    if not tried_live_discovery:
+                    if allow_fallback and not tried_live_discovery:
                         tried_live_discovery = True
                         live_list = self.list_available_models(timeout=10, force_refresh=True)
                         for item in live_list:
                             if item["id"] not in models_to_try and len(models_to_try) < 4:
                                 models_to_try.append(item["id"])
-                    if idx + 1 < len(models_to_try):
+                    if allow_fallback and idx + 1 < len(models_to_try):
                         break
                     raise RuntimeError("AI 서버 응답 시간이 초과되었습니다. 잠시 후 다시 시도해 주세요.") from te
             idx += 1
 
-        if last_http_err is not None:
-            code = last_http_err.code
+        # Always report the error for the model the user actually requested (primary_model), NEVER a hidden fallback name!
+        err_to_report = primary_http_err or last_http_err
+        if err_to_report is not None:
+            code = err_to_report.code
             if code in (502, 503, 504):
                 raise RuntimeError(
-                    f"AI 서버가 일시적으로 혼잡합니다 (HTTP {code}). 연결과 API Key는 정상이며, 10~30초 후 다시 눌러 주세요."
-                ) from last_http_err
+                    f"AI 서버가 일시적으로 혼잡합니다 (모델: {primary_model}, HTTP {code}). 연결과 API Key는 정상이며, 10~30초 후 다시 눌러 주세요."
+                ) from err_to_report
             if code == 429:
-                raise RuntimeError("API 호출 한도(요금/할당량)를 초과했습니다. 잠시 후 다시 시도하거나 키 상태를 확인하세요.") from last_http_err
+                raise RuntimeError(
+                    f"선택한 모델({primary_model})의 API 호출 한도/할당량을 초과했습니다 (HTTP 429). 잠시 후 다시 시도하거나 다른 모델을 선택해 주세요."
+                ) from err_to_report
             if code == 404:
-                raise RuntimeError(f"모델({last_model}) 또는 서버 주소를 찾을 수 없습니다. 추천 기본 모델을 선택해 보세요.") from last_http_err
-            raise RuntimeError(f"AI 서버 응답 오류 (HTTP {code})") from last_http_err
+                raise RuntimeError(
+                    f"선택한 모델({primary_model})을 현재 API 키에서 사용할 수 없습니다 (HTTP 404). '✨ 자동 추천' 또는 드롭다운의 안정 모델을 선택해 주세요."
+                ) from err_to_report
+            raise RuntimeError(f"AI 서버 응답 오류 (모델: {primary_model}, HTTP {code})") from err_to_report
         raise RuntimeError("AI 응답을 받지 못했습니다. 잠시 후 다시 시도해 주세요.")
 
     def test_connection(self, timeout: int = 15) -> Dict[str, Any]:
@@ -429,19 +463,23 @@ class AIClient:
                 "message": "AI 사용 안 함 모드입니다. 별도 설정 없이 모든 엑셀·CAD 수량 검토가 100% 정상 작동합니다.",
             }
         live_models = self.list_available_models(timeout=10, force_refresh=True)
+        explicit_model = (self.settings.get("model") or "").strip()
+        # When user explicitly chose a specific model, test THAT EXACT model (no silent switch!)
         reply = self.generate_text(
             "짧게 답하세요.",
             "연결 테스트입니다. '연결 성공'이라고만 답하세요.",
             timeout=timeout,
+            allow_fallback=(not explicit_model),
         )
-        used = self.last_used_model or resolve_model(prov, self.settings.get("model", ""))
+        used = self.last_used_model or resolve_model(prov, explicit_model)
+        mode_lbl = f"선택 모델: {used}" if explicit_model else f"자동 선택 모델: {used}"
         return {
             "ok": True,
             "provider": prov,
             "model": used,
             "models": live_models,
             "reply": reply[:60],
-            "message": f"AI 연결 성공! ({prov.upper()} · 사용 모델: {used} · 사용 가능 모델 {len(live_models)}개 확인)",
+            "message": f"AI 연결 성공! ({prov.upper()} · {mode_lbl} · 사용 가능 모델 {len(live_models)}개 확인)",
         }
 
     def polish_revision_instruction(self, issue: Dict[str, Any]) -> str:

@@ -285,9 +285,27 @@ class TestUniversalParsers(unittest.TestCase):
         self.assertEqual(out, "정상 응답(실시간 최신 모델)")
         self.assertEqual(client.last_used_model, "gemini-3.0-flash")
         self.assertEqual(called_models, ["gemini-2.5-flash", "gemini-2.5-flash", "gemini-3.0-flash"])
-        # Verify newest version ranks first
+        # Verify stable GA ranks above preview and non-standard codenames are rejected
+        from qto_reviewer.ai_client import _GEMINI_STANDARD_RE
         self.assertGreater(_score_gemini_model("gemini-3.0-flash"), _score_gemini_model("gemini-2.5-flash"))
-        self.assertGreater(_score_gemini_model("gemini-2.5-flash"), _score_gemini_model("gemini-2.5-flash-preview"))
+        self.assertGreater(_score_gemini_model("gemini-2.5-flash"), _score_gemini_model("gemini-3.0-flash-preview"))
+        self.assertTrue(_GEMINI_STANDARD_RE.match("gemini-2.5-flash"))
+        self.assertTrue(_GEMINI_STANDARD_RE.match("gemini-2.5-flash-lite"))
+        self.assertTrue(_GEMINI_STANDARD_RE.match("gemini-2.5-pro"))
+        self.assertIsNone(_GEMINI_STANDARD_RE.match("gemini-neon"))
+        self.assertIsNone(_GEMINI_STANDARD_RE.match("gemini-2.5-flash-image"))
+
+        # Verify explicit model test_connection NEVER silently falls back and reports the exact selected model on error
+        def always_404(self_c, prov, model, api_key, base_url, sp, up, timeout):
+            raise urllib.error.HTTPError("https://example.com", 404, "Not Found", {}, None)
+
+        c2 = AIClient({"provider": "gemini", "api_key": "dummy-key", "model": "gemini-3.0-flash-preview"})
+        with patch.object(AIClient, "_call_once", always_404), \
+             patch.object(AIClient, "list_available_models", return_value=live_mock):
+            with self.assertRaises(RuntimeError) as ctx:
+                c2.test_connection()
+        self.assertIn("gemini-3.0-flash-preview", str(ctx.exception))
+        self.assertNotIn("gemini-3.0-flash)", str(ctx.exception))
 
     def test_cad_design_notes_and_bom_passed_to_ai_deep_review(self):
         from unittest.mock import patch

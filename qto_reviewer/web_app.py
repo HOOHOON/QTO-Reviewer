@@ -3752,8 +3752,11 @@ class WorkbenchHandler(BaseHTTPRequestHandler):
                     scale_note=scale_note,
                 )
                 qa["ai_deep_review"] = text
-                if client.last_used_model:
-                    qa["ai_deep_model"] = client.last_used_model
+                model_disp = client.last_used_model
+                if client.fallback_from and client.last_used_model and client.fallback_from != client.last_used_model:
+                    model_disp = f"{client.last_used_model} ({client.fallback_from} 혼잡/불가 → 자동전환)"
+                if model_disp:
+                    qa["ai_deep_model"] = model_disp
                 if user_len:
                     qa["user_length_m"] = user_len
                 if scale_note:
@@ -3762,7 +3765,7 @@ class WorkbenchHandler(BaseHTTPRequestHandler):
                 run_id = rep.stats.get("run_id") if isinstance(rep.stats, dict) else None
                 if run_id:
                     update_report_sqlite(run_id, rep, HISTORY_DB)
-                self._send_json({"ok": True, "text": text, "model": client.last_used_model})
+                self._send_json({"ok": True, "text": text, "model": model_disp})
             except Exception as exc:
                 self._send_json({"error": str(exc)}, 400)
 
