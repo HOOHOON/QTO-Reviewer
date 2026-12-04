@@ -323,6 +323,40 @@ class TestUniversalParsers(unittest.TestCase):
         self.assertIn("SD500", captured["up"])
         self.assertIn("SM355A", captured["up"])
 
+    def test_cache_clear_deletes_only_whitelisted_temp_dirs(self):
+        import tempfile
+        from unittest.mock import patch
+        import qto_reviewer.web_app as wa
+
+        with tempfile.TemporaryDirectory() as td:
+            dxf_d = os.path.join(td, "dxf_converted")
+            xls_d = os.path.join(td, "xls_converted")
+            up_d = os.path.join(td, "uploads", "sub1")
+            os.makedirs(dxf_d)
+            os.makedirs(xls_d)
+            os.makedirs(up_d)
+            for fp, data in (
+                (os.path.join(dxf_d, "a.dxf"), b"x" * 2048),
+                (os.path.join(xls_d, "b.xlsx"), b"y" * 1024),
+                (os.path.join(up_d, "c.xlsx"), b"z" * 512),
+                (os.path.join(td, "review_history.db"), b"DB"),
+                (os.path.join(td, "ai_settings.json"), b"{}"),
+            ):
+                with open(fp, "wb") as f:
+                    f.write(data)
+            db_f = os.path.join(td, "review_history.db")
+            ai_f = os.path.join(td, "ai_settings.json")
+
+            with patch.object(wa, "CACHE_ROOT", td), patch.object(wa, "UPLOAD_ROOT", os.path.join(td, "uploads")):
+                st_before = wa._get_cache_status()
+                self.assertEqual(st_before["total_files"], 3)
+                res = wa._clear_cache_targets(["dxf", "xls", "uploads"])
+                self.assertTrue(res["ok"])
+                self.assertEqual(res["removed_files"], 3)
+                self.assertEqual(res["status"]["total_files"], 0)
+            self.assertTrue(os.path.exists(db_f))
+            self.assertTrue(os.path.exists(ai_f))
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

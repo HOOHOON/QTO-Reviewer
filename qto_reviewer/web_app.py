@@ -383,6 +383,91 @@ def _win_long_path(p: str) -> str:
     return p
 
 
+def _dir_stats(path: str) -> Dict[str, Any]:
+    total_bytes = 0
+    total_files = 0
+    if os.path.isdir(path):
+        for root, _, files in os.walk(path):
+            for fn in files:
+                fp = os.path.join(root, fn)
+                try:
+                    total_bytes += os.path.getsize(_win_long_path(fp))
+                    total_files += 1
+                except Exception:
+                    pass
+    return {"bytes": total_bytes, "mb": round(total_bytes / (1024.0 * 1024.0), 2), "files": total_files}
+
+
+def _get_cache_status() -> Dict[str, Any]:
+    targets = {
+        "dxf": ("ODA 변환 도면 캐시 (DXF)", os.path.join(CACHE_ROOT, "dxf_converted")),
+        "xls": ("구버전 엑셀 변환 캐시 (.xls→.xlsx)", os.path.join(CACHE_ROOT, "xls_converted")),
+        "uploads": ("ZIP 검토 임시 해제 파일", UPLOAD_ROOT),
+    }
+    items = []
+    tot_b = 0
+    tot_f = 0
+    for key, (label, dpath) in targets.items():
+        st = _dir_stats(dpath)
+        tot_b += st["bytes"]
+        tot_f += st["files"]
+        items.append({"key": key, "label": label, "bytes": st["bytes"], "mb": st["mb"], "files": st["files"]})
+    return {
+        "items": items,
+        "total_bytes": tot_b,
+        "total_mb": round(tot_b / (1024.0 * 1024.0), 2),
+        "total_files": tot_f,
+    }
+
+
+def _clear_cache_targets(selected_keys: List[str]) -> Dict[str, Any]:
+    """
+    Safely delete ONLY whitelisted temp cache folders inside .qto_cache/.
+    NEVER touches review_history.db, ai_settings.json, output/, custom rules, or original files.
+    """
+    allowed = {
+        "dxf": os.path.join(CACHE_ROOT, "dxf_converted"),
+        "xls": os.path.join(CACHE_ROOT, "xls_converted"),
+        "uploads": UPLOAD_ROOT,
+    }
+    before = _get_cache_status()
+    removed_files = 0
+    freed_bytes = 0
+    skipped_locked = 0
+
+    for key in selected_keys:
+        dpath = allowed.get(key)
+        if not dpath or not os.path.isdir(dpath):
+            continue
+        # Walk bottom-up to delete files and empty subdirectories safely
+        for root, dirs, files in os.walk(dpath, topdown=False):
+            for fn in files:
+                fp = _win_long_path(os.path.join(root, fn))
+                try:
+                    sz = os.path.getsize(fp)
+                    os.remove(fp)
+                    removed_files += 1
+                    freed_bytes += sz
+                except Exception:
+                    skipped_locked += 1
+            for dn in dirs:
+                dp = _win_long_path(os.path.join(root, dn))
+                try:
+                    os.rmdir(dp)
+                except Exception:
+                    pass
+
+    after = _get_cache_status()
+    return {
+        "ok": True,
+        "removed_files": removed_files,
+        "freed_mb": round(freed_bytes / (1024.0 * 1024.0), 2),
+        "skipped_locked": skipped_locked,
+        "before_mb": before["total_mb"],
+        "status": after,
+    }
+
+
 def _safe_extract_zip_file(zip_src: Any, dest_dir: str, progress_cb: Optional[Any] = None) -> str:
     """
     Safely extract a ZIP (from disk path or file-like object) with:
@@ -708,7 +793,8 @@ HTML_PAGE = r"""<!DOCTYPE html>
     <span class="env-pill" id="envAi">AI</span>
     <span class="env-pill" id="statusPill">준비 완료</span>
     <button class="btn btn-ghost" onclick="openHelp()">❓ 사용법</button>
-    <button class="btn btn-ghost" onclick="openSettings()">⚙️ 설정</button>
+    <button class="btn btn-ghost" onclick="openSettings('cache')" title="ODA 변환 도면·엑셀 변환·ZIP 임시파일 캐시 용량 정리">🧹 용량 정리</button>
+    <button class="btn btn-ghost" onclick="openSettings('ai')">⚙️ 설정</button>
   </div>
 </header>
 
@@ -990,6 +1076,7 @@ HTML_PAGE = r"""<!DOCTYPE html>
     <div class="modal-tabs">
       <button class="modal-tab active" id="stabAi" onclick="switchSettingsTab('ai')">🤖 AI 심층 진단·문구 다듬기 (선택)</button>
       <button class="modal-tab" id="stabRules" onclick="switchSettingsTab('rules')">📋 우리 팀 맞춤 체크 규칙 (선택)</button>
+      <button class="modal-tab" id="stabCache" onclick="switchSettingsTab('cache')">🧹 임시파일·용량 정리</button>
     </div>
 
     <!-- Tab 1: Friendly AI Settings -->
@@ -1097,6 +1184,21 @@ HTML_PAGE = r"""<!DOCTYPE html>
       <div style="display:flex;gap:8px;justify-content:flex-end;">
         <button class="btn btn-outline" onclick="closeSettings()">닫기</button>
         <button class="btn btn-green" onclick="saveNewPackUI()">➕ 체크 규칙 추가하기</button>
+      </div>
+    </div>
+
+    <!-- Tab 3: Safe Cache / Temp Storage Cleanup -->
+    <div id="settingsPaneCache" style="display:none;">
+      <div class="info-box ok" style="margin-bottom:12px;">
+        <b>✅ 안전한 임시파일 정리</b><br/>
+        아래 <b>변환·임시 작업 캐시</b>만 정리하며, <b>원본 파일·검토 이력·메모·AI 설정·내보낸 결과물(output)은 절대 삭제되지 않습니다.</b><br/>
+        <i>(정리 후 같은 프로젝트를 다시 검토하면 필요한 파일만 자동으로 다시 변환됩니다.)</i>
+      </div>
+      <div id="cacheStatusHost" style="margin-bottom:12px;">용량 계산 중...</div>
+      <div id="cacheClearResult" style="display:none;margin-bottom:10px;"></div>
+      <div style="display:flex;gap:8px;justify-content:flex-end;">
+        <button class="btn btn-outline" onclick="loadCacheStatusUI()">🔄 용량 새로고침</button>
+        <button class="btn btn-primary" id="btnClearCache" onclick="clearCacheUI()" style="background:#dc2626;border-color:#dc2626;">🧹 선택한 임시파일 정리하기</button>
       </div>
     </div>
   </div>
@@ -2667,8 +2769,79 @@ const PACK_TEMPLATES = {
 function switchSettingsTab(tab) {
   document.getElementById('stabAi').classList.toggle('active', tab === 'ai');
   document.getElementById('stabRules').classList.toggle('active', tab === 'rules');
+  document.getElementById('stabCache').classList.toggle('active', tab === 'cache');
   document.getElementById('settingsPaneAi').style.display = tab === 'ai' ? 'block' : 'none';
   document.getElementById('settingsPaneRules').style.display = tab === 'rules' ? 'block' : 'none';
+  document.getElementById('settingsPaneCache').style.display = tab === 'cache' ? 'block' : 'none';
+  if (tab === 'cache') loadCacheStatusUI();
+}
+
+let CACHE_STATUS = null;
+async function loadCacheStatusUI() {
+  const host = document.getElementById('cacheStatusHost');
+  const resEl = document.getElementById('cacheClearResult');
+  if (resEl) resEl.style.display = 'none';
+  if (host) host.innerHTML = '<div style="padding:12px;color:#64748b;font-size:12.5px;">임시파일 용량 확인 중...</div>';
+  try {
+    const res = await apiFetch('/api/cache_status');
+    const data = await res.json();
+    CACHE_STATUS = data;
+    renderCacheStatus(data);
+  } catch (e) {
+    if (host) host.innerHTML = `<div class="info-box warn">용량 조회 실패: ${esc(e.message)}</div>`;
+  }
+}
+
+function renderCacheStatus(data) {
+  const host = document.getElementById('cacheStatusHost');
+  if (!host) return;
+  const items = data.items || [];
+  const rows = items.map(it => `
+    <label style="display:flex;align-items:center;justify-content:space-between;padding:9px 11px;border:1px solid #e2e8f0;border-radius:7px;margin-bottom:7px;background:#fff;cursor:pointer;">
+      <span style="display:flex;align-items:center;gap:8px;font-size:12.5px;">
+        <input type="checkbox" class="cache-chk" value="${esc(it.key)}" checked />
+        <b>${esc(it.label)}</b>
+      </span>
+      <span style="font-size:12.5px;color:#334155;"><b>${it.mb.toLocaleString('ko-KR', {minimumFractionDigits:1, maximumFractionDigits:1})} MB</b> <span style="color:#64748b;">(${it.files.toLocaleString('ko-KR')}개)</span></span>
+    </label>`).join('');
+  host.innerHTML = rows + `
+    <div style="display:flex;justify-content:space-between;padding:8px 11px;background:#f1f5f9;border-radius:7px;font-size:13px;font-weight:700;color:var(--primary);">
+      <span>정리 가능한 전체 임시파일 합계</span>
+      <span>${(data.total_mb || 0).toLocaleString('ko-KR', {minimumFractionDigits:1, maximumFractionDigits:1})} MB (${(data.total_files || 0).toLocaleString('ko-KR')}개)</span>
+    </div>`;
+}
+
+async function clearCacheUI() {
+  const keys = Array.from(document.querySelectorAll('.cache-chk:checked')).map(el => el.value);
+  if (!keys.length) return alert('정리할 항목을 하나 이상 선택해 주세요.');
+  const totMb = CACHE_STATUS ? CACHE_STATUS.total_mb : 0;
+  if (!confirm(`선택한 임시파일(변환 도면·임시 해제 파일)을 삭제하시겠습니까?\n(현재 전체 캐시 약 ${totMb} MB · 원본 파일과 검토 이력은 유지됩니다)`)) return;
+  const btn = document.getElementById('btnClearCache');
+  const resEl = document.getElementById('cacheClearResult');
+  if (btn) { btn.disabled = true; btn.textContent = '🧹 정리 중...'; }
+  try {
+    const res = await apiFetch('/api/cache_clear', {
+      method: 'POST', headers: {'Content-Type': 'application/json'},
+      body: JSON.stringify({ targets: keys }),
+    });
+    const data = await res.json();
+    if (!res.ok) throw new Error(data.error || '정리 실패');
+    CACHE_STATUS = data.status;
+    renderCacheStatus(data.status);
+    if (resEl) {
+      resEl.className = 'info-box ok';
+      resEl.textContent = `✅ 정리 완료! 총 ${data.freed_mb} MB (${data.removed_files}개 파일) 확보되었습니다.` + (data.skipped_locked ? ` (사용 중인 ${data.skipped_locked}개 파일은 건너뜀)` : '');
+      resEl.style.display = 'block';
+    }
+  } catch (e) {
+    if (resEl) {
+      resEl.className = 'info-box warn';
+      resEl.textContent = '⚠️ ' + e.message;
+      resEl.style.display = 'block';
+    }
+  } finally {
+    if (btn) { btn.disabled = false; btn.textContent = '🧹 선택한 임시파일 정리하기'; }
+  }
 }
 
 function populateAiModelDropdown(prov, currentModel) {
@@ -3054,6 +3227,9 @@ class WorkbenchHandler(BaseHTTPRequestHandler):
 
         elif parsed.path == "/api/ai_settings":
             self._send_json(mask_ai_settings(load_ai_settings()))
+
+        elif parsed.path == "/api/cache_status":
+            self._send_json(_get_cache_status())
 
         elif parsed.path == "/api/history":
             runs = []
@@ -3592,6 +3768,12 @@ class WorkbenchHandler(BaseHTTPRequestHandler):
 
         elif parsed.path == "/api/ai_settings":
             self._send_json(mask_ai_settings(save_ai_settings(body)))
+
+        elif parsed.path == "/api/cache_clear":
+            targets = body.get("targets")
+            if not isinstance(targets, list) or not targets:
+                targets = ["dxf", "xls", "uploads"]
+            self._send_json(_clear_cache_targets([str(t) for t in targets]))
 
         elif parsed.path == "/api/ai_models":
             saved = load_ai_settings()
