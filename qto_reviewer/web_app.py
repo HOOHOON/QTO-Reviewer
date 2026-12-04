@@ -1692,6 +1692,12 @@ function renderQtyDashboard() {
 
   const specChips = (qa.concrete_by_spec || []).map(x => `<span class="qty-chip">레미콘 <b>${esc(x.spec)}</b>: ${fmtNum(x.m3, 1)} ㎥</span>`).join('');
   const diaChips = (qa.rebar_by_dia || []).map(x => `<span class="qty-chip">철근 <b>${esc(x.dia)}</b>: ${fmtNum(x.ton, 2)} t</span>`).join('');
+  const cn = qa.cad_notes || {};
+  const cadNoteChips = [
+    ...(cn.concrete_specs || []).map(x => `<span class="qty-chip">도면 콘크리트 <b>${esc(x)}</b></span>`),
+    ...(cn.rebar_grades || []).map(x => `<span class="qty-chip">철근강종 <b>${esc(x)}</b></span>`),
+    ...(cn.steel_grades || []).map(x => `<span class="qty-chip">강재 <b>${esc(x)}</b></span>`),
+  ].join('');
   const aiText = qa.ai_deep_review || '';
 
   pane.innerHTML = `
@@ -1752,8 +1758,8 @@ function renderQtyDashboard() {
       </div>
     </div>
 
-    ${(specChips || diaChips) ? `
-    <div style="display:grid;grid-template-columns:1fr 1fr;gap:12px;">
+    ${(specChips || diaChips || cadNoteChips) ? `
+    <div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(260px,1fr));gap:12px;">
       <div style="background:#fff;border:1px solid var(--border);border-radius:8px;padding:10px 12px;">
         <div style="font-size:12px;font-weight:700;color:var(--primary);margin-bottom:5px;">🧱 규격별 레미콘 집계</div>
         <div class="qty-chips">${specChips || '<span style="font-size:11.5px;color:#94a3b8;">규격 구분 없음</span>'}</div>
@@ -1762,6 +1768,11 @@ function renderQtyDashboard() {
         <div style="font-size:12px;font-weight:700;color:var(--primary);margin-bottom:5px;">🔩 직경별 철근 집계</div>
         <div class="qty-chips">${diaChips || '<span style="font-size:11.5px;color:#94a3b8;">직경 구분 없음</span>'}</div>
       </div>
+      ${cadNoteChips ? `
+      <div style="background:#fff;border:1px solid var(--border);border-radius:8px;padding:10px 12px;">
+        <div style="font-size:12px;font-weight:700;color:var(--primary);margin-bottom:5px;">📐 CAD 도면 주기 추출 (${cn.drawing_count || 0}개 도면)</div>
+        <div class="qty-chips">${cadNoteChips}</div>
+      </div>` : ''}
     </div>` : ''}
 
     <div class="ai-deep-box" id="aiDeepBox" style="${aiText ? '' : 'display:none;'}">
@@ -3517,7 +3528,7 @@ class WorkbenchHandler(BaseHTTPRequestHandler):
                 rep.quantity_analysis["scale_note"] = str(body.get("scale_note") or "")
             run_id = rep.stats.get("run_id") if isinstance(rep.stats, dict) else None
             if run_id:
-                update_report_sqlite(run_id, rep, DB_PATH)
+                update_report_sqlite(run_id, rep, HISTORY_DB)
             self._send_json({"ok": True})
 
         elif parsed.path == "/api/ai_deep_review":
@@ -3560,7 +3571,7 @@ class WorkbenchHandler(BaseHTTPRequestHandler):
                 rep.quantity_analysis = qa
                 run_id = rep.stats.get("run_id") if isinstance(rep.stats, dict) else None
                 if run_id:
-                    update_report_sqlite(run_id, rep, DB_PATH)
+                    update_report_sqlite(run_id, rep, HISTORY_DB)
                 self._send_json({"ok": True, "text": text, "model": client.last_used_model})
             except Exception as exc:
                 self._send_json({"error": str(exc)}, 400)

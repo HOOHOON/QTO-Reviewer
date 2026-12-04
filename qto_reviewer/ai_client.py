@@ -496,20 +496,25 @@ class AIClient:
         """
         sys_p = (
             "당신은 25년 경력의 대한민국 토목·구조 수량산출서 수석 감리 기술사입니다.\n"
-            "아래 제공되는 '공종별 확정 집계 물량표', '자동 검출 이상치', '오류 유형별 통계'만을 사실 근거로 삼아 "
-            "실무 검토자가 놓치기 쉬운 핵심 포인트를 간결하고 날카롭게 진단하세요.\n"
+            "아래 제공되는 '공종별 물량 합계', '공종별 세부 품목·규격 리스트(BOM)', 'CAD 도면 주기·설계기준', '자동 검출 이상치', '오류 통계'만을 사실 근거로 삼아 "
+            "실무 검토자가 실제로 놓치기 쉬운 디테일을 구체적이고 날카롭게 진단하세요.\n"
             "규칙:\n"
-            "1. 제공되지 않은 숫자를 지어내지 말고, 입력된 수치만 그대로 인용하세요.\n"
-            "2. 획일적인 고정 기준 범위(예: 110~230)를 기계적으로 나열하지 말고, 이 프로젝트의 공종 구성·연장·규모 관점에서 실제로 이상하거나 확인이 필요한 점에 집중하세요.\n"
-            "3. 아래 4개 소제목으로 깔끔한 한국어 리포트를 작성하세요:\n"
-            "   [1] 공종별 물량·규모 타당성 핵심 진단\n"
-            "   [2] 놓치기 쉬운 연계·부대 공종 누락 점검\n"
-            "   [3] 검출 오류 중 우선 조치 TOP 3 및 설계사 질의 포인트\n"
-            "   [4] 도면·구조계산서 추가 교차 대조 권장 사항"
+            "1. 제공되지 않은 숫자를 지어내지 말고, 입력된 수치·품목명·도면 주기만 그대로 인용하세요.\n"
+            "2. 획일적인 고정 기준 범위(예: 110~230)를 기계적으로 나열하지 말고, 이 프로젝트의 실제 품목 구성·연장·규모·도면 주기 관점에서 구체적으로 이상하거나 누락된 점에 집중하세요.\n"
+            "3. 아래 4개 소제목으로 깔끔한 한국어 감리 소견을 작성하세요:\n"
+            "   [1] 공종별 물량·규모 타당성 및 이상치 진단\n"
+            "   [2] 공종별 세부 품목 누락 · 품셈 규격 적정성 점검 (제공된 세부 품목 리스트를 보고 빠진 연계·부대 품목을 구체적으로 지적)\n"
+            "   [3] CAD 도면 주기(설계강도·철근강종·강재·공법) ↔ 산출서 정합성 점검\n"
+            "   [4] 검출 오류 우선 조치 TOP 3 및 설계사 질의 포인트"
         )
         eff_len = user_length_m or quantity_analysis.get("user_length_m") or quantity_analysis.get("detected_length_m")
         trades_compact = []
         for t in quantity_analysis.get("trades", []):
+            # Compact BOM list per trade: ["항목명(수량단위)", ...] up to 22 items
+            bom_short = [
+                f"{li.get('item')} ({li.get('qty')}{li.get('unit')})"
+                for li in (t.get("line_items") or [])[:22]
+            ]
             entry = {
                 "공종": t.get("trade"),
                 "콘크리트_m3": t.get("concrete_m3"),
@@ -524,6 +529,7 @@ class AIClient:
                 "철근비_kg_m3": t.get("rebar_ratio_kg_m3"),
                 "거푸집비_m2_m3": t.get("formwork_ratio_m2_m3"),
                 "판정": t.get("verdict"),
+                "세부품목리스트": bom_short,
             }
             if eff_len and eff_len > 0:
                 if t.get("concrete_m3"):
@@ -534,18 +540,22 @@ class AIClient:
                     entry["m당_터파기"] = round(t["excavation_m3"] / eff_len, 2)
             trades_compact.append(entry)
 
+        cad_notes = quantity_analysis.get("cad_notes") or {}
         payload = {
             "프로젝트명": project_name,
             "적용연장_m": eff_len,
             "규모메모": scale_note or "",
             "전체합계": quantity_analysis.get("totals", {}),
-            "공종별물량": trades_compact,
+            "레미콘규격별": quantity_analysis.get("concrete_by_spec", []),
+            "철근직경별": quantity_analysis.get("rebar_by_dia", []),
+            "공종별물량_및_세부품목": trades_compact,
             "총괄표대조": quantity_analysis.get("master_comparisons", []),
+            "CAD도면주기_설계기준": cad_notes,
             "자동검출_물량이상치": quantity_analysis.get("anomalies", [])[:15],
             "세부오류통계": issue_summary,
         }
         usr_p = (
-            "다음 수량산출서 자동 분석 결과를 바탕으로 시니어 감리 심층 진단을 작성하세요:\n"
-            + json.dumps(payload, ensure_ascii=False, separators=(",", ":"))[:8000]
+            "다음 수량산출서 공종별 세부 품목(BOM)과 CAD 도면 주기, 오류 통계를 바탕으로 시니어 감리 심층 진단을 작성하세요:\n"
+            + json.dumps(payload, ensure_ascii=False, separators=(",", ":"))[:14000]
         )
-        return self.generate_text(sys_p, usr_p, timeout=60)
+        return self.generate_text(sys_p, usr_p, timeout=75)

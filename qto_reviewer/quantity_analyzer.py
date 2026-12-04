@@ -308,6 +308,7 @@ def _make_empty_bucket(trade_name: str, is_master: bool = False) -> Dict[str, An
         "grouting_qty": 0.0,
         "grouting_unit": "",
         "other_items": defaultdict(lambda: [0.0, ""]),
+        "line_items": defaultdict(lambda: [0.0, ""]),
     }
 
 
@@ -431,6 +432,13 @@ def _parse_sheet_into_bucket(
             dict.fromkeys(p for p in (last_c1, last_c2, c1_raw, c2_raw, c3_raw) if p)
         )
         full_up = full_label.upper()
+
+        # Record clean per-trade line item (BOM) for deep AI engineering analysis
+        bom_label = full_label[:48].strip()
+        if bom_label and unit and not any(k in bom_label for k in ("소계", "합계", "총계")):
+            prev_li = bucket["line_items"][(bom_label, unit)]
+            prev_li[0] += qty
+            prev_li[1] = unit
 
         # ---------------- Classification into material buckets ----------------
         # 1. Dedicated rebar summary sheet OR rebar rows
@@ -606,6 +614,18 @@ def _merge_workbook_into_bucket(
             prev = target_bucket["other_items"][key]
             prev[0] += val
             prev[1] = u
+        for key, (val, u) in gen["line_items"].items():
+            prev = target_bucket["line_items"][key]
+            prev[0] += val
+            prev[1] = u
+
+    # Merge dedicated rebar/steel/concrete BOM items only if not already captured in general
+    for extra_src in (reb_src, stl_src, conc_src):
+        if extra_src and extra_src is not gen:
+            for key, (val, u) in extra_src["line_items"].items():
+                if key not in target_bucket["line_items"]:
+                    target_bucket["line_items"][key][0] += val
+                    target_bucket["line_items"][key][1] = u
 
 
 class QuantityAnalyzer:
@@ -845,6 +865,17 @@ class QuantityAnalyzer:
                 reverse=True,
             )[:3]
 
+            # Compact full trade BOM (prioritize major structural units m3/ton/m2/m before EA/kg accessories)
+            _unit_prio = {"m3": 0, "ton": 0, "m2": 1, "m": 2, "공": 3, "본": 3, "개소": 3}
+            line_items_list = sorted(
+                [
+                    {"item": lbl, "qty": round(val, 2), "unit": u}
+                    for (lbl, _), (val, u) in b["line_items"].items()
+                    if val > 0.001
+                ],
+                key=lambda x: (_unit_prio.get(x["unit"], 5), -x["qty"]),
+            )[:30]
+
             # Build per-trade summary row
             verdict = "적정"
             if any(f["level"] == "이상치" for f in trade_flags):
@@ -879,6 +910,7 @@ class QuantityAnalyzer:
                 "rebar_ratio_kg_m3": rebar_ratio,
                 "formwork_ratio_m2_m3": form_ratio,
                 "other_items": [{"name": n, "qty": q, "unit": u} for n, q, u in top_others],
+                "line_items": line_items_list,
                 "verdict": verdict,
                 "flags": trade_flags,
             }
@@ -1007,6 +1039,7 @@ class QuantityAnalyzer:
             "trades": trades_out,
             "master_comparisons": master_comparisons,
             "anomalies": anomalies,
+            "cad_notes": {},
             "ai_deep_review": None,
         }
         return analysis, ratio_checks, issues

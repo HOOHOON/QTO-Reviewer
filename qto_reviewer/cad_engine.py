@@ -274,6 +274,65 @@ def _normalize_steel_spec(txt: str, allow_bare_h: bool = False) -> Optional[str]
     return None
 
 
+_CAD_CONC_NOTE_RE = re.compile(
+    r"(?:fck\s*[:=]?\s*\d{2}\s*MPa|(?:20|25|40)\s*-\s*(?:18|21|24|27|30|35|40|45|50)\s*-\s*(?:8|12|15|18|21))",
+    re.IGNORECASE,
+)
+_CAD_REBAR_GRADE_RE = re.compile(r"\bSD\s*(?:300|350|400|500|600)\b", re.IGNORECASE)
+_CAD_STEEL_GRADE_RE = re.compile(r"\b(?:SM\d{3}[A-Z]?|SS\d{3}|SHN\d{3}|STP\d{3}|STK\d{3}|SPSR\d{3}|HSB\d{3})\b", re.IGNORECASE)
+_CAD_NOTE_KW = (
+    "fck", "mpa", "sd400", "sd500", "sd600", "피복", "할증", "방수", "지수",
+    "신축이음", "교량받침", "그라우팅", "주입", "연장", "경간", "설계기준",
+    "콘크리트", "가시설", "말뚝", "숏크리트", "록볼트", "계측", "배수",
+    "공법", "일반사항", "강종", "강재", "지반", "지하수위", "발파", "무근",
+)
+
+
+def _extract_cad_design_notes(fname: str, texts: List[Tuple[float, float, str, float]]) -> Dict[str, Any]:
+    """Extract concrete strength, rebar/steel grades, and concise engineering NOTE lines from DXF texts."""
+    conc_specs: List[str] = []
+    rebar_grades: List[str] = []
+    steel_grades: List[str] = []
+    notes: List[str] = []
+    seen_c, seen_r, seen_s, seen_n = set(), set(), set(), set()
+
+    for _, _, raw_txt, _ in texts:
+        s = re.sub(r"\s+", " ", (raw_txt or "")).strip()
+        if len(s) < 4 or len(s) > 140:
+            continue
+        for m in _CAD_CONC_NOTE_RE.finditer(s):
+            tok = re.sub(r"\s+", "", m.group(0))
+            if tok.upper() not in seen_c:
+                seen_c.add(tok.upper())
+                conc_specs.append(tok)
+        for m in _CAD_REBAR_GRADE_RE.finditer(s):
+            tok = re.sub(r"\s+", "", m.group(0)).upper()
+            if tok not in seen_r:
+                seen_r.add(tok)
+                rebar_grades.append(tok)
+        for m in _CAD_STEEL_GRADE_RE.finditer(s):
+            tok = m.group(0).upper()
+            if tok not in seen_s:
+                seen_s.add(tok)
+                steel_grades.append(tok)
+        if len(notes) < 8 and 10 <= len(s) <= 110:
+            low = s.lower()
+            if any(k in low for k in _CAD_NOTE_KW):
+                # Skip pure table/dimension noise (mostly digits/punctuation)
+                alpha_cnt = sum(1 for ch in s if ch.isalpha() or ("\uac00" <= ch <= "\ud7a3"))
+                if alpha_cnt >= 4 and s not in seen_n:
+                    seen_n.add(s)
+                    notes.append(s)
+
+    return {
+        "file": fname,
+        "concrete_specs": conc_specs[:8],
+        "rebar_grades": rebar_grades[:6],
+        "steel_grades": steel_grades[:8],
+        "notes": notes,
+    }
+
+
 class CADAuditor:
     """
     Universal CAD material-table & geometry auditor.
@@ -303,6 +362,7 @@ class CADAuditor:
             "inserts": len(inserts),
             "texts": len(texts),
             "title_blocks": tb_count,
+            "design_notes": _extract_cad_design_notes(fname, texts),
         }
 
         issues: List[AuditIssue] = []

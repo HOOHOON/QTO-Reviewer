@@ -204,6 +204,7 @@ def run_project_review(
     # CAD batch conversion & auditing
     cad_issues = []
     cad_tables = []
+    cad_design_notes_raw = []
     audited_cads: List[str] = []
     dxf_map: Dict[str, str] = {}
     if include_cad and cad_files:
@@ -237,9 +238,11 @@ def run_project_review(
                     step=3,
                     trade=tlabel_c,
                 )
-                c_iss, c_tbls, _ = cad_auditor.audit_dxf_file(orig_dwg, dxf_path)
+                c_iss, c_tbls, c_meta = cad_auditor.audit_dxf_file(orig_dwg, dxf_path)
                 cad_issues.extend(c_iss)
                 cad_tables.extend(c_tbls)
+                if isinstance(c_meta, dict) and c_meta.get("design_notes"):
+                    cad_design_notes_raw.append(c_meta["design_notes"])
                 audited_cads.append(orig_dwg)
             except Exception as exc:
                 skipped.append((orig_dwg, f"CAD파싱오류({type(exc).__name__})"))
@@ -252,14 +255,43 @@ def run_project_review(
     cross_auditor = CrossAuditor(rule_packs)
     cross_issues = cross_auditor.audit(excel_meta, cad_tables)
 
-    # Record CAD total rebar into quantity_analysis for side-by-side comparison
-    if cad_tables and isinstance(quantity_analysis, dict) and "totals" in quantity_analysis:
-        cad_reb_sum = sum(
-            float(t.cad_weight)
-            for t in cad_tables
-            if getattr(t, "material_type", "") == "REBAR" and getattr(t, "cad_weight", None)
-        )
-        quantity_analysis["totals"]["cad_rebar_total_ton"] = round(cad_reb_sum, 3)
+    # Record CAD total rebar & aggregated design notes (fck/SD/steel/NOTE) into quantity_analysis
+    if isinstance(quantity_analysis, dict):
+        if cad_tables and "totals" in quantity_analysis:
+            cad_reb_sum = sum(
+                float(t.cad_weight)
+                for t in cad_tables
+                if getattr(t, "material_type", "") == "REBAR" and getattr(t, "cad_weight", None)
+            )
+            quantity_analysis["totals"]["cad_rebar_total_ton"] = round(cad_reb_sum, 3)
+        if cad_design_notes_raw:
+            c_specs, r_grades, s_grades, sample_notes = [], [], [], []
+            seen_c, seen_r, seen_s, seen_n = set(), set(), set(), set()
+            for dn in cad_design_notes_raw:
+                fn = dn.get("file", "")
+                for x in dn.get("concrete_specs", []):
+                    if x.upper() not in seen_c:
+                        seen_c.add(x.upper())
+                        c_specs.append(x)
+                for x in dn.get("rebar_grades", []):
+                    if x not in seen_r:
+                        seen_r.add(x)
+                        r_grades.append(x)
+                for x in dn.get("steel_grades", []):
+                    if x not in seen_s:
+                        seen_s.add(x)
+                        s_grades.append(x)
+                for ntxt in dn.get("notes", []):
+                    if ntxt not in seen_n and len(sample_notes) < 25:
+                        seen_n.add(ntxt)
+                        sample_notes.append({"file": fn, "note": ntxt})
+            quantity_analysis["cad_notes"] = {
+                "drawing_count": len(audited_cads),
+                "concrete_specs": c_specs[:12],
+                "rebar_grades": r_grades[:8],
+                "steel_grades": s_grades[:12],
+                "sample_notes": sample_notes,
+            }
 
     all_issues = excel_issues + cad_issues + cross_issues + qty_issues
     excel_stats["elapsed_sec"] = round(time.time() - t0, 2)

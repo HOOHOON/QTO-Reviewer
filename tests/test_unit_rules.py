@@ -289,6 +289,40 @@ class TestUniversalParsers(unittest.TestCase):
         self.assertGreater(_score_gemini_model("gemini-3.0-flash"), _score_gemini_model("gemini-2.5-flash"))
         self.assertGreater(_score_gemini_model("gemini-2.5-flash"), _score_gemini_model("gemini-2.5-flash-preview"))
 
+    def test_cad_design_notes_and_bom_passed_to_ai_deep_review(self):
+        from unittest.mock import patch
+        from qto_reviewer.ai_client import AIClient
+        from qto_reviewer.cad_engine import _extract_cad_design_notes
+
+        sample_texts = [
+            (0.0, 100.0, "1. 콘크리트 설계기준강도 : fck=27MPa (25-27-15)", 150.0),
+            (0.0, 80.0, "2. 철근 강종 : SD500 (D13~D25), 피복두께 75mm 적용", 150.0),
+            (0.0, 60.0, "3. 강재 규격 : SM355A / 신축이음 및 교량받침 시공", 150.0),
+        ]
+        dn = _extract_cad_design_notes("S-01.dwg", sample_texts)
+        self.assertIn("SD500", dn["rebar_grades"])
+        self.assertIn("SM355A", dn["steel_grades"])
+        self.assertTrue(any("27" in s for s in dn["concrete_specs"]))
+        self.assertGreaterEqual(len(dn["notes"]), 2)
+
+        captured = {}
+        def fake_gen(self_c, sp, up, timeout=60):
+            captured["up"] = up
+            return "감리 소견 테스트"
+
+        qa = {
+            "totals": {"concrete_m3": 100.0, "rebar_ton": 12.0},
+            "trades": [{"trade": "구조물공", "concrete_m3": 100.0, "line_items": [{"item": "철근콘크리트 25-27-15", "qty": 100.0, "unit": "m3"}]}],
+            "cad_notes": dn,
+            "anomalies": [],
+        }
+        with patch.object(AIClient, "generate_text", fake_gen):
+            res = AIClient({"provider": "gemini", "api_key": "k"}).deep_engineering_review("proj", qa, {})
+        self.assertEqual(res, "감리 소견 테스트")
+        self.assertIn("철근콘크리트 25-27-15", captured["up"])
+        self.assertIn("SD500", captured["up"])
+        self.assertIn("SM355A", captured["up"])
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)
