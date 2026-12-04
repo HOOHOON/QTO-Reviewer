@@ -171,6 +171,95 @@ class TestUniversalParsers(unittest.TestCase):
             self.assertEqual(ws.cell(4, 9).value, "항목테스트")
             wb.close()
 
+    def test_deep_audit_sum_omission_hardcoding_and_unit_scale(self):
+        import openpyxl
+        from qto_reviewer.excel_auditor import ExcelAuditor
+        from qto_reviewer.models import ScopeConfig
+
+        wb_f = openpyxl.Workbook()
+        ws_f = wb_f.active
+        ws_f.title = "수량집계표"
+        wb_v = openpyxl.Workbook()
+        ws_v = wb_v.active
+        ws_v.title = "수량집계표"
+
+        # Header
+        for ws in (ws_f, ws_v):
+            ws.append(["공종", "규격", "단위", "수량"])
+
+        # Rows 2..11: formula column with 1 hardcoded overwrite at row 6 + SUM at row 12 missing row 11
+        for i in range(2, 12):
+            lbl = f"부재{i-1}"
+            ws_f.cell(i, 1, lbl)
+            ws_v.cell(i, 1, lbl)
+            ws_f.cell(i, 3, "㎥")
+            ws_v.cell(i, 3, "㎥")
+            if i == 6:
+                ws_f.cell(i, 4, 55.5)  # hardcoded overwrite!
+                ws_v.cell(i, 4, 55.5)
+            else:
+                ws_f.cell(i, 4, f"=10*{i}")
+                ws_v.cell(i, 4, 10.0 * i)
+        ws_f.cell(12, 1, "합계")
+        ws_v.cell(12, 1, "합계")
+        ws_f.cell(12, 3, "㎥")
+        ws_v.cell(12, 3, "㎥")
+        ws_f.cell(12, 4, "=SUM(D2:D10)")  # omits adjacent D11!
+        ws_v.cell(12, 4, 495.5)
+
+        # Row 14: 1000x unit-scale suspect (kg typed into ton column)
+        for ws in (ws_f, ws_v):
+            ws.cell(14, 1, "이형철근 H16")
+            ws.cell(14, 3, "ton")
+            ws.cell(14, 4, 12500.0)
+
+        auditor = ExcelAuditor(ScopeConfig())
+        issues, _, _ = auditor.audit_workbooks(
+            {"sample_struct.xlsx": wb_f},
+            {"sample_struct.xlsx": wb_v},
+            {"sample_struct.xlsx": "sample_struct.xlsx"},
+        )
+        cats = {it.category for it in issues}
+        self.assertIn("SUM범위누락", cats)
+        self.assertIn("수식열하드코딩", cats)
+        self.assertIn("단위혼용의심", cats)
+
+    def test_quantity_analyzer_per_trade_and_outlier_detection(self):
+        import openpyxl
+        from qto_reviewer.models import ScopeConfig
+        from qto_reviewer.quantity_analyzer import QuantityAnalyzer
+
+        wb_s_f = openpyxl.Workbook()
+        ws = wb_s_f.active
+        ws.title = "수량집계표"
+        ws.append(["공종", "규격", "단위", "합계"])
+        ws.append(["철근콘크리트", "25-27-15", "㎥", 100.0])
+        ws.append(["거푸집", "유로폼", "㎡", 250.0])
+        ws_r = wb_s_f.create_sheet("철근집계표")
+        ws_r.append(["직경", "단위", "계"])
+        ws_r.append(["H16", "ton", 60.0])  # 600 kg/m3 -> extreme rebar ratio outlier!
+
+        wb_e_f = openpyxl.Workbook()
+        wse = wb_e_f.active
+        wse.title = "토공집계표"
+        wse.append(["공종", "규격", "단위", "합계"])
+        wse.append(["터파기", "토사", "㎥", 1000.0])
+        wse.append(["되메우기", "토사", "㎥", 200.0])  # only 20% -> earthwork balance flag!
+
+        qa = QuantityAnalyzer(ScopeConfig())
+        analysis, ratios, q_issues = qa.analyze(
+            {"01_구조물공.xlsx": wb_s_f, "02_토공.xlsx": wb_e_f},
+            {"01_구조물공.xlsx": wb_s_f, "02_토공.xlsx": wb_e_f},
+            {"01_구조물공.xlsx": "01_구조물공.xlsx", "02_토공.xlsx": "02_토공.xlsx"},
+            ".",
+        )
+        self.assertEqual(analysis["totals"]["concrete_m3"], 100.0)
+        self.assertEqual(analysis["totals"]["rebar_ton"], 60.0)
+        self.assertEqual(analysis["totals"]["rebar_ratio_kg_m3"], 600.0)
+        self.assertTrue(any(a["category"] == "철근비 이상치" for a in analysis["anomalies"]))
+        self.assertTrue(any(a["category"] == "토공 수지 불균형" for a in analysis["anomalies"]))
+        self.assertTrue(any(i.category == "공종물량이상치" for i in q_issues))
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

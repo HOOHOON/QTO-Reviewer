@@ -89,6 +89,7 @@ class ReviewReport:
     issues: List[AuditIssue] = field(default_factory=list)
     cad_material_tables: List[RebarRowSummary] = field(default_factory=list)
     ratio_checks: List[Dict[str, Any]] = field(default_factory=list)
+    quantity_analysis: Dict[str, Any] = field(default_factory=dict)
 
     def to_dict(self) -> Dict[str, Any]:
         return {
@@ -102,4 +103,5 @@ class ReviewReport:
             "issues": [i.to_dict() for i in self.issues],
             "cad_material_tables": [t.to_dict() for t in self.cad_material_tables],
             "ratio_checks": self.ratio_checks,
+            "quantity_analysis": self.quantity_analysis,
         }

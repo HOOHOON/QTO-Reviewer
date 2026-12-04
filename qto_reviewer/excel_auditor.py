@@ -387,6 +387,10 @@ class ExcelAuditor:
 
         # Track hidden-sheet references aggregated per (file, sheet, ref_sheet) to avoid 60k-cell spam on bridge segment sheets
         hidden_sheet_ref_groups: Dict[Tuple[str, str, str, str], List[Tuple[str, float]]] = defaultdict(list)
+        # Track cross-sheet references for orphan detail-sheet detection (Deep Audit)
+        referenced_sheets: Set[Tuple[str, str]] = set()
+        wb_summary_ref_counts: Dict[str, int] = defaultdict(int)
+        detail_sheet_candidates: List[Tuple[str, str, str, str, int]] = []  # (wkey, fname, fpath, sname, qty_row_cnt)
 
         sorted_wkeys = sorted(workbooks_f.keys())
         total_wbs = len(sorted_wkeys)
@@ -436,6 +440,10 @@ class ExcelAuditor:
                 sheet_error_groups: Dict[str, List[Tuple[int, int, str, str]]] = defaultdict(list)
                 # Track major section headers (■ ...) for cross-section copy-paste ref check
                 section_headers: List[Tuple[int, str]] = []
+                # Track per-column numeric entries for hardcoded-in-formula-column & SUM-adjacent checks
+                col_num_entries: Dict[int, List[Tuple[int, bool, float, str, str]]] = defaultdict(list)
+                col_sum_ranges: Dict[int, List[Tuple[int, int, int, str, float, str, str]]] = defaultdict(list)
+                detail_qty_row_cnt = 0
 
                 for (r, c), vf in frm_map.items():
                     vv = val_map.get((r, c))
@@ -452,7 +460,7 @@ class ExcelAuditor:
                 section_headers.sort(key=lambda x: x[0])
                 extracted_meta["sheet_texts"].append((fname, sname, " ".join(sheet_text_tokens[:400])))
 
-                is_summary_sheet = any(k in sname for k in ("집계", "총집", "총괄", "내역", "요약"))
+                is_summary_sheet = any(k in sname for k in ("집계", "총집", "총괄", "내역", "요약", "명세"))
                 # Sheet-level structure tag (e.g. '#1', '#2', 'A1', 'P1') for strata cross-check
                 m_sheet_tag = re.search(r"(#\d+|\bA\d+\b|\bP\d+\b)", sname)
                 sheet_struct_tag = m_sheet_tag.group(1) if m_sheet_tag else None
@@ -462,6 +470,8 @@ class ExcelAuditor:
                     stats["audited_rows"] += 1
                     row_label = _get_row_label_text(ws_v, r, max_col=6)
                     row_unit = _get_row_unit(ws_v, r, cells[-1][0] if cells else 3)
+                    if not is_summary_sheet and row_unit and any(isinstance(vv, (int, float)) and abs(vv) > 0.01 for _, _, vv in cells):
+                        detail_qty_row_cnt += 1
 
                     # Track duplicate concrete spec rows in summary sheets (e.g. '25- 27- 15' vs '25-27-15 ')
                     if is_summary_sheet:
@@ -642,6 +652,8 @@ class ExcelAuditor:
                                 hidden_hits: List[str] = []
                                 # Vertical sum (same col, multiple rows) -> iterate ONLY hidden rows in range (O(|hrows|), instant even for SUM(A1:A1048576)!)
                                 if sc1 == sc2 and sr2 > sr1:
+                                    if sr2 - sr1 >= 2 and sc1 == c and isinstance(vv, (int, float)) and abs(vv) > 1e-6:
+                                        col_sum_ranges[sc1].append((r, sr1, sr2, vf, float(vv), row_label[:45], row_unit))
                                     for rr in sorted(hrows):
                                         if sr1 <= rr <= sr2:
                                             hv = val_map.get((rr, sc1))
@@ -682,6 +694,9 @@ class ExcelAuditor:
                                 ref_row = int(m.group(4))
                                 if ref_sheet not in wb_f.sheetnames:
                                     continue
+                                referenced_sheets.add((wkey, ref_sheet))
+                                if is_summary_sheet and ref_sheet != sname:
+                                    wb_summary_ref_counts[wkey] += 1
                                 ref_col = column_index_from_string(ref_col_l)
                                 rws_f = wb_f[ref_sheet]
                                 rws_v = wb_v[ref_sheet]
@@ -760,6 +775,9 @@ class ExcelAuditor:
                                 tkey = basename_to_key.get(tfile_bn.lower())
                                 if not tkey or tsheet not in workbooks_v[tkey].sheetnames:
                                     continue
+                                referenced_sheets.add((tkey, tsheet))
+                                if is_summary_sheet:
+                                    wb_summary_ref_counts[tkey] += 1
                                 tws_v = workbooks_v[tkey][tsheet]
                                 tcol = column_index_from_string(tcol_l)
                                 tcell = tws_v._cells.get((trow_s, tcol))
@@ -859,6 +877,31 @@ class ExcelAuditor:
                             if isinstance(vv, (int, float)) and vv > 0:
                                 cols_formula_round_info[c].append((r, vf, has_round))
 
+                        # Deep Audit Tracker: record numeric cells per column for hardcoded-overwrite & unit-scale checks
+                        if isinstance(vv, (int, float)) and not isinstance(vv, bool) and abs(vv) > 1e-6:
+                            is_f = isinstance(vf, str) and vf.startswith("=")
+                            col_num_entries[c].append((r, is_f, float(vv), row_label[:40], row_unit))
+                            # CHECK 9: Extreme 1000x unit-scale suspect (kg typed into ton column without /1000)
+                            if (
+                                is_summary_sheet
+                                and row_unit.upper() in ("TON", "TONF", "T")
+                                and float(vv) >= 5000.0
+                                and any(k in row_label for k in ("철근", "형강", "강재", "H-PILE", "H-BEAM", "스트러트", "띠장"))
+                                and not any(k in row_label for k in ("합계", "총계", "계", "소계"))
+                            ):
+                                issues.append(AuditIssue(
+                                    issue_id=self._next_id(),
+                                    severity="검토필요", source="EXCEL", category="단위혼용의심",
+                                    file_name=fname, file_path=fpath, sheet_or_drawing=sname, location=coord,
+                                    item_name=row_label[:45],
+                                    current_value=f"{round(float(vv), 2):,} {row_unit}",
+                                    expected_value=f"{round(float(vv) / 1000.0, 3):,} {row_unit} (kg→ton 확인)",
+                                    diff_value="", unit=row_unit, formula_or_expr=str(vf),
+                                    detail=f"단일 항목 중량({round(float(vv),2):,} {row_unit})이 비정상적으로 커서 kg 단위 수치가 ton 열에 그대로 기입(÷1000 누락)되었을 가능성이 높음.",
+                                    instruction=f"{sname}!{coord} 수량이 kg 단위인지 ton 단위인지 확인하고 kg이면 ÷1000 환산할 것.",
+                                    rule_ref="중량 단위(kg↔ton) 1000배 혼용 검증",
+                                ))
+
                         # 5D. Intermediate ROUND(...) inside multiplication causing >0.5% drift
                         if isinstance(vf, str) and vf.startswith("="):
                             m_mid = MID_ROUND_RE.fullmatch(vf[1:].strip())
@@ -934,6 +977,132 @@ class ExcelAuditor:
                             instruction=f"{', '.join(miss_rows[:5])} 셀에도 동일하게 ROUND(...,3)를 적용하여 반올림 기준을 통일할 것.",
                             rule_ref="집계표 열 수식 일관성",
                         ))
+
+                # 8. Deep Audit — CHECK 6: Vertical SUM() adjacent orphan cell omission (SUM범위누락)
+                _sub_lbl_re = re.compile(r"(?:^|\|)\s*(?:소\s*계|합\s*계|총\s*계|계|total|sub\s*total|구\s*분|규\s*격|단\s*위|공\s*종|비\s*고)\s*(?:$|\|)", re.I)
+                for col_idx, s_ranges in col_sum_ranges.items():
+                    col_l = get_column_letter(col_idx)
+                    covered_rows: Set[int] = set()
+                    sum_cell_rows: Set[int] = set()
+                    for s_r, sr1, sr2, _, _, _, _ in s_ranges:
+                        sum_cell_rows.add(s_r)
+                        for rr in range(sr1, sr2 + 1):
+                            covered_rows.add(rr)
+                    for s_r, sr1, sr2, s_vf, s_vv, s_lbl, s_unit in s_ranges:
+                        # Determine dominant non-empty unit inside the summed rows
+                        in_units = [
+                            _get_row_unit(ws_v, rr, col_idx)
+                            for rr in range(sr1, min(sr2 + 1, sr1 + 40))
+                            if isinstance(val_map.get((rr, col_idx)), (int, float))
+                        ]
+                        in_units = [u.lower() for u in in_units if u]
+                        if not in_units:
+                            continue
+                        dom_unit = max(set(in_units), key=in_units.count)
+                        for cand_r, pos_txt in ((sr1 - 1, "위쪽"), (sr2 + 1, "아래쪽")):
+                            if cand_r < 2 or cand_r == s_r or cand_r in covered_rows or cand_r in sum_cell_rows:
+                                continue
+                            if cand_r in hrows or not in_bounds(cand_r, col_idx, bounds):
+                                continue
+                            # Skip if already referenced explicitly in the same formula (e.g. =SUM(I5:I10)+I11)
+                            if re.search(rf"\$?{col_l}\$?{cand_r}\b", s_vf, re.I):
+                                continue
+                            cv = val_map.get((cand_r, col_idx))
+                            if not isinstance(cv, (int, float)) or isinstance(cv, bool) or cv <= 0.01:
+                                continue
+                            # Must have matching unit & non-subtotal label to avoid headers/indexes
+                            cand_u = _get_row_unit(ws_v, cand_r, col_idx).lower()
+                            if cand_u != dom_unit:
+                                continue
+                            cand_lbl = _get_row_label_text(ws_v, cand_r, max_col=5)
+                            if not cand_lbl or _sub_lbl_re.search(cand_lbl):
+                                continue
+                            # Skip if candidate cell itself is a SUM() subtotal
+                            cand_vf = frm_map.get((cand_r, col_idx))
+                            if isinstance(cand_vf, str) and "SUM(" in cand_vf.upper():
+                                continue
+                            issues.append(AuditIssue(
+                                issue_id=self._next_id(),
+                                severity="검토필요", source="EXCEL", category="SUM범위누락",
+                                file_name=fname, file_path=fpath, sheet_or_drawing=sname,
+                                location=f"{col_l}{s_r}",
+                                item_name=s_lbl or f"{sname} 합계({col_l}{s_r})",
+                                current_value=round(s_vv, 3),
+                                expected_value=round(s_vv + float(cv), 3),
+                                diff_value=round(float(cv), 3),
+                                unit=cand_u or s_unit,
+                                formula_or_expr=f"현재: {s_vf} | 인접 누락 의심: {col_l}{cand_r}={round(float(cv),3)} ({cand_lbl[:24]})",
+                                detail=f"합계 수식({s_vf}) 바로 {pos_txt} 인접 셀({col_l}{cand_r}, '{cand_lbl[:26]}', 값={round(float(cv),3)} {cand_u})이 동일 단위 수량이나 SUM 범위에서 빠져 있음.",
+                                instruction=f"{col_l}{cand_r} 항목이 합계 포함 대상이라면 {col_l}{s_r}의 SUM 범위를 확장하여 누락 수량({round(float(cv),3)})을 반영할 것.",
+                                rule_ref="SUM 합계 경계 누락 심층 검증",
+                            ))
+
+                # 9. Deep Audit — CHECK 7: Hardcoded value overwriting a formula column (수식열하드코딩)
+                for col_idx, entries in col_num_entries.items():
+                    if len(entries) < 8:
+                        continue
+                    entries.sort(key=lambda x: x[0])
+                    f_cnt = sum(1 for e in entries if e[1])
+                    if f_cnt / len(entries) < 0.82:
+                        continue
+                    hardcoded_hits = []
+                    for i_e in range(1, len(entries) - 1):
+                        r_cur, is_f, val_cur, lbl_cur, unit_cur = entries[i_e]
+                        if is_f:
+                            continue
+                        r_prev, prev_f, _, _, _ = entries[i_e - 1]
+                        r_next, next_f, _, _, _ = entries[i_e + 1]
+                        # Sandwiched directly between two formula cells within 2 rows
+                        if prev_f and next_f and (r_cur - r_prev) <= 2 and (r_next - r_cur) <= 2:
+                            if _sub_lbl_re.search(lbl_cur) or any(k in lbl_cur for k in ("할증", "%", "단가", "비율", "계수", "기준")):
+                                continue
+                            # Skip pure tiny index integers (1, 2, 3...) when no unit is present
+                            if not unit_cur and float(val_cur).is_integer() and 1 <= val_cur <= 20:
+                                continue
+                            hardcoded_hits.append((r_cur, val_cur, lbl_cur, unit_cur, frm_map.get((r_prev, col_idx), "")))
+                    if 1 <= len(hardcoded_hits) <= 3:
+                        col_l = get_column_letter(col_idx)
+                        for r_h, v_h, l_h, u_h, neighbor_f in hardcoded_hits:
+                            issues.append(AuditIssue(
+                                issue_id=self._next_id(),
+                                severity="검토필요", source="EXCEL", category="수식열하드코딩",
+                                file_name=fname, file_path=fpath, sheet_or_drawing=sname,
+                                location=f"{col_l}{r_h}",
+                                item_name=l_h or f"{sname} {col_l}{r_h}",
+                                current_value=round(v_h, 3),
+                                expected_value="수식 연동 확인",
+                                diff_value="", unit=u_h,
+                                formula_or_expr=f"현재: 수기 숫자({round(v_h,3)}) | 인접행 수식: {str(neighbor_f)[:40]}",
+                                detail=f"같은 {col_l}열의 위·아래 행은 모두 수식({str(neighbor_f)[:32]})으로 연동되어 있으나 {col_l}{r_h}만 수식이 지워지고 숫자({round(v_h,3)})가 직접 입력됨.",
+                                instruction=f"설계변경 시 자동 반영이 누락될 수 있으므로 {sname}!{col_l}{r_h}의 수기 입력 사유를 확인하고 가능하면 수식으로 복원할 것.",
+                                rule_ref="수식 열 수기 덮어쓰기(하드코딩) 심층 검증",
+                            ))
+
+                # Record detail sheet candidate for orphan sheet check
+                if not is_summary_sheet and detail_qty_row_cnt >= 8:
+                    sn_low = sname.lower().replace(" ", "")
+                    if not any(k in sn_low for k in ("제원", "규격", "단위중량", "기준", "참고", "단가", "db", "data", "토적표", "주상도")):
+                        detail_sheet_candidates.append((wkey, fname, fpath, sname, detail_qty_row_cnt))
+
+        # 10. Deep Audit — CHECK 8: Unreferenced detail sheets (집계표미반영의심)
+        for d_wkey, d_fn, d_fp, d_sn, d_cnt in detail_sheet_candidates:
+            # Only flag if this workbook actually uses cross-sheet formula links in its summary sheets
+            if wb_summary_ref_counts.get(d_wkey, 0) < 3:
+                continue
+            if (d_wkey, d_sn) not in referenced_sheets:
+                issues.append(AuditIssue(
+                    issue_id=self._next_id(),
+                    severity="검토필요", source="EXCEL", category="집계표미반영의심",
+                    file_name=d_fn, file_path=d_fp, sheet_or_drawing=d_sn,
+                    location="시트 전체",
+                    item_name=f"'{d_sn}' 산출시트 집계 미참조 ({d_cnt}행)",
+                    current_value="참조 0건", expected_value="상위 집계표 반영 확인",
+                    diff_value="", unit="",
+                    formula_or_expr=f"시트 내 수량행 {d_cnt}건 / 집계표 참조 0건",
+                    detail=f"상세 산출 시트 '{d_sn}'에 인쇄영역 내 수량 항목이 {d_cnt}행 존재하나, 동일 파일 및 타 파일 집계표에서 수식으로 단 1건도 참조되지 않음.",
+                    instruction=f"'{d_sn}' 시트의 수량이 상위 집계표에 누락되었는지(또는 수기 이기·제외 대상인지) 확인할 것.",
+                    rule_ref="하위 산출근거 ↔ 상위 집계표 반영 누락 검증",
+                ))
 
         # Emit grouped hidden-sheet reference notices (1 clean issue per (file, sheet -> hidden_sheet))
         for (h_fn, h_fp, h_sn, h_ref), hits in sorted(hidden_sheet_ref_groups.items()):

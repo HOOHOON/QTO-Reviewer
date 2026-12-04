@@ -371,6 +371,7 @@ def _report_from_dict(d: Dict[str, Any]) -> ReviewReport:
         issues=issues,
         cad_material_tables=tables,
         ratio_checks=d.get("ratio_checks", []),
+        quantity_analysis=d.get("quantity_analysis", {}),
     )
 
 
@@ -651,6 +652,37 @@ HTML_PAGE = r"""<!DOCTYPE html>
   .prog-fill { height: 100%; width: 0%; background: linear-gradient(90deg, #2563eb, #0ea5e9); border-radius: 99px; transition: width 0.25s ease; }
   .progress-banner.done .prog-fill { background: linear-gradient(90deg, #16a34a, #10b981); }
   .progress-banner.err .prog-fill { background: #dc2626; }
+  .qty-pane { flex-direction: column; overflow-y: auto; gap: 12px; padding: 14px 16px; }
+  .qty-toolbar { display: flex; flex-wrap: wrap; align-items: center; gap: 10px; background: #f8fafc; border: 1px solid var(--border); border-radius: 8px; padding: 10px 13px; }
+  .qty-toolbar label { font-size: 12px; font-weight: 700; color: #334155; display: flex; align-items: center; gap: 6px; }
+  .qty-toolbar input[type="number"], .qty-toolbar input[type="text"] { padding: 5px 8px; border: 1px solid #cbd5e1; border-radius: 6px; font-size: 12.5px; background: #fff; }
+  .qty-kpis { display: grid; grid-template-columns: repeat(auto-fit, minmax(170px, 1fr)); gap: 10px; }
+  .qty-kpi { background: #fff; border: 1px solid var(--border); border-radius: 8px; padding: 10px 13px; }
+  .qty-kpi .ql { font-size: 11.5px; color: #64748b; font-weight: 600; }
+  .qty-kpi .qv { font-size: 18px; font-weight: 800; color: var(--primary); margin-top: 2px; }
+  .qty-kpi .qs { font-size: 11.5px; color: #475569; margin-top: 2px; }
+  .qty-anom-box { display: flex; flex-direction: column; gap: 6px; }
+  .qty-anom-card { border-radius: 7px; padding: 9px 12px; font-size: 12.5px; line-height: 1.5; border: 1px solid #fde68a; background: #fffbeb; color: #78350f; }
+  .qty-anom-card.err { border-color: #fecaca; background: #fef2f2; color: #991b1b; }
+  .qty-anom-card.ok { border-color: #bbf7d0; background: #f0fdf4; color: #166534; }
+  .qty-sec-title { font-size: 13.5px; font-weight: 800; color: var(--primary); margin: 4px 0 6px; display: flex; align-items: center; justify-content: space-between; gap: 8px; }
+  .qty-tbl-wrap { overflow-x: auto; border: 1px solid var(--border); border-radius: 8px; background: #fff; }
+  .qty-tbl { width: 100%; border-collapse: collapse; font-size: 12px; }
+  .qty-tbl th { background: #f1f5f9; color: #334155; font-weight: 700; padding: 8px 9px; border-bottom: 1px solid var(--border); text-align: right; white-space: nowrap; }
+  .qty-tbl th:first-child, .qty-tbl td:first-child { text-align: left; }
+  .qty-tbl th:last-child, .qty-tbl td:last-child { text-align: center; }
+  .qty-tbl td { padding: 8px 9px; border-bottom: 1px solid #edf2f7; text-align: right; vertical-align: middle; }
+  .qty-tbl tr.tot-row td { background: #eff6ff; font-weight: 800; border-top: 2px solid #93c5fd; }
+  .qty-tbl tr.master-row td { background: #f8fafc; font-style: italic; color: #334155; }
+  .qty-share { display: inline-block; font-size: 10.5px; color: #64748b; margin-left: 3px; }
+  .qty-pill { display: inline-block; padding: 2px 8px; border-radius: 99px; font-size: 11px; font-weight: 700; white-space: nowrap; }
+  .qty-pill.ok { background: #dcfce7; color: #166534; }
+  .qty-pill.warn { background: #fef3c7; color: #92400e; }
+  .qty-pill.err { background: #fee2e2; color: #b91c1c; }
+  .qty-chips { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 4px; }
+  .qty-chip { background: #f1f5f9; border: 1px solid #cbd5e1; border-radius: 99px; padding: 3px 10px; font-size: 11.5px; color: #334155; }
+  .ai-deep-box { background: #f8fafc; border: 1.5px solid #c7d2fe; border-radius: 8px; padding: 13px 15px; }
+  .ai-deep-body { white-space: pre-wrap; font-size: 12.8px; line-height: 1.65; color: #1e293b; margin-top: 8px; }
 </style>
 </head>
 <body>
@@ -742,6 +774,7 @@ HTML_PAGE = r"""<!DOCTYPE html>
 
 <div class="tabs">
   <div class="tab active" id="tabIssues" onclick="switchTab('issues')">검토 이슈 목록 & 팀 검수</div>
+  <div class="tab" id="tabQty" onclick="switchTab('qty')">📊 공종별 물량·타당성 <span id="qtyWarnBadge"></span></div>
   <div class="tab" id="tabCad" onclick="switchTab('cad')">CAD 재료표 KS 검산 (<span id="cadTblCnt">0</span>)</div>
   <div class="collab-bar">
     <button class="btn btn-primary" style="padding:4px 10px;font-size:11.5px;" onclick="exportQtoJson()" title="현재 검토 결과와 체크·상태·메모를 파일(.qto.json)로 저장해 나중에 다시 이어서 볼 수 있습니다">💾 검토 저장</button>
@@ -776,6 +809,7 @@ HTML_PAGE = r"""<!DOCTYPE html>
         <option value="CAD">CAD</option>
         <option value="CAD-EXCEL">CAD-EXCEL</option>
         <option value="CROSS-FILE">CROSS-FILE</option>
+        <option value="QUANTITY">물량타당성</option>
         <option value="RULE-PACK">RULE-PACK</option>
       </select>
       <input type="text" id="fSearch" placeholder="파일·시트·유형·담당자·메모 검색..." oninput="renderIssueList()" style="flex:1" />
@@ -848,6 +882,10 @@ HTML_PAGE = r"""<!DOCTYPE html>
       </table>
     </div>
     <div class="cad-drawer" id="cadPreviewDrawer"></div>
+  </div>
+
+  <div class="pane-full qty-pane" id="paneQty">
+    <div class="empty">폴더를 선택하고 [▶ 검토 실행]을 완료하면 공종별 콘크리트·철근·거푸집·토공 물량과 이상치 진단이 표시됩니다.</div>
   </div>
 </div>
 
@@ -1500,9 +1538,11 @@ let FILTERED_ISSUES = [];
 function switchTab(t) {
   CURRENT_TAB = t;
   document.getElementById('tabIssues').classList.toggle('active', t === 'issues');
+  document.getElementById('tabQty').classList.toggle('active', t === 'qty');
   document.getElementById('tabCad').classList.toggle('active', t === 'cad');
   document.getElementById('paneLeft').style.display = t === 'issues' ? 'flex' : 'none';
   document.getElementById('paneRight').style.display = t === 'issues' ? 'block' : 'none';
+  document.getElementById('paneQty').style.display = t === 'qty' ? 'flex' : 'none';
   document.getElementById('paneCad').style.display = t === 'cad' ? 'flex' : 'none';
 }
 
@@ -1514,9 +1554,267 @@ function applyReport(data) {
   }
   updateKPIs();
   renderIssueList();
+  renderQtyDashboard();
   renderCadTables();
   renderDetail();
   document.getElementById('statusPill').textContent = `완료 (${REPORT.stats.elapsed_sec || 0}초, ${REPORT.issues.length}건)`;
+}
+
+function fmtNum(v, d = 1) {
+  if (v === null || v === undefined || v === '' || isNaN(Number(v))) return '-';
+  const n = Number(v);
+  if (Math.abs(n) < 1e-6) return '-';
+  return n.toLocaleString('ko-KR', { minimumFractionDigits: 0, maximumFractionDigits: d });
+}
+
+function renderQtyDashboard() {
+  const pane = document.getElementById('paneQty');
+  const badge = document.getElementById('qtyWarnBadge');
+  if (!pane) return;
+  const qa = (REPORT && REPORT.quantity_analysis) ? REPORT.quantity_analysis : null;
+  if (!qa || !qa.trades || !qa.trades.length) {
+    if (badge) badge.innerHTML = '';
+    pane.innerHTML = `<div class="empty">집계 가능한 공종별 수량 집계표가 아직 없습니다. (이전 버전에서 저장한 검토 파일이라면 [▶ 검토 실행]을 다시 눌러 공종별 물량 분석을 생성하세요.)</div>`;
+    return;
+  }
+
+  const anoms = qa.anomalies || [];
+  if (badge) {
+    badge.innerHTML = anoms.length
+      ? `<span class="qty-pill ${anoms.some(a => a.level === '이상치') ? 'err' : 'warn'}" style="margin-left:4px;">이상치·확인 ${anoms.length}</span>`
+      : `<span class="qty-pill ok" style="margin-left:4px;">적정</span>`;
+  }
+
+  const tots = qa.totals || {};
+  const effLen = Number(qa.user_length_m || qa.detected_length_m || 0) || 0;
+  const scaleNote = qa.scale_note || '';
+  const perM = (v, d = 2) => (effLen > 0 && v > 0) ? `${fmtNum(v / effLen, d)}` : null;
+
+  const kpiHtml = `
+    <div class="qty-kpis">
+      <div class="qty-kpi">
+        <div class="ql">총 콘크리트 (철근+무근)</div>
+        <div class="qv">${fmtNum(tots.concrete_m3, 1)} <span style="font-size:12px;font-weight:600;">㎥</span></div>
+        <div class="qs">${perM(tots.concrete_m3, 2) ? `연장당 <b>${perM(tots.concrete_m3, 2)} ㎥/m</b>` : '연장 입력 시 m당 산출'} ${tots.concrete_plain_m3 > 0 ? `· 무근 ${fmtNum(tots.concrete_plain_m3,1)}㎥` : ''}</div>
+      </div>
+      <div class="qty-kpi">
+        <div class="ql">총 철근량 (정미)</div>
+        <div class="qv">${fmtNum(tots.rebar_ton, 2)} <span style="font-size:12px;font-weight:600;">ton</span></div>
+        <div class="qs">${perM(tots.rebar_ton, 3) ? `연장당 <b>${perM(tots.rebar_ton, 3)} t/m</b>` : ''}${tots.rebar_ratio_kg_m3 ? ` · 전체 철근비 <b>${tots.rebar_ratio_kg_m3} kg/㎥</b>` : ''}</div>
+      </div>
+      <div class="qty-kpi">
+        <div class="ql">총 거푸집</div>
+        <div class="qv">${fmtNum(tots.formwork_m2, 1)} <span style="font-size:12px;font-weight:600;">㎡</span></div>
+        <div class="qs">${perM(tots.formwork_m2, 2) ? `연장당 <b>${perM(tots.formwork_m2, 2)} ㎡/m</b>` : ''}${tots.formwork_ratio_m2_m3 ? ` · 전체 거푸집비 <b>${tots.formwork_ratio_m2_m3} ㎡/㎥</b>` : ''}</div>
+      </div>
+      <div class="qty-kpi">
+        <div class="ql">총 토공 (터파기 / 되메우기 / 잔토)</div>
+        <div class="qv">${fmtNum(tots.excavation_m3, 1)} <span style="font-size:12px;font-weight:600;">㎥</span></div>
+        <div class="qs">되메우기 ${fmtNum(tots.backfill_m3, 1)} · 잔토 ${fmtNum(tots.spoil_m3, 1)}㎥${perM(tots.excavation_m3, 1) ? ` · <b>${perM(tots.excavation_m3, 1)} ㎥/m</b>` : ''}</div>
+      </div>
+      <div class="qty-kpi">
+        <div class="ql">주요 강재 · 기타</div>
+        <div class="qv">${tots.steel_ton > 0 ? fmtNum(tots.steel_ton, 2) + ' <span style="font-size:12px;font-weight:600;">ton</span>' : (tots.waterproof_m2 > 0 ? fmtNum(tots.waterproof_m2, 1) + ' <span style="font-size:12px;font-weight:600;">㎡</span>' : '-')}</div>
+        <div class="qs">${tots.shotcrete_m3 > 0 ? `숏크리트 ${fmtNum(tots.shotcrete_m3,1)}㎥ · ` : ''}${tots.waterproof_m2 > 0 ? `방수 ${fmtNum(tots.waterproof_m2,1)}㎡` : ''}${tots.pavement_m2 > 0 ? ` · 포장 ${fmtNum(tots.pavement_m2,1)}㎡` : ''}${tots.cad_rebar_total_ton > 0 ? ` · CAD철근 ${fmtNum(tots.cad_rebar_total_ton,1)}t` : ''}</div>
+      </div>
+    </div>`;
+
+  // Per-meter live outlier check when user enters length
+  const liveAnoms = [...anoms];
+  if (effLen >= 5 && qa.user_length_m && qa.user_length_m !== qa.detected_length_m) {
+    if (tots.concrete_m3 / effLen > 180) {
+      liveAnoms.push({ trade: '프로젝트 전체', level: '이상치', category: '연장대비 이상치', metric: `콘크리트 ${fmtNum(tots.concrete_m3 / effLen, 1)} ㎥/m`, message: `입력 연장(${effLen}m) 대비 m당 콘크리트가 매우 큽니다 — 연장 단위 또는 중복 집계 여부를 확인하세요.` });
+    }
+    if (tots.rebar_ton / effLen > 35) {
+      liveAnoms.push({ trade: '프로젝트 전체', level: '이상치', category: '연장대비 이상치', metric: `철근 ${fmtNum(tots.rebar_ton / effLen, 2)} ton/m`, message: `입력 연장(${effLen}m) 대비 m당 철근량이 매우 큽니다 — 단위(kg↔ton) 또는 연장 입력값을 확인하세요.` });
+    }
+  }
+
+  const anomHtml = liveAnoms.length
+    ? `<div class="qty-anom-box">${liveAnoms.map(a => `
+        <div class="qty-anom-card ${a.level === '이상치' ? 'err' : ''}">
+          <b>[${esc(a.trade)}] ${esc(a.category)}</b>
+          <span style="margin-left:6px;font-weight:700;">(${esc(a.metric)})</span><br/>
+          ${esc(a.message)}
+        </div>`).join('')}</div>`
+    : `<div class="qty-anom-card ok"><b>✅ 공종별 물량·원단위·토공 수지 및 총괄표 대조에서 특이 이상치가 발견되지 않았습니다.</b></div>`;
+
+  const tradeRowsHtml = qa.trades.map(t => {
+    const vCls = t.verdict === '이상치 의심' ? 'err' : (t.verdict === '확인 필요' ? 'warn' : 'ok');
+    const extras = [];
+    if (t.steel_ton > 0) extras.push(`강재 ${fmtNum(t.steel_ton, 2)}t`);
+    if (t.shotcrete_m3 > 0) extras.push(`숏크리트 ${fmtNum(t.shotcrete_m3, 1)}㎥`);
+    if (t.waterproof_m2 > 0) extras.push(`방수 ${fmtNum(t.waterproof_m2, 1)}㎡`);
+    if (t.pavement_m2 > 0) extras.push(`포장 ${fmtNum(t.pavement_m2, 1)}㎡`);
+    if (t.grouting_qty > 0) extras.push(`주입 ${fmtNum(t.grouting_qty, 1)}${t.grouting_unit || ''}`);
+    if (!extras.length && t.other_items && t.other_items.length) {
+      t.other_items.slice(0, 2).forEach(o => extras.push(`${o.name} ${fmtNum(o.qty, 1)}${o.unit}`));
+    }
+    const earthParts = [];
+    if (t.excavation_m3 > 0) earthParts.push(`굴착 ${fmtNum(t.excavation_m3, 1)}`);
+    if (t.backfill_m3 > 0) earthParts.push(`되메움 ${fmtNum(t.backfill_m3, 1)}`);
+    if (t.spoil_m3 > 0) earthParts.push(`잔토 ${fmtNum(t.spoil_m3, 1)}`);
+    const perMParts = [];
+    if (effLen > 0) {
+      if (t.concrete_m3 > 0) perMParts.push(`콘 ${fmtNum(t.concrete_m3 / effLen, 2)}㎥/m`);
+      if (t.rebar_ton > 0) perMParts.push(`철 ${fmtNum(t.rebar_ton / effLen, 3)}t/m`);
+      if (t.excavation_m3 > 0) perMParts.push(`토 ${fmtNum(t.excavation_m3 / effLen, 1)}㎥/m`);
+    }
+    const tip = (t.flags && t.flags.length) ? t.flags.map(f => f.message).join('\n') : (t.sheets_used || []).join(', ');
+    return `<tr title="${esc(tip)}">
+      <td><b>${esc(t.trade)}</b><div style="font-size:10.5px;color:#64748b;">${esc((t.files || []).slice(0, 2).join(', '))}${(t.files || []).length > 2 ? ` 외 ${t.files.length - 2}` : ''}</div></td>
+      <td>${t.concrete_m3 > 0 ? `<b>${fmtNum(t.concrete_m3, 1)}</b><span class="qty-share">(${t.concrete_share_pct}%)</span>` : '-'}</td>
+      <td>${t.rebar_ton > 0 ? `<b>${fmtNum(t.rebar_ton, 2)}</b><span class="qty-share">(${t.rebar_share_pct}%)</span>` : '-'}</td>
+      <td>${t.formwork_m2 > 0 ? fmtNum(t.formwork_m2, 1) : '-'}</td>
+      <td style="font-size:11.5px;text-align:left;">${earthParts.length ? earthParts.join(' / ') : '-'}</td>
+      <td style="font-size:11.5px;text-align:left;">${extras.length ? esc(extras.join(', ')) : '-'}</td>
+      <td>${t.rebar_ratio_kg_m3 !== null && t.rebar_ratio_kg_m3 !== undefined ? `<b>${t.rebar_ratio_kg_m3}</b>` : '-'}</td>
+      <td>${t.formwork_ratio_m2_m3 !== null && t.formwork_ratio_m2_m3 !== undefined ? `<b>${t.formwork_ratio_m2_m3}</b>` : '-'}</td>
+      <td style="font-size:11.5px;text-align:left;">${perMParts.length ? perMParts.join(' · ') : (effLen > 0 ? '-' : '<span style="color:#94a3b8;">연장 미입력</span>')}</td>
+      <td><span class="qty-pill ${vCls}">${esc(t.verdict)}</span></td>
+    </tr>`;
+  }).join('');
+
+  const masterRowsHtml = (qa.master_comparisons || []).map(m => `
+    <tr class="master-row">
+      <td>📑 총괄자재집계표 대조<div style="font-size:10.5px;color:#64748b;">${esc((m.files || []).slice(0, 2).join(', '))}</div></td>
+      <td>${fmtNum(m.concrete_m3, 1)}</td>
+      <td>${fmtNum(m.rebar_ton, 2)}</td>
+      <td>-</td>
+      <td style="text-align:left;font-size:11px;color:#64748b;">공종합계 대비 대조용</td>
+      <td style="text-align:left;font-size:11.5px;">${m.steel_ton > 0 ? `강재 ${fmtNum(m.steel_ton, 2)}t` : '-'}</td>
+      <td>-</td><td>-</td><td>-</td>
+      <td><span class="qty-pill ok">참고대조</span></td>
+    </tr>`).join('');
+
+  const specChips = (qa.concrete_by_spec || []).map(x => `<span class="qty-chip">레미콘 <b>${esc(x.spec)}</b>: ${fmtNum(x.m3, 1)} ㎥</span>`).join('');
+  const diaChips = (qa.rebar_by_dia || []).map(x => `<span class="qty-chip">철근 <b>${esc(x.dia)}</b>: ${fmtNum(x.ton, 2)} t</span>`).join('');
+  const aiText = qa.ai_deep_review || '';
+
+  pane.innerHTML = `
+    <div class="qty-toolbar">
+      <label>📏 프로젝트 연장 (m):
+        <input type="number" id="qtyLenInput" min="0" step="0.1" value="${effLen > 0 ? effLen : ''}" placeholder="예: 250" style="width:110px;" />
+      </label>
+      <label>🏗️ 규모·단면 메모 (선택):
+        <input type="text" id="qtyScaleInput" value="${esc(scaleNote)}" placeholder="예: 2열 박스 4.0×3.5m / 수직구 Φ10m 3개소" style="width:260px;" />
+      </label>
+      <button class="btn btn-primary" style="padding:5px 12px;font-size:12px;" onclick="applyUserLength()">📐 연장·규모 반영</button>
+      <span style="font-size:11.5px;color:#64748b;">${esc(qa.length_source || '')}</span>
+      <button class="btn btn-outline" id="btnAiDeep" style="margin-left:auto;padding:5px 12px;font-size:12px;border-color:#818cf8;color:#3730a3;font-weight:700;" onclick="runAiDeepReview()">🤖 AI 시니어 감리 심층 진단</button>
+    </div>
+
+    ${kpiHtml}
+
+    <div>
+      <div class="qty-sec-title"><span>🚨 이상치 · 공학적 정합성 자동 진단</span><span style="font-size:11.5px;font-weight:500;color:#64748b;">고정 기준범위 나열 없이 실제 이상치·불일치 항목만 선별 표시합니다</span></div>
+      ${anomHtml}
+    </div>
+
+    <div>
+      <div class="qty-sec-title"><span>📋 공종별 주요 자재 집계 · 비중 · 원단위 현황</span><span style="font-size:11.5px;font-weight:500;color:#64748b;">행에 마우스를 올리면 집계 시트와 상세 진단 내용을 볼 수 있습니다</span></div>
+      <div class="qty-tbl-wrap">
+        <table class="qty-tbl">
+          <thead>
+            <tr>
+              <th>공종</th>
+              <th>콘크리트 (㎥)</th>
+              <th>철근 (ton)</th>
+              <th>거푸집 (㎡)</th>
+              <th style="text-align:left;">토공 (㎥)</th>
+              <th style="text-align:left;">강재·기타 주요자재</th>
+              <th>철근비<br/>(kg/㎥)</th>
+              <th>거푸집비<br/>(㎡/㎥)</th>
+              <th style="text-align:left;">연장당 (m당)</th>
+              <th>판정</th>
+            </tr>
+          </thead>
+          <tbody>
+            ${tradeRowsHtml}
+            <tr class="tot-row">
+              <td>전체 공종 합계</td>
+              <td>${fmtNum(tots.concrete_m3, 1)} <span class="qty-share">(100%)</span></td>
+              <td>${fmtNum(tots.rebar_ton, 2)} <span class="qty-share">(100%)</span></td>
+              <td>${fmtNum(tots.formwork_m2, 1)}</td>
+              <td style="text-align:left;font-size:11.5px;">굴착 ${fmtNum(tots.excavation_m3, 1)} / 되메움 ${fmtNum(tots.backfill_m3, 1)} / 잔토 ${fmtNum(tots.spoil_m3, 1)}</td>
+              <td style="text-align:left;font-size:11.5px;">${tots.steel_ton > 0 ? `강재 ${fmtNum(tots.steel_ton, 2)}t` : '-'}</td>
+              <td>${tots.rebar_ratio_kg_m3 ?? '-'}</td>
+              <td>${tots.formwork_ratio_m2_m3 ?? '-'}</td>
+              <td style="text-align:left;font-size:11.5px;">${effLen > 0 ? `콘 ${fmtNum(tots.concrete_m3 / effLen, 2)}㎥/m · 철 ${fmtNum(tots.rebar_ton / effLen, 3)}t/m` : '-'}</td>
+              <td>${anoms.length ? `<span class="qty-pill warn">확인 ${anoms.length}건</span>` : '<span class="qty-pill ok">적정</span>'}</td>
+            </tr>
+            ${masterRowsHtml}
+          </tbody>
+        </table>
+      </div>
+    </div>
+
+    ${(specChips || diaChips) ? `
+    <div style="display:grid;grid-template-columns:1fr 1fr;gap:12px;">
+      <div style="background:#fff;border:1px solid var(--border);border-radius:8px;padding:10px 12px;">
+        <div style="font-size:12px;font-weight:700;color:var(--primary);margin-bottom:5px;">🧱 규격별 레미콘 집계</div>
+        <div class="qty-chips">${specChips || '<span style="font-size:11.5px;color:#94a3b8;">규격 구분 없음</span>'}</div>
+      </div>
+      <div style="background:#fff;border:1px solid var(--border);border-radius:8px;padding:10px 12px;">
+        <div style="font-size:12px;font-weight:700;color:var(--primary);margin-bottom:5px;">🔩 직경별 철근 집계</div>
+        <div class="qty-chips">${diaChips || '<span style="font-size:11.5px;color:#94a3b8;">직경 구분 없음</span>'}</div>
+      </div>
+    </div>` : ''}
+
+    <div class="ai-deep-box" id="aiDeepBox" style="${aiText ? '' : 'display:none;'}">
+      <div style="display:flex;align-items:center;justify-content:space-between;">
+        <b style="color:#3730a3;font-size:13.5px;">🤖 AI 시니어 감리 심층 진단 소견</b>
+        <span style="font-size:11px;color:#64748b;">확정 집계된 공종별 물량표·오류 통계를 근거로 생성됨</span>
+      </div>
+      <div class="ai-deep-body" id="aiDeepBody">${esc(aiText)}</div>
+    </div>
+  `;
+}
+
+async function applyUserLength() {
+  if (!REPORT || !REPORT.quantity_analysis) return;
+  const rawLen = document.getElementById('qtyLenInput').value.trim();
+  const scaleNote = document.getElementById('qtyScaleInput').value.trim();
+  const lenVal = rawLen ? parseFloat(rawLen) : null;
+  if (rawLen && (isNaN(lenVal) || lenVal <= 0)) {
+    return alert('프로젝트 연장은 0보다 큰 숫자(m)로 입력해 주세요.');
+  }
+  REPORT.quantity_analysis.user_length_m = lenVal;
+  REPORT.quantity_analysis.scale_note = scaleNote;
+  renderQtyDashboard();
+  try {
+    await apiFetch('/api/qty_meta', {
+      method: 'POST', headers: {'Content-Type': 'application/json'},
+      body: JSON.stringify({ user_length_m: lenVal, scale_note: scaleNote })
+    });
+  } catch (e) {}
+}
+
+async function runAiDeepReview() {
+  if (!REPORT || !REPORT.quantity_analysis) return alert('먼저 검토를 실행해 주세요.');
+  const btn = document.getElementById('btnAiDeep');
+  const rawLen = document.getElementById('qtyLenInput')?.value.trim();
+  const scaleNote = document.getElementById('qtyScaleInput')?.value.trim() || '';
+  const lenVal = rawLen ? parseFloat(rawLen) : null;
+  if (btn) { btn.disabled = true; btn.textContent = '🤖 AI 심층 진단 분석 중...'; }
+  try {
+    const res = await apiFetch('/api/ai_deep_review', {
+      method: 'POST', headers: {'Content-Type': 'application/json'},
+      body: JSON.stringify({ user_length_m: lenVal, scale_note: scaleNote })
+    });
+    const data = await res.json();
+    if (!res.ok) throw new Error(data.error || 'AI 심층 진단 실패');
+    REPORT.quantity_analysis.ai_deep_review = data.text;
+    if (lenVal) REPORT.quantity_analysis.user_length_m = lenVal;
+    REPORT.quantity_analysis.scale_note = scaleNote;
+    renderQtyDashboard();
+    document.getElementById('aiDeepBox')?.scrollIntoView({ behavior: 'smooth', block: 'start' });
+  } catch (e) {
+    alert(e.message);
+  } finally {
+    const b2 = document.getElementById('btnAiDeep');
+    if (b2) { b2.disabled = false; b2.textContent = '🤖 AI 시니어 감리 심층 진단'; }
+  }
 }
 
 async function runReview() {
@@ -3146,6 +3444,63 @@ class WorkbenchHandler(BaseHTTPRequestHandler):
             try:
                 polished = AIClient().polish_revision_instruction(it.to_dict())
                 self._send_json({"ok": True, "text": polished})
+            except Exception as exc:
+                self._send_json({"error": str(exc)}, 400)
+
+        elif parsed.path == "/api/qty_meta":
+            rep = self._get_report()
+            if not rep:
+                return self._send_json({"error": "활성 검토 결과가 없습니다."}, 400)
+            if not isinstance(rep.quantity_analysis, dict):
+                rep.quantity_analysis = {}
+            if "user_length_m" in body:
+                rep.quantity_analysis["user_length_m"] = body.get("user_length_m")
+            if "scale_note" in body:
+                rep.quantity_analysis["scale_note"] = str(body.get("scale_note") or "")
+            run_id = rep.stats.get("run_id") if isinstance(rep.stats, dict) else None
+            if run_id:
+                update_report_sqlite(run_id, rep, DB_PATH)
+            self._send_json({"ok": True})
+
+        elif parsed.path == "/api/ai_deep_review":
+            rep = self._get_report()
+            if not rep:
+                return self._send_json({"error": "활성 검토 결과가 없습니다."}, 400)
+            qa = rep.quantity_analysis if isinstance(rep.quantity_analysis, dict) else {}
+            user_len = body.get("user_length_m")
+            scale_note = str(body.get("scale_note") or qa.get("scale_note") or "")
+            cat_counts: Dict[str, int] = {}
+            sev_counts: Dict[str, int] = {}
+            sample_top = []
+            for x in rep.issues:
+                cat_counts[x.category] = cat_counts.get(x.category, 0) + 1
+                sev_counts[x.severity] = sev_counts.get(x.severity, 0) + 1
+                if x.severity == "확정오류" and len(sample_top) < 8:
+                    sample_top.append(f"[{x.category}] {x.file_name} {x.sheet_or_drawing}!{x.location}: {x.detail[:90]}")
+            issue_summary = {
+                "총이슈수": len(rep.issues),
+                "등급별": sev_counts,
+                "유형별": cat_counts,
+                "주요확정오류샘플": sample_top,
+            }
+            try:
+                text = AIClient().deep_engineering_review(
+                    project_name=rep.project_name,
+                    quantity_analysis=qa,
+                    issue_summary=issue_summary,
+                    user_length_m=user_len,
+                    scale_note=scale_note,
+                )
+                qa["ai_deep_review"] = text
+                if user_len:
+                    qa["user_length_m"] = user_len
+                if scale_note:
+                    qa["scale_note"] = scale_note
+                rep.quantity_analysis = qa
+                run_id = rep.stats.get("run_id") if isinstance(rep.stats, dict) else None
+                if run_id:
+                    update_report_sqlite(run_id, rep, DB_PATH)
+                self._send_json({"ok": True, "text": text})
             except Exception as exc:
                 self._send_json({"error": str(exc)}, 400)
 

@@ -271,3 +271,71 @@ class AIClient:
                     s = p_strip
                     break
         return json.loads(s)
+
+    def deep_engineering_review(
+        self,
+        project_name: str,
+        quantity_analysis: Dict[str, Any],
+        issue_summary: Dict[str, Any],
+        user_length_m: Optional[float] = None,
+        scale_note: str = "",
+    ) -> str:
+        """
+        Senior civil/structural QTO reviewer synthesis grounded strictly in deterministic
+        per-trade material totals, anomalies, and audit issue counts.
+        """
+        sys_p = (
+            "당신은 25년 경력의 대한민국 토목·구조 수량산출서 수석 감리 기술사입니다.\n"
+            "아래 제공되는 '공종별 확정 집계 물량표', '자동 검출 이상치', '오류 유형별 통계'만을 사실 근거로 삼아 "
+            "실무 검토자가 놓치기 쉬운 핵심 포인트를 간결하고 날카롭게 진단하세요.\n"
+            "규칙:\n"
+            "1. 제공되지 않은 숫자를 지어내지 말고, 입력된 수치만 그대로 인용하세요.\n"
+            "2. 획일적인 고정 기준 범위(예: 110~230)를 기계적으로 나열하지 말고, 이 프로젝트의 공종 구성·연장·규모 관점에서 실제로 이상하거나 확인이 필요한 점에 집중하세요.\n"
+            "3. 아래 4개 소제목으로 깔끔한 한국어 리포트를 작성하세요:\n"
+            "   [1] 공종별 물량·규모 타당성 핵심 진단\n"
+            "   [2] 놓치기 쉬운 연계·부대 공종 누락 점검\n"
+            "   [3] 검출 오류 중 우선 조치 TOP 3 및 설계사 질의 포인트\n"
+            "   [4] 도면·구조계산서 추가 교차 대조 권장 사항"
+        )
+        eff_len = user_length_m or quantity_analysis.get("user_length_m") or quantity_analysis.get("detected_length_m")
+        trades_compact = []
+        for t in quantity_analysis.get("trades", []):
+            entry = {
+                "공종": t.get("trade"),
+                "콘크리트_m3": t.get("concrete_m3"),
+                "콘크리트비중_%": t.get("concrete_share_pct"),
+                "철근_ton": t.get("rebar_ton"),
+                "철근비중_%": t.get("rebar_share_pct"),
+                "거푸집_m2": t.get("formwork_m2"),
+                "터파기_m3": t.get("excavation_m3"),
+                "되메우기_m3": t.get("backfill_m3"),
+                "잔토_m3": t.get("spoil_m3"),
+                "강재_ton": t.get("steel_ton"),
+                "철근비_kg_m3": t.get("rebar_ratio_kg_m3"),
+                "거푸집비_m2_m3": t.get("formwork_ratio_m2_m3"),
+                "판정": t.get("verdict"),
+            }
+            if eff_len and eff_len > 0:
+                if t.get("concrete_m3"):
+                    entry["m당_콘크리트"] = round(t["concrete_m3"] / eff_len, 2)
+                if t.get("rebar_ton"):
+                    entry["m당_철근"] = round(t["rebar_ton"] / eff_len, 3)
+                if t.get("excavation_m3"):
+                    entry["m당_터파기"] = round(t["excavation_m3"] / eff_len, 2)
+            trades_compact.append(entry)
+
+        payload = {
+            "프로젝트명": project_name,
+            "적용연장_m": eff_len,
+            "규모메모": scale_note or "",
+            "전체합계": quantity_analysis.get("totals", {}),
+            "공종별물량": trades_compact,
+            "총괄표대조": quantity_analysis.get("master_comparisons", []),
+            "자동검출_물량이상치": quantity_analysis.get("anomalies", [])[:15],
+            "세부오류통계": issue_summary,
+        }
+        usr_p = (
+            "다음 수량산출서 자동 분석 결과를 바탕으로 시니어 감리 심층 진단을 작성하세요:\n"
+            + json.dumps(payload, ensure_ascii=False, indent=1)[:12000]
+        )
+        return self.generate_text(sys_p, usr_p, timeout=45)

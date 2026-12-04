@@ -14,6 +14,7 @@ from .excel_loader import (
 )
 from .exporter import export_annotated_excels_com, export_revision_order_excel
 from .models import ReviewReport, ScopeConfig
+from .quantity_analyzer import QuantityAnalyzer
 
 
 def _ensure_runs_table(conn: sqlite3.Connection) -> None:
@@ -189,6 +190,12 @@ def run_project_review(
         wbs_f, wbs_v, path_map, progress_cb=_on_excel_audit
     )
 
+    emit("2/4 단계 · 공종별 주요 물량·원단위 분석 중", f"콘크리트·철근·거푸집·토공 공종별 집계 및 이상치 진단...", 45, step=2, trade="물량 분석")
+    qty_analyzer = QuantityAnalyzer(cfg)
+    quantity_analysis, ratio_checks, qty_issues = qty_analyzer.analyze(
+        wbs_f, wbs_v, path_map, project_dir
+    )
+
     for wb in wbs_f.values():
         wb.close()
     for wb in wbs_v.values():
@@ -245,7 +252,16 @@ def run_project_review(
     cross_auditor = CrossAuditor(rule_packs)
     cross_issues = cross_auditor.audit(excel_meta, cad_tables)
 
-    all_issues = excel_issues + cad_issues + cross_issues
+    # Record CAD total rebar into quantity_analysis for side-by-side comparison
+    if cad_tables and isinstance(quantity_analysis, dict) and "totals" in quantity_analysis:
+        cad_reb_sum = sum(
+            float(t.cad_weight)
+            for t in cad_tables
+            if getattr(t, "material_type", "") == "REBAR" and getattr(t, "cad_weight", None)
+        )
+        quantity_analysis["totals"]["cad_rebar_total_ton"] = round(cad_reb_sum, 3)
+
+    all_issues = excel_issues + cad_issues + cross_issues + qty_issues
     excel_stats["elapsed_sec"] = round(time.time() - t0, 2)
     excel_stats["dxf_map"] = {os.path.basename(k): v for k, v in dxf_map.items()}
     excel_stats["xls_map"] = {os.path.basename(k): v for k, v in xls_map.items()}
@@ -260,6 +276,8 @@ def run_project_review(
         stats=excel_stats,
         issues=all_issues,
         cad_material_tables=cad_tables,
+        ratio_checks=ratio_checks,
+        quantity_analysis=quantity_analysis,
     )
 
     emit("4/4 단계 · 검토 결과 저장 중", f"총 {len(all_issues)}건 검출 · 이력 DB 기록 중...", 97, step=4, trade="결과 저장")

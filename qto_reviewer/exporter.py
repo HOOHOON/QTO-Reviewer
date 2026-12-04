@@ -199,6 +199,109 @@ def export_revision_order_excel(report: ReviewReport, out_path: str, only_accept
                 cell.alignment = Alignment(horizontal="center" if c_idx in (3, 4, 5, 11) else "left", vertical="center", wrap_text=True)
         ws3.row_dimensions[idx].height = 22
 
+    # Sheet 4: 공종별_물량타당성 (if quantity_analysis is present)
+    qa = report.quantity_analysis or {}
+    trades = qa.get("trades") or []
+    if trades:
+        ws4 = wb.create_sheet("공종별_물량타당성")
+        eff_len = qa.get("user_length_m") or qa.get("detected_length_m")
+        len_note = f" (적용연장 L={eff_len:,.1f}m)" if eff_len else ""
+        headers4 = [
+            "공종", "콘크리트(㎥)", "콘크리트 비중(%)", "철근(ton)", "철근 비중(%)",
+            "거푸집(㎡)", "터파기(㎥)", "되메우기(㎥)", "잔토처리(㎥)", "강재(ton)",
+            "철근비(kg/㎥)", "거푸집비(㎡/㎥)", "m당 콘크리트(㎥/m)", "m당 철근(ton/m)", "판정 / 비고"
+        ]
+        widths4 = [16, 13, 12, 12, 11, 13, 13, 12, 12, 11, 12, 12, 13, 12, 34]
+        setup_sheet(ws4, f"공종별 주요 물량 집계 및 타당성 분석 — {report.project_name}{len_note}", 3, headers4, widths4)
+
+        for idx, t in enumerate(trades, 4):
+            c_m3 = t.get("concrete_m3") or 0
+            r_t = t.get("rebar_ton") or 0
+            per_m_c = round(c_m3 / eff_len, 2) if (eff_len and eff_len > 0 and c_m3 > 0) else ""
+            per_m_r = round(r_t / eff_len, 3) if (eff_len and eff_len > 0 and r_t > 0) else ""
+            verdict = t.get("verdict", "적정")
+            flag_msgs = " / ".join(f.get("message", "") for f in (t.get("flags") or []))
+            note_txt = f"[{verdict}] {flag_msgs}" if flag_msgs else verdict
+            vals4 = [
+                t.get("trade", ""), c_m3, t.get("concrete_share_pct", 0), r_t, t.get("rebar_share_pct", 0),
+                t.get("formwork_m2", 0), t.get("excavation_m3", 0), t.get("backfill_m3", 0), t.get("spoil_m3", 0),
+                t.get("steel_ton", 0), t.get("rebar_ratio_kg_m3") if t.get("rebar_ratio_kg_m3") is not None else "",
+                t.get("formwork_ratio_m2_m3") if t.get("formwork_ratio_m2_m3") is not None else "",
+                per_m_c, per_m_r, note_txt,
+            ]
+            for c_idx, val in enumerate(vals4, 1):
+                cell = _write_safe_cell(ws4, idx, c_idx, val)
+                cell.border = border
+                cell.font = font_bold if c_idx == 1 else font_body
+                if c_idx == 15:
+                    if verdict == "이상치 의심":
+                        cell.font, cell.fill = font_red, fill_err
+                    elif verdict == "확인 필요":
+                        cell.font, cell.fill = font_amber, fill_warn
+                    else:
+                        cell.font, cell.fill = font_ok, fill_ok
+                    cell.alignment = Alignment(horizontal="left", vertical="center", wrap_text=True)
+                elif isinstance(val, (int, float)):
+                    cell.alignment = Alignment(horizontal="right", vertical="center")
+                    cell.number_format = "#,##0.0" if c_idx in (3, 5, 11) else "#,##0.00"
+                else:
+                    cell.alignment = Alignment(horizontal="center" if c_idx > 1 else "left", vertical="center", wrap_text=True)
+            ws4.row_dimensions[idx].height = 28 if flag_msgs else 22
+
+        # Total row
+        tot_r = len(trades) + 4
+        tots = qa.get("totals") or {}
+        t_c = tots.get("concrete_m3", 0) or 0
+        t_r = tots.get("rebar_ton", 0) or 0
+        vals_tot = [
+            "전체 합계", t_c, 100.0 if t_c > 0 else 0, t_r, 100.0 if t_r > 0 else 0,
+            tots.get("formwork_m2", 0), tots.get("excavation_m3", 0), tots.get("backfill_m3", 0),
+            tots.get("spoil_m3", 0), tots.get("steel_ton", 0),
+            tots.get("rebar_ratio_kg_m3") if tots.get("rebar_ratio_kg_m3") is not None else "",
+            tots.get("formwork_ratio_m2_m3") if tots.get("formwork_ratio_m2_m3") is not None else "",
+            round(t_c / eff_len, 2) if (eff_len and eff_len > 0 and t_c > 0) else "",
+            round(t_r / eff_len, 3) if (eff_len and eff_len > 0 and t_r > 0) else "",
+            f"이상치·확인 {len(qa.get('anomalies') or [])}건",
+        ]
+        for c_idx, val in enumerate(vals_tot, 1):
+            cell = _write_safe_cell(ws4, tot_r, c_idx, val)
+            cell.border = border
+            cell.font = font_bold
+            cell.fill = fill_sub
+            if isinstance(val, (int, float)):
+                cell.alignment = Alignment(horizontal="right", vertical="center")
+                cell.number_format = "#,##0.0" if c_idx in (3, 5, 11) else "#,##0.00"
+            else:
+                cell.alignment = Alignment(horizontal="center" if c_idx > 1 else "left", vertical="center")
+        ws4.row_dimensions[tot_r].height = 24
+
+        # Append AI Senior Engineering Deep Review section if generated
+        ai_txt = (qa.get("ai_deep_review") or "").strip()
+        if ai_txt:
+            ai_hdr_r = tot_r + 2
+            ws4.merge_cells(start_row=ai_hdr_r, start_column=1, end_row=ai_hdr_r, end_column=15)
+            c_ah = _write_safe_cell(ws4, ai_hdr_r, 1, "🤖 AI 시니어 감리 심층 진단 소견")
+            c_ah.font = font_hdr
+            c_ah.fill = fill_hdr
+            c_ah.alignment = Alignment(horizontal="left", vertical="center")
+            ws4.row_dimensions[ai_hdr_r].height = 24
+
+            # Write line-by-line (or grouped paragraphs) so Excel prints & wraps cleanly without clipping at 409pt row limit
+            ai_lines = [ln for ln in ai_txt.splitlines() if ln.strip()]
+            cur_r = ai_hdr_r + 1
+            for ln in ai_lines[:80]:
+                ws4.merge_cells(start_row=cur_r, start_column=1, end_row=cur_r, end_column=15)
+                c_al = _write_safe_cell(ws4, cur_r, 1, ln)
+                is_heading = ln.lstrip().startswith(("[", "#", "1.", "2.", "3.", "4."))
+                c_al.font = font_bold if is_heading else font_body
+                c_al.fill = fill_sub if is_heading else fill_info
+                c_al.alignment = Alignment(horizontal="left", vertical="center", wrap_text=True)
+                for cc in range(1, 16):
+                    ws4.cell(cur_r, cc).border = border
+                est_lines = max(1, (len(ln) // 95) + 1)
+                ws4.row_dimensions[cur_r].height = min(140, 18 * est_lines + 6)
+                cur_r += 1
+
     wb.save(out_path)
     return out_path
 
@@ -322,6 +425,7 @@ def export_standalone_html_report(report: ReviewReport, out_path: str, only_acce
         ],
         "cad_tables": [t.to_dict() for t in report.cad_material_tables],
         "svgs": svg_map,
+        "quantity_analysis": report.quantity_analysis or {},
     }
     safe_json = json.dumps(payload, ensure_ascii=False).replace("</script>", "<\\/script>")
     title_esc = _html.escape(f"수량산출서 검토 리포트 — {report.project_name}")
@@ -351,13 +455,25 @@ def export_standalone_html_report(report: ReviewReport, out_path: str, only_acce
   .grid{{display:grid;grid-template-columns:100px 1fr;gap:8px 10px;font-size:12.5px;margin-top:10px}}
   .dt{{color:#6b7280;font-weight:600}} .fbox{{background:#f8fafc;border:1px solid #dce2ec;border-radius:6px;padding:8px;font-family:Consolas,monospace;font-size:12px}}
   .svgbox{{margin-top:12px;border:1px solid #dce2ec;border-radius:8px;padding:8px;background:#f8fafc}}
+  .htabs{{display:flex;gap:6px;padding:6px 20px 0;background:#eef2f7;border-bottom:1px solid #dce2ec}}
+  .htab{{padding:7px 14px;font-size:12.5px;font-weight:700;cursor:pointer;border:1px solid transparent;border-bottom:none;border-radius:7px 7px 0 0;color:#475569}}
+  .htab.active{{background:#fff;border-color:#dce2ec;color:#1f4e78}}
+  .qwrap{{flex:1;overflow-y:auto;background:#fff;border:1px solid #dce2ec;border-radius:8px;padding:14px 16px;display:none;flex-direction:column;gap:12px}}
+  .qanom{{border-radius:7px;padding:8px 12px;font-size:12.5px;border:1px solid #fde68a;background:#fffbeb;color:#78350f;margin-bottom:6px}}
+  .qanom.err{{border-color:#fecaca;background:#fef2f2;color:#991b1b}}
+  .qaibox{{background:#f8fafc;border:1.5px solid #c7d2fe;border-radius:8px;padding:12px 14px}}
+  .qaibody{{white-space:pre-wrap;font-size:12.8px;line-height:1.65;color:#1e293b;margin-top:6px}}
 </style></head>
 <body>
 <header><div><h1>{title_esc}</h1><div class="sub">공유용 독립 검토 리포트 (프로그램 설치 없이 브라우저에서 바로 열람 가능)</div></div>
 <div style="font-size:12px;opacity:.9">엑셀 {len(report.audited_excel_files)}개 · CAD {len(report.audited_cad_files)}개</div></header>
 <div class="kpis" id="kpis"></div>
+<div class="htabs">
+  <div class="htab active" id="htIssues" onclick="swTab('issues')">검토 이슈 목록</div>
+  <div class="htab" id="htQty" onclick="swTab('qty')">📊 공종별 물량·타당성 & AI 소견</div>
+</div>
 <div class="main">
-  <div class="left">
+  <div class="left" id="pLeft">
     <div class="fbar">
       <select id="fSev" onchange="render()"><option value="">전체 등급</option><option>확정오류</option><option>검토필요</option><option>참고알림</option></select>
       <select id="fSt" onchange="render()"><option value="">전체 상태</option><option>검토중</option><option>수정요청</option><option>반영완료</option><option>제외</option></select>
@@ -366,6 +482,7 @@ def export_standalone_html_report(report: ReviewReport, out_path: str, only_acce
     <div class="wrap"><table><thead><tr><th style="width:70px">등급</th><th style="width:68px">상태</th><th style="width:105px">유형</th><th>파일 / 위치</th><th style="width:90px">기존→적정</th></tr></thead><tbody id="tb"></tbody></table></div>
   </div>
   <div class="right" id="det"><div style="padding:40px;text-align:center;color:#6b7280">좌측 항목을 클릭하세요.</div></div>
+  <div class="qwrap" id="pQty"></div>
 </div>
 <script>
 const DATA = {safe_json};
@@ -405,7 +522,42 @@ function showDet(){{
     </div>
     ${{svg?`<div class="svgbox"><div style="font-size:12px;font-weight:700;color:#1f4e78;margin-bottom:6px">📍 CAD 도면 해당 위치 하이라이트</div>${{svg}}</div>`:''}}`;
 }}
+function swTab(t){{
+  document.getElementById('htIssues').classList.toggle('active',t==='issues');
+  document.getElementById('htQty').classList.toggle('active',t==='qty');
+  document.getElementById('pLeft').style.display=t==='issues'?'flex':'none';
+  document.getElementById('det').style.display=t==='issues'?'block':'none';
+  document.getElementById('pQty').style.display=t==='qty'?'flex':'none';
+}}
+function renderQty(){{
+  const el=document.getElementById('pQty');
+  const qa=DATA.quantity_analysis||{{}};
+  const trades=qa.trades||[];
+  if(!trades.length){{el.innerHTML='<div style="padding:30px;color:#64748b;text-align:center">공종별 물량 집계 데이터가 없습니다.</div>';return;}}
+  const fn=(v,d=1)=>(v&&Math.abs(Number(v))>1e-6)?Number(v).toLocaleString('ko-KR',{{maximumFractionDigits:d}}):'-';
+  const len=Number(qa.user_length_m||qa.detected_length_m||0)||0;
+  const tots=qa.totals||{{}};
+  const anoms=qa.anomalies||[];
+  const aiTxt=(qa.ai_deep_review||'').trim();
+  const rows=trades.map(t=>`<tr>
+    <td style="text-align:left"><b>${{esc(t.trade)}}</b></td>
+    <td style="text-align:right">${{fn(t.concrete_m3,1)}} ${{t.concrete_m3>0?'('+t.concrete_share_pct+'%)':''}}</td>
+    <td style="text-align:right">${{fn(t.rebar_ton,2)}} ${{t.rebar_ton>0?'('+t.rebar_share_pct+'%)':''}}</td>
+    <td style="text-align:right">${{fn(t.formwork_m2,1)}}</td>
+    <td style="text-align:right">${{fn(t.excavation_m3,1)}}</td>
+    <td style="text-align:right">${{fn(t.steel_ton,2)}}</td>
+    <td style="text-align:right">${{t.rebar_ratio_kg_m3??'-'}}</td>
+    <td style="text-align:right">${{t.formwork_ratio_m2_m3??'-'}}</td>
+    <td style="text-align:center"><b>${{esc(t.verdict)}}</b></td></tr>`).join('');
+  el.innerHTML=`
+    <div style="font-size:13px;color:#334155"><b>프로젝트 적용 연장:</b> ${{len>0?len.toLocaleString('ko-KR')+' m':'미입력'}} ${{qa.scale_note?'· <b>규모 메모:</b> '+esc(qa.scale_note):''}}</div>
+    ${{anoms.length?anoms.map(a=>`<div class="qanom ${{a.level==='이상치'?'err':''}}"><b>[${{esc(a.trade)}}] ${{esc(a.category)}} (${{esc(a.metric)}})</b><br/>${{esc(a.message)}}</div>`).join(''):'<div class="qanom" style="background:#f0fdf4;border-color:#bbf7d0;color:#166534"><b>✅ 공종별 물량·원단위 특이 이상치 없음</b></div>'}}
+    <table><thead><tr><th>공종</th><th style="text-align:right">콘크리트(㎥)</th><th style="text-align:right">철근(ton)</th><th style="text-align:right">거푸집(㎡)</th><th style="text-align:right">터파기(㎥)</th><th style="text-align:right">강재(ton)</th><th style="text-align:right">철근비(kg/㎥)</th><th style="text-align:right">거푸집비(㎡/㎥)</th><th style="text-align:center">판정</th></tr></thead>
+    <tbody>${{rows}}<tr style="background:#eff6ff;font-weight:700"><td>전체 합계</td><td style="text-align:right">${{fn(tots.concrete_m3,1)}}</td><td style="text-align:right">${{fn(tots.rebar_ton,2)}}</td><td style="text-align:right">${{fn(tots.formwork_m2,1)}}</td><td style="text-align:right">${{fn(tots.excavation_m3,1)}}</td><td style="text-align:right">${{fn(tots.steel_ton,2)}}</td><td style="text-align:right">${{tots.rebar_ratio_kg_m3??'-'}}</td><td style="text-align:right">${{tots.formwork_ratio_m2_m3??'-'}}</td><td style="text-align:center">-</td></tr></tbody></table>
+    ${{aiTxt?`<div class="qaibox"><b style="color:#3730a3">🤖 AI 시니어 감리 심층 진단 소견</b><div class="qaibody">${{esc(aiTxt)}}</div></div>`:''}}`;
+}}
 render();
+renderQty();
 </script></body></html>"""
 
     with open(out_path, "w", encoding="utf-8") as fp:
@@ -466,5 +618,12 @@ def merge_review_decisions(base_report: ReviewReport, incoming_dict: Dict[str, A
             tag = f"[{author}] {inc_c}" if not inc_c.startswith("[") else inc_c
             target.comment = f"{target.comment}\n{tag}".strip() if target.comment else tag
             commented += 1
+
+    # Preserve incoming quantity_analysis user_length_m / scale_note / ai_deep_review if missing locally
+    inc_qa = incoming_dict.get("quantity_analysis")
+    if isinstance(inc_qa, dict) and isinstance(base_report.quantity_analysis, dict):
+        for k in ("user_length_m", "scale_note", "ai_deep_review"):
+            if inc_qa.get(k) and not base_report.quantity_analysis.get(k):
+                base_report.quantity_analysis[k] = inc_qa[k]
 
     return updated, commented
