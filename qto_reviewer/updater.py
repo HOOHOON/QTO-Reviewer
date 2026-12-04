@@ -185,6 +185,28 @@ def _http_get_text(url: str, token: str = "", timeout: int = 4) -> str:
         return resp.read().decode("utf-8", errors="ignore").strip()
 
 
+def _check_github_release_redirect(gh_repo: str, timeout: int) -> Optional[Tuple[str, str, str]]:
+    """
+    Rate-limit-free check via https://github.com/{repo}/releases/latest redirect.
+    Works on shared office IPs even when api.github.com returns 403 rate limit!
+    Returns (version, release_url, download_url) or None.
+    """
+    req = urllib.request.Request(
+        f"https://github.com/{gh_repo}/releases/latest",
+        headers={"User-Agent": "QTO-Reviewer-Updater/2.2"},
+    )
+    with urllib.request.urlopen(req, timeout=timeout) as resp:
+        final_url = resp.geturl()
+    m = re.search(r"/releases/tag/([^/?#]+)$", final_url)
+    if not m:
+        return None
+    raw_tag = m.group(1)
+    ver = raw_tag.lstrip("vV")
+    # Standard GitHub tag source zip works for every release without needing API asset lookup
+    dl_url = f"https://github.com/{gh_repo}/archive/refs/tags/{raw_tag}.zip"
+    return ver, final_url, dl_url
+
+
 def _check_github_branch(
     gh_repo: str,
     branch_hint: str,
@@ -193,59 +215,66 @@ def _check_github_branch(
     timeout: int,
 ) -> Optional[Dict[str, Any]]:
     """
-    Fallback/complement to GitHub Releases: checks the default branch (main/master)
-    directly so simply doing `git push` with a new VERSION or commit is auto-detected!
+    Rate-limit-free check of the branch VERSION file via raw.githubusercontent.com,
+    plus optional commit SHA detection via GitHub API (gracefully ignored on 403 rate limit).
     """
     candidates = [branch_hint] if branch_hint else ["main", "master"]
     for br in candidates:
+        remote_ver = ""
         try:
-            commit_data = _http_get_json(
-                f"https://api.github.com/repos/{gh_repo}/commits/{br}",
+            raw_ver = _http_get_text(
+                f"https://raw.githubusercontent.com/{gh_repo}/{br}/VERSION",
                 token=token,
                 timeout=timeout,
             )
-            remote_sha = str(commit_data.get("sha") or "").strip()
-            commit_msg = str(((commit_data.get("commit") or {}).get("message") or "")).splitlines()[0][:120]
-            remote_ver = current
-            try:
-                raw_ver = _http_get_text(
-                    f"https://raw.githubusercontent.com/{gh_repo}/{br}/VERSION",
-                    token=token,
-                    timeout=timeout,
-                )
-                if raw_ver and len(raw_ver) < 32:
-                    remote_ver = raw_ver.lstrip("vV").strip()
-            except Exception:
-                pass
-
-            local_sha = _read_installed_commit()
-            ver_newer = is_newer_version(remote_ver, current)
-            sha_changed = bool(local_sha and remote_sha and local_sha != remote_sha)
-            if not local_sha and remote_sha and not ver_newer:
-                # Record baseline commit on first check so future git pushes are detected
-                _write_installed_commit(remote_sha)
-
-            return {
-                "latest_version": remote_ver,
-                "commit_sha": remote_sha,
-                "branch": br,
-                "release_url": f"https://github.com/{gh_repo}/commits/{br}",
-                "download_url": f"https://github.com/{gh_repo}/archive/refs/heads/{br}.zip",
-                "notes": commit_msg,
-                "update_available": ver_newer or sha_changed,
-            }
+            if raw_ver and len(raw_ver) < 32:
+                remote_ver = raw_ver.lstrip("vV").strip()
         except urllib.error.HTTPError as he:
             if he.code == 404:
                 continue
             raise
+
+        # Optional commit SHA check (never fails the update check on 403 rate limit!)
+        remote_sha = ""
+        commit_msg = ""
+        try:
+            commit_data = _http_get_json(
+                f"https://api.github.com/repos/{gh_repo}/commits/{br}",
+                token=token,
+                timeout=min(timeout, 3),
+            )
+            remote_sha = str(commit_data.get("sha") or "").strip()
+            commit_msg = str(((commit_data.get("commit") or {}).get("message") or "")).splitlines()[0][:120]
+        except Exception:
+            pass
+
+        if not remote_ver and not remote_sha:
+            continue
+
+        eff_ver = remote_ver or current
+        local_sha = _read_installed_commit()
+        ver_newer = is_newer_version(eff_ver, current)
+        sha_changed = bool(local_sha and remote_sha and local_sha != remote_sha)
+        if not local_sha and remote_sha and not ver_newer:
+            _write_installed_commit(remote_sha)
+
+        return {
+            "latest_version": eff_ver,
+            "commit_sha": remote_sha,
+            "branch": br,
+            "release_url": f"https://github.com/{gh_repo}/commits/{br}",
+            "download_url": f"https://github.com/{gh_repo}/archive/refs/heads/{br}.zip",
+            "notes": commit_msg,
+            "update_available": ver_newer or sha_changed,
+        }
     return None
 
 
 def check_for_updates(timeout: int = 4) -> Dict[str, Any]:
     """
-    Check configured GitHub repository (Releases first, then main/master branch push)
+    Check configured GitHub repository (rate-limit-free Releases redirect + main/master VERSION)
     or custom manifest_url (HTTP or local/NAS path) for a newer version.
-    Never raises; returns clean status dict even when offline.
+    Never raises; returns clean status dict even when offline or behind shared office IP.
     """
     current = get_current_version()
     cfg = load_update_config()
@@ -283,31 +312,21 @@ def check_for_updates(timeout: int = 4) -> Dict[str, Any]:
             base["update_available"] = is_newer_version(latest, current)
             return base
 
-        # 1) Try GitHub Releases API first
+        # 1) Rate-limit-free GitHub Releases redirect check
         try:
-            api_url = f"https://api.github.com/repos/{gh_repo}/releases/latest"
-            data = _http_get_json(api_url, token=token, timeout=timeout)
-            tag = str(data.get("tag_name") or "").lstrip("vV")
-            if tag and is_newer_version(tag, current):
-                dl_url = ""
-                for asset in data.get("assets") or []:
-                    aname = str(asset.get("name") or "").lower()
-                    if aname.endswith(".zip"):
-                        dl_url = asset.get("browser_download_url") or ""
-                        break
-                if not dl_url:
-                    dl_url = data.get("zipball_url") or ""
-                base["latest_version"] = tag
-                base["release_url"] = data.get("html_url") or f"https://github.com/{gh_repo}/releases"
-                base["download_url"] = dl_url
-                base["notes"] = str(data.get("body") or "")[:600]
-                base["update_available"] = True
-                return base
-        except urllib.error.HTTPError as he:
-            if he.code != 404:
-                raise
+            rel = _check_github_release_redirect(gh_repo, timeout=timeout)
+            if rel:
+                rel_ver, rel_url, rel_dl = rel
+                if is_newer_version(rel_ver, current):
+                    base["latest_version"] = rel_ver
+                    base["release_url"] = rel_url
+                    base["download_url"] = rel_dl
+                    base["update_available"] = True
+                    return base
+        except Exception:
+            pass
 
-        # 2) Also check direct Git branch upload (main / master)
+        # 2) Rate-limit-free Git branch check (raw VERSION + optional commit SHA)
         br_info = _check_github_branch(gh_repo, gh_branch, current, token, timeout)
         if br_info:
             base.update(br_info)

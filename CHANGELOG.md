@@ -1,5 +1,8 @@
 # 변경 이력 (CHANGELOG)
 
+## v2.2.1
+- **사내 공용 IP 대응 무제한 Git 자동 업데이트**: `api.github.com` 60회/시간 제한에 걸리지 않도록 GitHub Releases 리다이렉트 및 `raw.githubusercontent.com` 직접 확인 방식으로 개선
+
 ## v2.2.0
 - **초보자 3단계 시작 가이드 & `[❓ 사용법]` 도움말 창 추가**: 처음 실행해도 바로 따라 할 수 있는 화면 안내 및 FAQ 제공
 - **실행 시 최초 1회 Git 자동 업데이트 (`HOOHOON/QTO-Reviewer`)**: 설정 메뉴에서 복잡한 업데이트 설정을 제거하고, 앱 실행 시 1회 최신 버전(Release 또는 `main` 푸시)을 자동 감지·반영
