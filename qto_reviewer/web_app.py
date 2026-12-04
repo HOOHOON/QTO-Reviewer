@@ -1024,10 +1024,13 @@ HTML_PAGE = r"""<!DOCTYPE html>
         </div>
 
         <div class="form-row">
-          <label>3. 사용할 모델 (모르시면 기본값 그대로 두세요!)</label>
+          <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;margin-bottom:4px;">
+            <label style="margin:0;">3. 사용할 모델 (모르시면 '자동' 그대로 두세요!)</label>
+            <button type="button" class="btn btn-outline" id="btnFetchAiModels" style="padding:3px 9px;font-size:11.5px;" onclick="fetchLiveAiModelsUI(false)">🔄 최신 모델 불러오기</button>
+          </div>
           <select id="aiModelPreset" onchange="onAiModelPresetChange()"></select>
-          <input type="text" id="aiModelCustom" placeholder="직접 입력할 모델명 (예: gemini-2.5-flash)" style="display:none;margin-top:6px;" />
-          <div class="hint">※ 모델명을 따로 입력하지 않아도 <b>추천 기본 모델이 자동 선택</b>되어 정상 실행됩니다.</div>
+          <input type="text" id="aiModelCustom" placeholder="직접 입력할 모델명" style="display:none;margin-top:6px;" />
+          <div class="hint" id="aiModelHint">※ <b>자동</b>으로 두면 실행할 때 API 키에서 사용 가능한 <b>최신 모델을 자동 조회해 선택</b>하며, 일시 혼잡 시 다른 최신 모델로 자동 전환됩니다.</div>
         </div>
 
         <details class="adv-box" id="aiAdvancedBox" style="display:none;">
@@ -1764,7 +1767,7 @@ function renderQtyDashboard() {
     <div class="ai-deep-box" id="aiDeepBox" style="${aiText ? '' : 'display:none;'}">
       <div style="display:flex;align-items:center;justify-content:space-between;">
         <b style="color:#3730a3;font-size:13.5px;">🤖 AI 시니어 감리 심층 진단 소견</b>
-        <span style="font-size:11px;color:#64748b;">확정 집계된 공종별 물량표·오류 통계를 근거로 생성됨</span>
+        <span style="font-size:11px;color:#64748b;">${qa.ai_deep_model ? `사용 모델: ${esc(qa.ai_deep_model)} · ` : ''}확정 집계된 공종별 물량표·오류 통계를 근거로 생성됨</span>
       </div>
       <div class="ai-deep-body" id="aiDeepBody">${esc(aiText)}</div>
     </div>
@@ -1805,6 +1808,7 @@ async function runAiDeepReview() {
     const data = await res.json();
     if (!res.ok) throw new Error(data.error || 'AI 심층 진단 실패');
     REPORT.quantity_analysis.ai_deep_review = data.text;
+    if (data.model) REPORT.quantity_analysis.ai_deep_model = data.model;
     if (lenVal) REPORT.quantity_analysis.user_length_m = lenVal;
     REPORT.quantity_analysis.scale_note = scaleNote;
     renderQtyDashboard();
@@ -2592,21 +2596,25 @@ async function mergeQtoJson(inputEl) {
 
 const AI_MODEL_PRESETS = {
   gemini: [
-    { value: 'gemini-2.5-flash', label: '자동 추천 — Gemini 2.5 Flash (빠르고 정확 · 기본값)' },
-    { value: 'gemini-2.5-pro', label: 'Gemini 2.5 Pro (고정밀)' },
+    { value: '', label: '✨ 자동 추천 — 최신 사용 가능 모델 자동 선택 (권장)' },
+    { value: 'gemini-2.5-flash', label: 'Gemini 2.5 Flash' },
+    { value: 'gemini-2.5-pro', label: 'Gemini 2.5 Pro' },
     { value: '__custom__', label: '직접 모델명 입력...' },
   ],
   openai: [
-    { value: 'gpt-4o-mini', label: '자동 추천 — GPT-4o mini (빠르고 저렴 · 기본값)' },
-    { value: 'gpt-4o', label: 'GPT-4o (고정밀)' },
+    { value: '', label: '✨ 자동 추천 — 최신 사용 가능 모델 자동 선택 (권장)' },
+    { value: 'gpt-4o-mini', label: 'GPT-4o mini' },
+    { value: 'gpt-4o', label: 'GPT-4o' },
     { value: '__custom__', label: '직접 모델명 입력...' },
   ],
   ollama: [
-    { value: 'qwen2.5:7b', label: '자동 추천 — qwen2.5:7b (한국어 우수 · 기본값)' },
+    { value: '', label: '✨ 자동 추천 — 로컬 설치 모델 자동 선택 (권장)' },
+    { value: 'qwen2.5:7b', label: 'qwen2.5:7b' },
     { value: 'llama3.1:8b', label: 'llama3.1:8b' },
     { value: '__custom__', label: '직접 모델명 입력...' },
   ],
 };
+let AI_LIVE_MODELS = { gemini: null, openai: null, ollama: null };
 
 const PACK_TEMPLATES = {
   retaining: {
@@ -2641,11 +2649,21 @@ function switchSettingsTab(tab) {
 function populateAiModelDropdown(prov, currentModel) {
   const sel = document.getElementById('aiModelPreset');
   const customInput = document.getElementById('aiModelCustom');
-  const list = AI_MODEL_PRESETS[prov] || [];
+  const live = AI_LIVE_MODELS[prov];
+  let list;
+  if (live && live.length) {
+    list = [
+      { value: '', label: `✨ 자동 추천 — 최신 사용 가능 모델 자동 선택 (${live[0].id})` },
+      ...live.map(m => ({ value: m.id, label: m.label || m.id })),
+      { value: '__custom__', label: '직접 모델명 입력...' },
+    ];
+  } else {
+    list = AI_MODEL_PRESETS[prov] || [];
+  }
   sel.innerHTML = list.map(m => `<option value="${esc(m.value)}">${esc(m.label)}</option>`).join('');
 
   if (!currentModel) {
-    sel.selectedIndex = 0;
+    sel.value = '';
     customInput.style.display = 'none';
     customInput.value = '';
     return;
@@ -2659,6 +2677,40 @@ function populateAiModelDropdown(prov, currentModel) {
     sel.value = '__custom__';
     customInput.style.display = 'block';
     customInput.value = currentModel;
+  }
+}
+
+async function fetchLiveAiModelsUI(silent = false) {
+  const payload = collectAiForm();
+  if (payload.provider === 'disabled') return;
+  const btn = document.getElementById('btnFetchAiModels');
+  const hint = document.getElementById('aiModelHint');
+  if (btn && !silent) { btn.disabled = true; btn.textContent = '🔄 불러오는 중...'; }
+  try {
+    const res = await apiFetch('/api/ai_models', {
+      method: 'POST', headers: {'Content-Type': 'application/json'},
+      body: JSON.stringify(payload),
+    });
+    const data = await res.json();
+    if (!res.ok) {
+      if (!silent) showAiResult(false, data.error || '모델 목록 조회 실패');
+      return;
+    }
+    const models = data.models || [];
+    if (models.length) {
+      AI_LIVE_MODELS[payload.provider] = models;
+      populateAiModelDropdown(payload.provider, payload.model || '');
+      if (hint) {
+        hint.innerHTML = `✅ 현재 API 키로 사용 가능한 <b>최신 모델 ${models.length}개</b>를 불러왔습니다. (최상단 추천: <b>${esc(models[0].id)}</b>)`;
+      }
+      if (!silent) showAiResult(true, `사용 가능한 최신 모델 ${models.length}개를 불러왔습니다. (최신 추천: ${models[0].id})`);
+    } else if (!silent) {
+      showAiResult(false, '사용 가능한 모델 목록을 불러오지 못했습니다. API Key 또는 서버 주소를 확인해 주세요.');
+    }
+  } catch (e) {
+    if (!silent) showAiResult(false, e.message);
+  } finally {
+    if (btn && !silent) { btn.disabled = false; btn.textContent = '🔄 최신 모델 불러오기'; }
   }
 }
 
@@ -2748,7 +2800,8 @@ async function openSettings(defaultTab = 'ai') {
   document.getElementById('aiOllamaUrl').value = (prov === 'ollama') ? (s.base_url || 'http://127.0.0.1:11434') : 'http://127.0.0.1:11434';
   onAiProviderChange(false);
   if (prov !== 'disabled') {
-    populateAiModelDropdown(prov, s.effective_model || s.model || '');
+    populateAiModelDropdown(prov, s.model || '');
+    if (s.configured) fetchLiveAiModelsUI(true);
   }
   document.getElementById('aiTestResult').style.display = 'none';
 
@@ -2769,6 +2822,10 @@ async function testAiConnectionUI() {
   });
   const data = await res.json();
   if (!res.ok) return showAiResult(false, data.error || '연결 실패');
+  if (data.models && data.models.length) {
+    AI_LIVE_MODELS[payload.provider] = data.models;
+    populateAiModelDropdown(payload.provider, payload.model || '');
+  }
   showAiResult(true, data.message || '연결 성공!');
 }
 
@@ -2784,7 +2841,8 @@ async function saveAiSettingsUI() {
   if (payload.provider === 'disabled') {
     showAiResult(true, 'AI 사용 안 함(오프라인 모드)으로 저장되었습니다.');
   } else {
-    showAiResult(true, `AI 설정 저장 완료! (사용 모델: ${data.effective_model || payload.model})`);
+    const modelDisp = payload.model ? payload.model : `자동 최신 선택 (기본: ${data.effective_model})`;
+    showAiResult(true, `AI 설정 저장 완료! (사용 모델: ${modelDisp})`);
   }
 }
 
@@ -3484,7 +3542,8 @@ class WorkbenchHandler(BaseHTTPRequestHandler):
                 "주요확정오류샘플": sample_top,
             }
             try:
-                text = AIClient().deep_engineering_review(
+                client = AIClient()
+                text = client.deep_engineering_review(
                     project_name=rep.project_name,
                     quantity_analysis=qa,
                     issue_summary=issue_summary,
@@ -3492,6 +3551,8 @@ class WorkbenchHandler(BaseHTTPRequestHandler):
                     scale_note=scale_note,
                 )
                 qa["ai_deep_review"] = text
+                if client.last_used_model:
+                    qa["ai_deep_model"] = client.last_used_model
                 if user_len:
                     qa["user_length_m"] = user_len
                 if scale_note:
@@ -3500,12 +3561,26 @@ class WorkbenchHandler(BaseHTTPRequestHandler):
                 run_id = rep.stats.get("run_id") if isinstance(rep.stats, dict) else None
                 if run_id:
                     update_report_sqlite(run_id, rep, DB_PATH)
-                self._send_json({"ok": True, "text": text})
+                self._send_json({"ok": True, "text": text, "model": client.last_used_model})
             except Exception as exc:
                 self._send_json({"error": str(exc)}, 400)
 
         elif parsed.path == "/api/ai_settings":
             self._send_json(mask_ai_settings(save_ai_settings(body)))
+
+        elif parsed.path == "/api/ai_models":
+            saved = load_ai_settings()
+            cfg = dict(saved)
+            for k in ("provider", "api_key", "model", "base_url"):
+                if k in body:
+                    if k == "api_key" and str(body[k]).startswith("****"):
+                        continue
+                    cfg[k] = str(body[k]).strip()
+            try:
+                models = AIClient(cfg).list_available_models(timeout=12, force_refresh=True)
+                self._send_json({"ok": True, "models": models})
+            except Exception as exc:
+                self._send_json({"ok": False, "error": str(exc)}, 400)
 
         elif parsed.path == "/api/ai_test":
             saved = load_ai_settings()
@@ -3515,7 +3590,6 @@ class WorkbenchHandler(BaseHTTPRequestHandler):
                     if k == "api_key" and str(body[k]).startswith("****"):
                         continue
                     cfg[k] = str(body[k]).strip()
-            cfg["model"] = resolve_model(cfg.get("provider", "disabled"), cfg.get("model", ""))
             try:
                 res = AIClient(cfg).test_connection(timeout=15)
                 self._send_json(res)

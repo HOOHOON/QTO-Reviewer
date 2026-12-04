@@ -263,7 +263,7 @@ class TestUniversalParsers(unittest.TestCase):
     def test_ai_client_retries_and_falls_back_on_503(self):
         import urllib.error
         from unittest.mock import patch
-        from qto_reviewer.ai_client import AIClient
+        from qto_reviewer.ai_client import AIClient, _score_gemini_model
 
         called_models = []
 
@@ -271,13 +271,23 @@ class TestUniversalParsers(unittest.TestCase):
             called_models.append(model)
             if model == "gemini-2.5-flash":
                 raise urllib.error.HTTPError("https://example.com", 503, "Service Unavailable", {}, None)
-            return "정상 응답(대체 모델)"
+            return "정상 응답(실시간 최신 모델)"
 
+        live_mock = [
+            {"id": "gemini-3.0-flash", "label": "Gemini 3.0 Flash"},
+            {"id": "gemini-2.5-flash", "label": "Gemini 2.5 Flash"},
+        ]
         client = AIClient({"provider": "gemini", "api_key": "dummy-key", "model": "gemini-2.5-flash"})
-        with patch.object(AIClient, "_call_once", fake_call), patch("qto_reviewer.ai_client.time.sleep", return_value=None):
+        with patch.object(AIClient, "_call_once", fake_call), \
+             patch.object(AIClient, "list_available_models", return_value=live_mock), \
+             patch("qto_reviewer.ai_client.time.sleep", return_value=None):
             out = client.generate_text("sys", "usr")
-        self.assertEqual(out, "정상 응답(대체 모델)")
-        self.assertEqual(called_models, ["gemini-2.5-flash", "gemini-2.5-flash", "gemini-2.5-flash-lite"])
+        self.assertEqual(out, "정상 응답(실시간 최신 모델)")
+        self.assertEqual(client.last_used_model, "gemini-3.0-flash")
+        self.assertEqual(called_models, ["gemini-2.5-flash", "gemini-2.5-flash", "gemini-3.0-flash"])
+        # Verify newest version ranks first
+        self.assertGreater(_score_gemini_model("gemini-3.0-flash"), _score_gemini_model("gemini-2.5-flash"))
+        self.assertGreater(_score_gemini_model("gemini-2.5-flash"), _score_gemini_model("gemini-2.5-flash-preview"))
 
 
 if __name__ == "__main__":

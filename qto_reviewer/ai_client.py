@@ -6,10 +6,11 @@ for unstructured text polishing, CAD-to-Excel mapping proposals, and PDF rule dr
 """
 import json
 import os
+import re
 import time
 import urllib.error
 import urllib.request
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Tuple
 
 DEFAULT_SETTINGS_PATH = os.path.join(
     os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
@@ -23,13 +24,44 @@ PROVIDER_DEFAULT_MODELS: Dict[str, str] = {
     "ollama": "qwen2.5:7b",
 }
 
-GEMINI_FALLBACK_MODELS: List[str] = [
-    "gemini-2.5-flash",
-    "gemini-2.5-flash-lite",
-    "gemini-2.0-flash",
-]
-
 TRANSIENT_HTTP_CODES = {429, 500, 502, 503, 504}
+
+# In-memory cache of live fetched models per (provider, key_tail, base_url): (timestamp, models_list)
+_LIVE_MODELS_CACHE: Dict[Tuple[str, str, str], Tuple[float, List[Dict[str, str]]]] = {}
+_LIVE_MODELS_TTL_SEC = 600.0
+
+
+def _score_gemini_model(mid: str) -> Tuple[int, float, int, int, str]:
+    """Rank Gemini models: newest major.minor version first, stable flash/pro preferred over preview/exp."""
+    low = mid.lower()
+    # Extract version like 3.0, 2.5, 2.0, 1.5
+    m_ver = re.search(r"gemini-(\d+(?:\.\d+)?)", low)
+    ver = float(m_ver.group(1)) if m_ver else 0.0
+    is_gemini = 1 if low.startswith("gemini-") else 0
+    is_stable = 0 if any(k in low for k in ("exp", "preview", "alpha", "beta", "latest")) else 1
+    # Prefer flash > flash-lite > pro (fast & reliable for QTO analysis, with pro right after)
+    if "flash-lite" in low:
+        tier = 2
+    elif "flash" in low:
+        tier = 3
+    elif "pro" in low:
+        tier = 1
+    else:
+        tier = 0
+    return (is_gemini, ver, is_stable, tier, low)
+
+
+def _score_openai_model(mid: str) -> Tuple[int, float, int, str]:
+    low = mid.lower()
+    m_ver = re.search(r"gpt-(\d+(?:\.\d+)?)", low)
+    if m_ver:
+        ver = float(m_ver.group(1))
+        tier = 3 if "mini" in low else 2
+        return (2, ver, tier, low)
+    m_o = re.search(r"\bo(\d+)", low)
+    if m_o:
+        return (1, float(m_o.group(1)), 2 if "mini" in low else 1, low)
+    return (0, 0.0, 0, low)
 
 DEFAULT_SETTINGS: Dict[str, Any] = {
     "provider": "disabled",  # "disabled" | "gemini" | "openai" | "ollama"
@@ -95,7 +127,10 @@ def save_ai_settings(settings: Dict[str, Any], path: str = DEFAULT_SETTINGS_PATH
             merged[k] = str(settings[k]).strip()
     prov = (merged.get("provider") or "disabled").lower()
     if prov != "disabled":
-        merged["model"] = resolve_model(prov, merged.get("model", ""))
+        # Preserve blank model = "자동 최신 모델 선택"; only guard stale cross-provider model names
+        cur_m = (merged.get("model") or "").strip()
+        if cur_m:
+            merged["model"] = resolve_model(prov, cur_m)
     with open(path, "w", encoding="utf-8") as fp:
         json.dump(merged, fp, ensure_ascii=False, indent=2)
     return merged
@@ -129,6 +164,105 @@ class AIClient:
 
     def __init__(self, settings: Optional[Dict[str, Any]] = None):
         self.settings = settings or load_ai_settings()
+        self.last_used_model: str = ""
+
+    def list_available_models(self, timeout: int = 12, force_refresh: bool = False) -> List[Dict[str, str]]:
+        """
+        Query provider's live /models endpoint to fetch currently usable models for this API key.
+        Returns sorted list of {'id': str, 'label': str} with newest recommended models first.
+        """
+        prov = (self.settings.get("provider") or "disabled").lower()
+        api_key = (self.settings.get("api_key") or "").strip()
+        base_url = (self.settings.get("base_url") or "").strip().rstrip("/")
+        if prov == "disabled":
+            return []
+
+        cache_key = (prov, api_key[-8:] if api_key else "", base_url)
+        now = time.time()
+        if not force_refresh and cache_key in _LIVE_MODELS_CACHE:
+            ts, cached = _LIVE_MODELS_CACHE[cache_key]
+            if now - ts < _LIVE_MODELS_TTL_SEC and cached:
+                return list(cached)
+
+        out: List[Dict[str, str]] = []
+        try:
+            if prov == "gemini":
+                if not api_key:
+                    return []
+                url = (
+                    f"{base_url or 'https://generativelanguage.googleapis.com'}"
+                    f"/v1beta/models?key={api_key}&pageSize=100"
+                )
+                req = urllib.request.Request(url, method="GET")
+                with urllib.request.urlopen(req, timeout=timeout) as resp:
+                    data = json.loads(resp.read().decode("utf-8"))
+                skip_kw = (
+                    "embedding", "aqa", "imagen", "veo", "tts", "audio", "robotics",
+                    "computer-use", "vision", "learnlm", "deep-research", "001", "002",
+                )
+                raw_items = []
+                for m in data.get("models", []):
+                    methods = m.get("supportedGenerationMethods") or []
+                    if "generateContent" not in methods:
+                        continue
+                    mid = str(m.get("name", "")).replace("models/", "").strip()
+                    low = mid.lower()
+                    if not mid or not low.startswith("gemini-"):
+                        continue
+                    if any(sk in low for sk in skip_kw):
+                        continue
+                    disp = str(m.get("displayName") or mid).strip()
+                    raw_items.append((mid, disp))
+                raw_items.sort(key=lambda x: _score_gemini_model(x[0]), reverse=True)
+                seen = set()
+                for mid, disp in raw_items:
+                    if mid in seen:
+                        continue
+                    seen.add(mid)
+                    lbl = f"{disp} ({mid})" if disp.lower() != mid.lower() else mid
+                    out.append({"id": mid, "label": lbl})
+
+            elif prov == "openai":
+                if not api_key and not base_url:
+                    return []
+                url = f"{base_url or 'https://api.openai.com/v1'}/models"
+                headers = {}
+                if api_key:
+                    headers["Authorization"] = f"Bearer {api_key}"
+                req = urllib.request.Request(url, headers=headers, method="GET")
+                with urllib.request.urlopen(req, timeout=timeout) as resp:
+                    data = json.loads(resp.read().decode("utf-8"))
+                skip_kw = (
+                    "audio", "realtime", "transcribe", "tts", "whisper", "dall-e",
+                    "embedding", "moderation", "search", "image", "instruct", "babbage", "davinci",
+                )
+                raw_ids = []
+                for m in data.get("data", []):
+                    mid = str(m.get("id", "")).strip()
+                    low = mid.lower()
+                    if not mid or any(sk in low for sk in skip_kw):
+                        continue
+                    if low.startswith(("gpt-", "o1", "o3", "o4", "chatgpt-")) or base_url:
+                        raw_ids.append(mid)
+                raw_ids.sort(key=_score_openai_model, reverse=True)
+                for mid in raw_ids[:20]:
+                    out.append({"id": mid, "label": mid})
+
+            elif prov == "ollama":
+                url = f"{base_url or 'http://127.0.0.1:11434'}/api/tags"
+                req = urllib.request.Request(url, method="GET")
+                with urllib.request.urlopen(req, timeout=timeout) as resp:
+                    data = json.loads(resp.read().decode("utf-8"))
+                for m in data.get("models", []):
+                    mid = str(m.get("name", "")).strip()
+                    if mid:
+                        out.append({"id": mid, "label": mid})
+        except Exception:
+            return []
+
+        if out:
+            _LIVE_MODELS_CACHE[cache_key] = (now, list(out))
+        return out[:20]
 
     def _call_once(self, prov: str, model: str, api_key: str, base_url: str, system_prompt: str, user_prompt: str, timeout: int) -> str:
         if prov == "gemini":
@@ -204,38 +338,53 @@ class AIClient:
                 "현재 AI 보조가 꺼져 있습니다. (AI 없이도 수량 검토는 100% 작동합니다. AI 심층 진단·문구 다듬기를 쓰려면 상단 [⚙️ 설정]에서 AI를 켜주세요.)"
             )
 
-        primary_model = resolve_model(prov, self.settings.get("model", ""))
+        configured_model = (self.settings.get("model") or "").strip()
         api_key = (self.settings.get("api_key") or "").strip()
         base_url = (self.settings.get("base_url") or "").strip().rstrip("/")
 
-        # Build candidate model list: Gemini gets automatic fallback models on transient 503/404 overload
+        # Resolve primary model: if blank ("자동 최신 선택"), fetch live newest available model first!
+        live_models_fetched: Optional[List[Dict[str, str]]] = None
+        if not configured_model:
+            live_models_fetched = self.list_available_models(timeout=10)
+            primary_model = live_models_fetched[0]["id"] if live_models_fetched else resolve_model(prov, "")
+        else:
+            primary_model = resolve_model(prov, configured_model)
+
         models_to_try: List[str] = [primary_model]
-        if prov == "gemini":
-            for fb in GEMINI_FALLBACK_MODELS:
-                if fb not in models_to_try:
-                    models_to_try.append(fb)
+        tried_live_discovery = live_models_fetched is not None
+        if live_models_fetched:
+            for item in live_models_fetched:
+                if item["id"] not in models_to_try and len(models_to_try) < 4:
+                    models_to_try.append(item["id"])
 
         last_http_err: Optional[urllib.error.HTTPError] = None
         last_model = primary_model
+        idx = 0
 
-        for m_idx, cur_model in enumerate(models_to_try):
+        while idx < len(models_to_try):
+            cur_model = models_to_try[idx]
             last_model = cur_model
-            # Retry primary model twice on transient 5xx/503; fallback models once each
-            max_tries = 2 if m_idx == 0 else 1
+            max_tries = 2 if idx == 0 else 1
             for attempt in range(max_tries):
                 try:
-                    return self._call_once(prov, cur_model, api_key, base_url, system_prompt, user_prompt, timeout)
+                    res_text = self._call_once(prov, cur_model, api_key, base_url, system_prompt, user_prompt, timeout)
+                    self.last_used_model = cur_model
+                    return res_text
                 except urllib.error.HTTPError as he:
                     last_http_err = he
                     if he.code in (401, 403):
                         raise RuntimeError("API Key가 올바르지 않거나 권한이 없습니다. 키를 다시 확인해 주세요.") from he
-                    if he.code in TRANSIENT_HTTP_CODES:
-                        if attempt + 1 < max_tries:
+                    if he.code in TRANSIENT_HTTP_CODES or he.code == 404:
+                        if he.code in TRANSIENT_HTTP_CODES and attempt + 1 < max_tries:
                             time.sleep(1.5 * (attempt + 1))
                             continue
-                        # Move to next fallback model (if any) on 503/429/5xx
-                        break
-                    if he.code == 404 and m_idx + 1 < len(models_to_try):
+                        # Dynamically fetch live usable models when primary hits 404 (deprecated) or 503 (overloaded)
+                        if not tried_live_discovery:
+                            tried_live_discovery = True
+                            live_list = self.list_available_models(timeout=10, force_refresh=True)
+                            for item in live_list:
+                                if item["id"] not in models_to_try and len(models_to_try) < 4:
+                                    models_to_try.append(item["id"])
                         break
                     raise RuntimeError(f"AI 서버 응답 오류 (HTTP {he.code})") from he
                 except urllib.error.URLError as ue:
@@ -246,9 +395,16 @@ class AIClient:
                     if attempt + 1 < max_tries:
                         time.sleep(1.0)
                         continue
-                    if m_idx + 1 < len(models_to_try):
+                    if not tried_live_discovery:
+                        tried_live_discovery = True
+                        live_list = self.list_available_models(timeout=10, force_refresh=True)
+                        for item in live_list:
+                            if item["id"] not in models_to_try and len(models_to_try) < 4:
+                                models_to_try.append(item["id"])
+                    if idx + 1 < len(models_to_try):
                         break
                     raise RuntimeError("AI 서버 응답 시간이 초과되었습니다. 잠시 후 다시 시도해 주세요.") from te
+            idx += 1
 
         if last_http_err is not None:
             code = last_http_err.code
@@ -272,18 +428,20 @@ class AIClient:
                 "model": "",
                 "message": "AI 사용 안 함 모드입니다. 별도 설정 없이 모든 엑셀·CAD 수량 검토가 100% 정상 작동합니다.",
             }
-        model = resolve_model(prov, self.settings.get("model", ""))
+        live_models = self.list_available_models(timeout=10, force_refresh=True)
         reply = self.generate_text(
             "짧게 답하세요.",
             "연결 테스트입니다. '연결 성공'이라고만 답하세요.",
             timeout=timeout,
         )
+        used = self.last_used_model or resolve_model(prov, self.settings.get("model", ""))
         return {
             "ok": True,
             "provider": prov,
-            "model": model,
+            "model": used,
+            "models": live_models,
             "reply": reply[:60],
-            "message": f"AI 연결 성공! ({prov.upper()} · 사용 모델: {model})",
+            "message": f"AI 연결 성공! ({prov.upper()} · 사용 모델: {used} · 사용 가능 모델 {len(live_models)}개 확인)",
         }
 
     def polish_revision_instruction(self, issue: Dict[str, Any]) -> str:
