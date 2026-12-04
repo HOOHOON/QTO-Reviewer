@@ -958,7 +958,11 @@ HTML_PAGE = r"""<!DOCTYPE html>
     <h3 style="font-size:13.5px;margin-top:12px;">💡 자주 묻는 질문</h3>
     <div class="faq-item">
       <b>Q. 설정에서 AI나 체크 규칙을 입력하지 않으면 실행이 안 되나요?</b>
-      아니요! <b>전혀 설정하지 않아도 100% 정상 작동</b>합니다. KS 철근·형강 단위중량, 전력구·교량 기본 기준, 엑셀 수식·CAD 교차검토가 모두 기본 내장되어 있습니다.
+      아니요! <b>전혀 설정하지 않아도 100% 정상 작동</b>합니다. 엑셀 수식·심층 누락 오류 4종(SUM 누락·수식 열 덮어쓰기·미참조 시트·단위 혼용), 공종별 물량·원단위·총괄표 대조, CAD 도면 주기·KS 검산이 모두 오프라인으로 기본 내장되어 있습니다.
+    </div>
+    <div class="faq-item">
+      <b>Q. AI를 켜면 추가로 무엇을 더 검토할 수 있나요?</b>
+      기본 검토(정밀 계산·오류 탐지)는 파이썬 엔진이 처리하고, AI를 켜면 <b>① 공종별 물량·연장·규모 타당성 종합 진단</b>, <b>② 공종별 세부 품목(BOM) 기반 누락 부대·연계 공종 및 품셈 규격 점검</b>, <b>③ CAD 도면 주기(강도·강종·강재·일반사항) ↔ 산출서 정합성 교차 진단</b>, <b>④ 검출 오류 우선 조치 TOP 3 & 설계사 질의 포인트 작성</b>(수정지시서 엑셀·공유 HTML 함께 저장), <b>⑤ 이슈별 공문체 문구 다듬기</b>를 추가로 활용할 수 있습니다.
     </div>
     <div class="faq-item">
       <b>Q. 원본 엑셀이나 CAD 도면 파일이 바뀔 위험은 없나요?</b>
@@ -984,16 +988,20 @@ HTML_PAGE = r"""<!DOCTYPE html>
     </div>
 
     <div class="modal-tabs">
-      <button class="modal-tab active" id="stabAi" onclick="switchSettingsTab('ai')">🤖 AI 문구 다듬기 (선택)</button>
+      <button class="modal-tab active" id="stabAi" onclick="switchSettingsTab('ai')">🤖 AI 심층 진단·문구 다듬기 (선택)</button>
       <button class="modal-tab" id="stabRules" onclick="switchSettingsTab('rules')">📋 우리 팀 맞춤 체크 규칙 (선택)</button>
     </div>
 
     <!-- Tab 1: Friendly AI Settings -->
     <div id="settingsPaneAi">
       <div class="info-box ok">
-        <b>💡 AI는 완전히 선택 기능입니다!</b><br/>
-        <b>'사용 안 함'</b> 그대로 두어도 모든 엑셀·CAD 수량 검토가 100% 정상 작동합니다.<br/>
-        AI를 켜면 상세 화면의 <b>[✨ AI 문구 다듬기]</b> 버튼으로 수정지시 문구를 더 매끄럽게 다듬어 줍니다.
+        <b>💡 AI는 완전히 선택 기능입니다!</b> (끄고 써도 엑셀·CAD·공종별 물량·심층 오류 검토가 100% 오프라인 작동)<br/>
+        <b>AI를 켜면 아래 5가지를 추가로 검토·작성할 수 있습니다:</b><br/>
+        • <b>① 공종별 물량·연장·규모 타당성</b> 종합 감리 소견<br/>
+        • <b>② 공종별 세부 품목(BOM)</b> 기반 <b>누락 부대·연계 공종 및 품셈 규격</b> 점검<br/>
+        • <b>③ CAD 도면 주기</b>(설계강도·철근강종·강재·일반사항) ↔ 수량산출서 정합성 교차 진단<br/>
+        • <b>④ 검출 오류 우선 조치 TOP 3 & 설계사 질의 포인트</b> 정리 <i>(엑셀·HTML 리포트 함께 저장)</i><br/>
+        • <b>⑤ 이슈별 [✨ AI 문구 다듬기]</b> (수정지시 문구 공문체 정리)
       </div>
 
       <div class="form-row">
@@ -1775,12 +1783,18 @@ function renderQtyDashboard() {
       </div>` : ''}
     </div>` : ''}
 
-    <div class="ai-deep-box" id="aiDeepBox" style="${aiText ? '' : 'display:none;'}">
-      <div style="display:flex;align-items:center;justify-content:space-between;">
+    <div class="ai-deep-box" id="aiDeepBox">
+      <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap;">
         <b style="color:#3730a3;font-size:13.5px;">🤖 AI 시니어 감리 심층 진단 소견</b>
-        <span style="font-size:11px;color:#64748b;">${qa.ai_deep_model ? `사용 모델: ${esc(qa.ai_deep_model)} · ` : ''}확정 집계된 공종별 물량표·오류 통계를 근거로 생성됨</span>
+        <span style="font-size:11px;color:#64748b;">${aiText ? `${qa.ai_deep_model ? `사용 모델: ${esc(qa.ai_deep_model)} · ` : ''}공종별 세부 품목(BOM)·CAD 도면 주기·오류 통계를 근거로 생성됨 (엑셀·HTML 함께 저장)` : '선택 기능 · 상단 [⚙️ 설정]에서 AI 연결 시 실행 가능'}</span>
       </div>
-      <div class="ai-deep-body" id="aiDeepBody">${esc(aiText)}</div>
+      ${aiText
+        ? `<div class="ai-deep-body" id="aiDeepBody">${esc(aiText)}</div>`
+        : `<div class="ai-deep-body" id="aiDeepBody" style="color:#475569;font-size:12px;">위 <b>[🤖 AI 시니어 감리 심층 진단]</b> 버튼을 누르면 기본 검토 결과에 더해 아래 4가지를 추가 검토해 줍니다.<br/>
+• <b>[1] 공종별 물량·규모 타당성</b>: 입력한 연장·규모 대비 공종별 콘크리트·철근·거푸집·토공 비중 및 이상치 진단<br/>
+• <b>[2] 세부 품목(BOM) 누락·품셈 점검</b>: 각 공종 실제 품목 리스트를 보고 빠진 연계·부대 품목과 품셈 규격 적정성 지적<br/>
+• <b>[3] CAD 도면 주기 ↔ 산출서 교차 점검</b>: 도면에서 추출한 설계강도(fck)·철근강종(SD)·강재·일반사항과 산출서 불일치 확인<br/>
+• <b>[4] 우선 조치 TOP 3 & 설계사 질의 포인트</b>: 검토 결과는 자동저장 및 <b>수정지시서(.xlsx)·공유 리포트(.html)</b>에 함께 포함됨</div>`}
     </div>
   `;
 }
