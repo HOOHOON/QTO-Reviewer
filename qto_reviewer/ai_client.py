@@ -6,9 +6,10 @@ for unstructured text polishing, CAD-to-Excel mapping proposals, and PDF rule dr
 """
 import json
 import os
+import time
 import urllib.error
 import urllib.request
-from typing import Any, Dict, Optional
+from typing import Any, Dict, List, Optional
 
 DEFAULT_SETTINGS_PATH = os.path.join(
     os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
@@ -21,6 +22,14 @@ PROVIDER_DEFAULT_MODELS: Dict[str, str] = {
     "openai": "gpt-4o-mini",
     "ollama": "qwen2.5:7b",
 }
+
+GEMINI_FALLBACK_MODELS: List[str] = [
+    "gemini-2.5-flash",
+    "gemini-2.5-flash-lite",
+    "gemini-2.0-flash",
+]
+
+TRANSIENT_HTTP_CODES = {429, 500, 502, 503, 504}
 
 DEFAULT_SETTINGS: Dict[str, Any] = {
     "provider": "disabled",  # "disabled" | "gemini" | "openai" | "ollama"
@@ -121,95 +130,138 @@ class AIClient:
     def __init__(self, settings: Optional[Dict[str, Any]] = None):
         self.settings = settings or load_ai_settings()
 
-    def generate_text(self, system_prompt: str, user_prompt: str, timeout: int = 30) -> str:
+    def _call_once(self, prov: str, model: str, api_key: str, base_url: str, system_prompt: str, user_prompt: str, timeout: int) -> str:
+        if prov == "gemini":
+            if not api_key:
+                raise RuntimeError("Google Gemini API Key가 비어 있습니다. 설정에서 API Key를 입력해 주세요.")
+            url = (
+                f"{base_url or 'https://generativelanguage.googleapis.com'}"
+                f"/v1beta/models/{model}:generateContent?key={api_key}"
+            )
+            payload = {
+                "system_instruction": {"parts": [{"text": system_prompt}]},
+                "contents": [{"role": "user", "parts": [{"text": user_prompt}]}],
+                "generationConfig": {"temperature": 0.2, "maxOutputTokens": 2048},
+            }
+            req = urllib.request.Request(
+                url,
+                data=json.dumps(payload).encode("utf-8"),
+                headers={"Content-Type": "application/json"},
+                method="POST",
+            )
+            with urllib.request.urlopen(req, timeout=timeout) as resp:
+                data = json.loads(resp.read().decode("utf-8"))
+            cands = data.get("candidates") or []
+            if not cands:
+                raise RuntimeError("Gemini 응답이 비어 있습니다.")
+            return "".join(p.get("text", "") for p in cands[0].get("content", {}).get("parts", [])).strip()
+
+        if prov == "openai":
+            if not api_key and not base_url:
+                raise RuntimeError("OpenAI API Key가 비어 있습니다. 설정에서 API Key를 입력해 주세요.")
+            url = f"{base_url or 'https://api.openai.com/v1'}/chat/completions"
+            payload = {
+                "model": model,
+                "temperature": 0.2,
+                "messages": [
+                    {"role": "system", "content": system_prompt},
+                    {"role": "user", "content": user_prompt},
+                ],
+            }
+            headers = {"Content-Type": "application/json"}
+            if api_key:
+                headers["Authorization"] = f"Bearer {api_key}"
+            req = urllib.request.Request(
+                url, data=json.dumps(payload).encode("utf-8"), headers=headers, method="POST"
+            )
+            with urllib.request.urlopen(req, timeout=timeout) as resp:
+                data = json.loads(resp.read().decode("utf-8"))
+            return data["choices"][0]["message"]["content"].strip()
+
+        if prov == "ollama":
+            url = f"{base_url or 'http://127.0.0.1:11434'}/api/generate"
+            payload = {
+                "model": model,
+                "prompt": f"{system_prompt}\n\n{user_prompt}",
+                "stream": False,
+            }
+            req = urllib.request.Request(
+                url,
+                data=json.dumps(payload).encode("utf-8"),
+                headers={"Content-Type": "application/json"},
+                method="POST",
+            )
+            with urllib.request.urlopen(req, timeout=timeout) as resp:
+                data = json.loads(resp.read().decode("utf-8"))
+            return str(data.get("response", "")).strip()
+
+        raise RuntimeError(f"지원하지 않는 AI 제공자입니다: {prov}")
+
+    def generate_text(self, system_prompt: str, user_prompt: str, timeout: int = 35) -> str:
         prov = (self.settings.get("provider") or "disabled").lower()
         if prov == "disabled":
             raise RuntimeError(
-                "현재 AI 보조가 꺼져 있습니다. (AI 없이도 수량 검토는 100% 작동합니다. 문구 다듬기 기능을 쓰려면 상단 [⚙️ 설정]에서 AI를 켜주세요.)"
+                "현재 AI 보조가 꺼져 있습니다. (AI 없이도 수량 검토는 100% 작동합니다. AI 심층 진단·문구 다듬기를 쓰려면 상단 [⚙️ 설정]에서 AI를 켜주세요.)"
             )
 
-        model = resolve_model(prov, self.settings.get("model", ""))
+        primary_model = resolve_model(prov, self.settings.get("model", ""))
         api_key = (self.settings.get("api_key") or "").strip()
         base_url = (self.settings.get("base_url") or "").strip().rstrip("/")
 
-        try:
-            if prov == "gemini":
-                if not api_key:
-                    raise RuntimeError("Google Gemini API Key가 비어 있습니다. 설정에서 API Key를 입력해 주세요.")
-                url = (
-                    f"{base_url or 'https://generativelanguage.googleapis.com'}"
-                    f"/v1beta/models/{model}:generateContent?key={api_key}"
-                )
-                payload = {
-                    "system_instruction": {"parts": [{"text": system_prompt}]},
-                    "contents": [{"role": "user", "parts": [{"text": user_prompt}]}],
-                    "generationConfig": {"temperature": 0.2},
-                }
-                req = urllib.request.Request(
-                    url,
-                    data=json.dumps(payload).encode("utf-8"),
-                    headers={"Content-Type": "application/json"},
-                    method="POST",
-                )
-                with urllib.request.urlopen(req, timeout=timeout) as resp:
-                    data = json.loads(resp.read().decode("utf-8"))
-                cands = data.get("candidates") or []
-                if not cands:
-                    raise RuntimeError("Gemini 응답이 비어 있습니다.")
-                return "".join(p.get("text", "") for p in cands[0].get("content", {}).get("parts", [])).strip()
+        # Build candidate model list: Gemini gets automatic fallback models on transient 503/404 overload
+        models_to_try: List[str] = [primary_model]
+        if prov == "gemini":
+            for fb in GEMINI_FALLBACK_MODELS:
+                if fb not in models_to_try:
+                    models_to_try.append(fb)
 
-            if prov == "openai":
-                if not api_key and not base_url:
-                    raise RuntimeError("OpenAI API Key가 비어 있습니다. 설정에서 API Key를 입력해 주세요.")
-                url = f"{base_url or 'https://api.openai.com/v1'}/chat/completions"
-                payload = {
-                    "model": model,
-                    "temperature": 0.2,
-                    "messages": [
-                        {"role": "system", "content": system_prompt},
-                        {"role": "user", "content": user_prompt},
-                    ],
-                }
-                headers = {"Content-Type": "application/json"}
-                if api_key:
-                    headers["Authorization"] = f"Bearer {api_key}"
-                req = urllib.request.Request(
-                    url, data=json.dumps(payload).encode("utf-8"), headers=headers, method="POST"
-                )
-                with urllib.request.urlopen(req, timeout=timeout) as resp:
-                    data = json.loads(resp.read().decode("utf-8"))
-                return data["choices"][0]["message"]["content"].strip()
+        last_http_err: Optional[urllib.error.HTTPError] = None
+        last_model = primary_model
 
-            if prov == "ollama":
-                url = f"{base_url or 'http://127.0.0.1:11434'}/api/generate"
-                payload = {
-                    "model": model,
-                    "prompt": f"{system_prompt}\n\n{user_prompt}",
-                    "stream": False,
-                }
-                req = urllib.request.Request(
-                    url,
-                    data=json.dumps(payload).encode("utf-8"),
-                    headers={"Content-Type": "application/json"},
-                    method="POST",
-                )
-                with urllib.request.urlopen(req, timeout=timeout) as resp:
-                    data = json.loads(resp.read().decode("utf-8"))
-                return str(data.get("response", "")).strip()
+        for m_idx, cur_model in enumerate(models_to_try):
+            last_model = cur_model
+            # Retry primary model twice on transient 5xx/503; fallback models once each
+            max_tries = 2 if m_idx == 0 else 1
+            for attempt in range(max_tries):
+                try:
+                    return self._call_once(prov, cur_model, api_key, base_url, system_prompt, user_prompt, timeout)
+                except urllib.error.HTTPError as he:
+                    last_http_err = he
+                    if he.code in (401, 403):
+                        raise RuntimeError("API Key가 올바르지 않거나 권한이 없습니다. 키를 다시 확인해 주세요.") from he
+                    if he.code in TRANSIENT_HTTP_CODES:
+                        if attempt + 1 < max_tries:
+                            time.sleep(1.5 * (attempt + 1))
+                            continue
+                        # Move to next fallback model (if any) on 503/429/5xx
+                        break
+                    if he.code == 404 and m_idx + 1 < len(models_to_try):
+                        break
+                    raise RuntimeError(f"AI 서버 응답 오류 (HTTP {he.code})") from he
+                except urllib.error.URLError as ue:
+                    if prov == "ollama":
+                        raise RuntimeError("로컬 Ollama 서버에 연결할 수 없습니다. Ollama가 실행 중인지 확인해 주세요.") from ue
+                    raise RuntimeError("네트워크 연결을 확인해 주세요 (사내 방화벽 또는 오프라인 상태일 수 있습니다).") from ue
+                except TimeoutError as te:
+                    if attempt + 1 < max_tries:
+                        time.sleep(1.0)
+                        continue
+                    if m_idx + 1 < len(models_to_try):
+                        break
+                    raise RuntimeError("AI 서버 응답 시간이 초과되었습니다. 잠시 후 다시 시도해 주세요.") from te
 
-            raise RuntimeError(f"지원하지 않는 AI 제공자입니다: {prov}")
-        except urllib.error.HTTPError as he:
-            if he.code in (401, 403):
-                raise RuntimeError("API Key가 올바르지 않거나 권한이 없습니다. 키를 다시 확인해 주세요.") from he
-            if he.code == 404:
-                raise RuntimeError(f"모델({model}) 또는 서버 주소를 찾을 수 없습니다. 추천 기본 모델을 선택해 보세요.") from he
-            if he.code == 429:
-                raise RuntimeError("API 호출 한도(요금/할당량)를 초과했습니다. 잠시 후 다시 시도하거나 키 상태를 확인하세요.") from he
-            raise RuntimeError(f"AI 서버 응답 오류 (HTTP {he.code})") from he
-        except urllib.error.URLError as ue:
-            if prov == "ollama":
-                raise RuntimeError("로컬 Ollama 서버에 연결할 수 없습니다. Ollama가 실행 중인지 확인해 주세요.") from ue
-            raise RuntimeError("네트워크 연결을 확인해 주세요 (사내 방화벽 또는 오프라인 상태일 수 있습니다).") from ue
+        if last_http_err is not None:
+            code = last_http_err.code
+            if code in (502, 503, 504):
+                raise RuntimeError(
+                    f"AI 서버가 일시적으로 혼잡합니다 (HTTP {code}). 연결과 API Key는 정상이며, 10~30초 후 다시 눌러 주세요."
+                ) from last_http_err
+            if code == 429:
+                raise RuntimeError("API 호출 한도(요금/할당량)를 초과했습니다. 잠시 후 다시 시도하거나 키 상태를 확인하세요.") from last_http_err
+            if code == 404:
+                raise RuntimeError(f"모델({last_model}) 또는 서버 주소를 찾을 수 없습니다. 추천 기본 모델을 선택해 보세요.") from last_http_err
+            raise RuntimeError(f"AI 서버 응답 오류 (HTTP {code})") from last_http_err
+        raise RuntimeError("AI 응답을 받지 못했습니다. 잠시 후 다시 시도해 주세요.")
 
     def test_connection(self, timeout: int = 15) -> Dict[str, Any]:
         prov = (self.settings.get("provider") or "disabled").lower()
@@ -336,6 +388,6 @@ class AIClient:
         }
         usr_p = (
             "다음 수량산출서 자동 분석 결과를 바탕으로 시니어 감리 심층 진단을 작성하세요:\n"
-            + json.dumps(payload, ensure_ascii=False, indent=1)[:12000]
+            + json.dumps(payload, ensure_ascii=False, separators=(",", ":"))[:8000]
         )
-        return self.generate_text(sys_p, usr_p, timeout=45)
+        return self.generate_text(sys_p, usr_p, timeout=60)

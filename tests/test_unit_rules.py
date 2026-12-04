@@ -260,6 +260,25 @@ class TestUniversalParsers(unittest.TestCase):
         self.assertTrue(any(a["category"] == "토공 수지 불균형" for a in analysis["anomalies"]))
         self.assertTrue(any(i.category == "공종물량이상치" for i in q_issues))
 
+    def test_ai_client_retries_and_falls_back_on_503(self):
+        import urllib.error
+        from unittest.mock import patch
+        from qto_reviewer.ai_client import AIClient
+
+        called_models = []
+
+        def fake_call(self_c, prov, model, api_key, base_url, sp, up, timeout):
+            called_models.append(model)
+            if model == "gemini-2.5-flash":
+                raise urllib.error.HTTPError("https://example.com", 503, "Service Unavailable", {}, None)
+            return "정상 응답(대체 모델)"
+
+        client = AIClient({"provider": "gemini", "api_key": "dummy-key", "model": "gemini-2.5-flash"})
+        with patch.object(AIClient, "_call_once", fake_call), patch("qto_reviewer.ai_client.time.sleep", return_value=None):
+            out = client.generate_text("sys", "usr")
+        self.assertEqual(out, "정상 응답(대체 모델)")
+        self.assertEqual(called_models, ["gemini-2.5-flash", "gemini-2.5-flash", "gemini-2.5-flash-lite"])
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)
