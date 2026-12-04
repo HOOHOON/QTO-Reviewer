@@ -1494,7 +1494,11 @@ async function runZipUpload(inputEl) {
   }
 }
 
+let CURRENT_TAB = 'issues';
+let FILTERED_ISSUES = [];
+
 function switchTab(t) {
+  CURRENT_TAB = t;
   document.getElementById('tabIssues').classList.toggle('active', t === 'issues');
   document.getElementById('tabCad').classList.toggle('active', t === 'cad');
   document.getElementById('paneLeft').style.display = t === 'issues' ? 'flex' : 'none';
@@ -1631,12 +1635,13 @@ function renderIssueList() {
     return true;
   });
 
+  FILTERED_ISSUES = filtered;
   if (!filtered.length) {
     tbody.innerHTML = '<tr><td colspan="6" class="empty">조건에 맞는 이슈가 없습니다.</td></tr>';
     return;
   }
   tbody.innerHTML = filtered.map(i => `
-    <tr class="issue-row ${i.issue_id === SELECTED_ID ? 'selected' : ''} ${i.accepted ? '' : 'rejected'}" onclick="selectIssue('${esc(i.issue_id)}')">
+    <tr class="issue-row ${i.issue_id === SELECTED_ID ? 'selected' : ''} ${i.accepted ? '' : 'rejected'}" data-issue-id="${esc(i.issue_id)}" onclick="selectIssue('${esc(i.issue_id)}')">
       <td onclick="event.stopPropagation()">
         <input type="checkbox" ${i.accepted ? 'checked' : ''} onchange="updateIssueField('${esc(i.issue_id)}', {accepted: this.checked})" />
       </td>
@@ -1649,9 +1654,21 @@ function renderIssueList() {
   `).join('');
 }
 
-function selectIssue(id) {
+function selectIssue(id, scrollIntoView = false) {
   SELECTED_ID = id;
-  renderIssueList();
+  if (document.activeElement && ['SELECT', 'BUTTON', 'INPUT'].includes(document.activeElement.tagName)) {
+    if (document.activeElement.id !== 'fSearch') document.activeElement.blur();
+  }
+  const rows = document.querySelectorAll('#issueTbody tr.issue-row');
+  let activeTr = null;
+  rows.forEach(tr => {
+    const isSel = tr.dataset.issueId === id;
+    tr.classList.toggle('selected', isSel);
+    if (isSel) activeTr = tr;
+  });
+  if (scrollIntoView && activeTr && activeTr.scrollIntoView) {
+    activeTr.scrollIntoView({ block: 'nearest' });
+  }
   renderDetail();
   const pr = document.getElementById('paneRight');
   if (pr) pr.scrollTop = 0;
@@ -1731,6 +1748,35 @@ window.addEventListener('keydown', e => {
   if (e.key === 'Escape') {
     closeCadZoomModal();
     closeExcelZoomModal();
+    closeHelp();
+    closeSettings();
+    return;
+  }
+  if (e.key !== 'ArrowDown' && e.key !== 'ArrowUp') return;
+
+  // Never hijack arrow keys while typing in an input/textarea/select or when a modal is open
+  const ae = document.activeElement;
+  if (ae && (['INPUT', 'TEXTAREA', 'SELECT'].includes(ae.tagName) || ae.isContentEditable)) return;
+  if (document.querySelector('.modal-bg.open')) return;
+
+  const delta = e.key === 'ArrowDown' ? 1 : -1;
+  if (CURRENT_TAB === 'issues' && FILTERED_ISSUES.length > 0) {
+    e.preventDefault();
+    let idx = FILTERED_ISSUES.findIndex(x => x.issue_id === SELECTED_ID);
+    if (idx < 0) idx = delta > 0 ? 0 : FILTERED_ISSUES.length - 1;
+    else idx = Math.max(0, Math.min(FILTERED_ISSUES.length - 1, idx + delta));
+    const nextId = FILTERED_ISSUES[idx].issue_id;
+    if (nextId !== SELECTED_ID || !document.querySelector('#issueTbody tr.issue-row.selected')) {
+      selectIssue(nextId, true);
+    }
+  } else if (CURRENT_TAB === 'cad' && REPORT && REPORT.cad_material_tables && REPORT.cad_material_tables.length > 0) {
+    e.preventDefault();
+    const n = REPORT.cad_material_tables.length;
+    let idx = (SELECTED_CAD_IDX === null || SELECTED_CAD_IDX === undefined) ? (delta > 0 ? 0 : n - 1) : (SELECTED_CAD_IDX + delta);
+    idx = Math.max(0, Math.min(n - 1, idx));
+    if (idx !== SELECTED_CAD_IDX) {
+      previewCadRow(idx, true);
+    }
   }
 });
 
@@ -2112,10 +2158,17 @@ function closeCadDrawer() {
   renderCadTables();
 }
 
-function previewCadRow(idx) {
+function previewCadRow(idx, scrollIntoView = false) {
   SELECTED_CAD_IDX = idx;
+  if (document.activeElement && ['SELECT', 'BUTTON'].includes(document.activeElement.tagName)) {
+    document.activeElement.blur();
+  }
   const rows = document.querySelectorAll('#cadTbody tr.cad-row');
-  rows.forEach((tr, i) => tr.classList.toggle('selected', i === idx));
+  rows.forEach((tr, i) => {
+    const isSel = i === idx;
+    tr.classList.toggle('selected', isSel);
+    if (scrollIntoView && isSel && tr.scrollIntoView) tr.scrollIntoView({ block: 'nearest' });
+  });
   const tb = REPORT && REPORT.cad_material_tables ? REPORT.cad_material_tables[idx] : null;
   const title = tb ? `${tb.drawing_file} | ${tb.spec}` : 'CAD 재료표 위치';
   const drawer = document.getElementById('cadPreviewDrawer');
