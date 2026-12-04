@@ -80,6 +80,7 @@ def batch_convert_dwgs_to_dxf(dwg_files: List[str], cache_dir: str) -> Dict[str,
             [oda, stage_in, stage_out, "ACAD2018", "DXF", "0", "1", "*.dwg"],
             check=False,
             timeout=300,
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
         )
     except Exception:
         pass

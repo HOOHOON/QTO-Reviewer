@@ -10,23 +10,84 @@ permissions:
 
 jobs:
   release:
-    runs-on: ubuntu-latest
+    runs-on: windows-latest
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Package clean distribution ZIP (zero samples/caches/secrets)
+      - name: Setup Python 3.12 (for packaging portable site-packages)
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12.8"
+
+      - name: Build zero-console QTO_Reviewer.exe launcher
+        shell: pwsh
         run: |
-          TAG="${GITHUB_REF_NAME}"
-          PKG_DIR="QTO_Reviewer_${TAG}"
-          mkdir -p "${PKG_DIR}"
-          cp -r qto_reviewer docs "${PKG_DIR}/"
-          cp run_review.py requirements.txt VERSION CHANGELOG.md update_config.json 실행하기.bat 서버모드_실행.bat "${PKG_DIR}/"
-          if [ -f README.md ]; then cp README.md "${PKG_DIR}/"; fi
-          if [ -f README_사용법.md ]; then cp README_사용법.md "${PKG_DIR}/"; fi
-          # Remove any __pycache__ inside package
-          find "${PKG_DIR}" -name "__pycache__" -type d -exec rm -rf {} +
-          zip -r "QTO_Reviewer_${TAG}.zip" "${PKG_DIR}"
+          $csc = "$env:WINDIR\Microsoft.NET\Framework64\v4.0.30319\csc.exe"
+          & $csc /nologo /target:winexe /optimize+ /utf8output /win32icon:launcher\qto_icon.ico /reference:System.Windows.Forms.dll /reference:System.Drawing.dll /out:QTO_Reviewer.exe launcher\QTO_Reviewer.cs
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Build both Fast-Update ZIP and Zero-Install Portable ZIP
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $tag = $env:GITHUB_REF_NAME
+
+          # 1) Stage clean app directory (zero samples/caches/secrets)
+          $appDir = "QTO_Reviewer_$tag"
+          New-Item -ItemType Directory -Force -Path $appDir | Out-Null
+          Copy-Item -Recurse -Path "qto_reviewer", "docs" -Destination $appDir
+          $files = @(
+            "QTO_Reviewer.exe",
+            "run_review.py",
+            "requirements.txt",
+            "VERSION",
+            "CHANGELOG.md",
+            "README.md",
+            "README_사용법.md",
+            "update_config.json",
+            "실행하기.bat",
+            "서버모드_실행.bat"
+          )
+          foreach ($f in $files) {
+            if (Test-Path $f) { Copy-Item -Path $f -Destination $appDir }
+          }
+          Get-ChildItem -Path $appDir -Recurse -Directory -Filter "__pycache__" | Remove-Item -Recurse -Force
+
+          # Package 1: Fast-Update ZIP (~130KB, used by [⚡ 업데이트하기] button)
+          python -c "import os, zipfile; d=r'$appDir'; zf=zipfile.ZipFile(d+'.zip','w',zipfile.ZIP_DEFLATED); [zf.write(os.path.join(r,f), os.path.join(os.path.relpath(r,'.'),f)) for r,_,fs in os.walk(d) for f in fs]; zf.close(); print('UPDATE_ZIP:', os.path.getsize(d+'.zip'))"
+
+          # 2) Build Zero-Install Portable ZIP (bundles official Embeddable Python 3.12 + all dependencies in runtime/)
+          $portDir = "QTO_Reviewer_${tag}_Portable"
+          Copy-Item -Recurse -Path $appDir -Destination $portDir
+          $rtDir = Join-Path $portDir "runtime"
+          New-Item -ItemType Directory -Force -Path $rtDir | Out-Null
+
+          Invoke-WebRequest -Uri "https://www.python.org/ftp/python/3.12.8/python-3.12.8-embed-amd64.zip" -OutFile "embed_py.zip"
+          Expand-Archive -Path "embed_py.zip" -DestinationPath $rtDir -Force
+
+          # Enable site-packages & parent app directory in python312._pth
+          @("python312.zip", ".", "..", "Lib\site-packages", "import site") | Set-Content -Path (Join-Path $rtDir "python312._pth") -Encoding ASCII
+
+          $siteDir = Join-Path $rtDir "Lib\site-packages"
+          New-Item -ItemType Directory -Force -Path $siteDir | Out-Null
+          python -m pip install --upgrade pip
+          python -m pip install --no-compile --target $siteDir -r requirements.txt
+
+          # Copy pywin32 DLLs next to runtime\python.exe so win32com works out-of-the-box without registry/install
+          $pywinDllDir = Join-Path $siteDir "pywin32_system32"
+          if (Test-Path $pywinDllDir) {
+            Copy-Item -Path (Join-Path $pywinDllDir "*.dll") -Destination $rtDir -Force
+          }
+          # Strip __pycache__ to keep ZIP lean
+          Get-ChildItem -Path $rtDir -Recurse -Directory -Filter "__pycache__" | Remove-Item -Recurse -Force
+
+          # Smoke-test bundled portable runtime!
+          & (Join-Path $rtDir "python.exe") -c "import openpyxl, lxml, ezdxf, fitz, webview, win32com.client, qto_reviewer.web_app; print('PORTABLE_RUNTIME_OK')"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+          # Package 2: Zero-Install Portable ZIP
+          python -c "import os, zipfile; d=r'$portDir'; zf=zipfile.ZipFile(d+'.zip','w',zipfile.ZIP_DEFLATED,compresslevel=6); [zf.write(os.path.join(r,f), os.path.join(os.path.relpath(r,'.'),f)) for r,_,fs in os.walk(d) for f in fs]; zf.close(); print('PORTABLE_ZIP:', os.path.getsize(d+'.zip'))"
 
       - name: Publish GitHub Release
         uses: softprops/action-gh-release@v2

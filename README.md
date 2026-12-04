@@ -20,8 +20,9 @@
 ## 2. 설치 및 실행 준비
 
 ### 필수 환경
-- **Windows 10 / 11** + **Python 3.10 이상** (설치 시 `Add Python to PATH` 체크)
-- 처음 **[실행하기.bat](./실행하기.bat)** 를 더블클릭하면 필요한 파이썬 패키지가 자동으로 설치됩니다.
+- **Windows 10 / 11** (**Python 설치 불필요!**)
+- 릴리즈의 **`QTO_Reviewer_vX.Y.Z_Portable.zip`**(무설치 포터블판)을 받아 압축을 풀고 **`QTO_Reviewer.exe`** 를 더블클릭하면 검은 창 없이 즉시 실행됩니다.
+- PC 시스템·레지스트리를 건드리지 않으며, 폴더만 지우면 깔끔하게 제거됩니다.
 
 ### 선택 환경 (필요한 기능에 따라 설치)
 | 프로그램 | 필요한 경우 | 미설치 시 동작 |
@@ -30,8 +31,9 @@
 | **Microsoft Excel** | 원본 서식·WMF 그림을 유지한 **`검토표시본`** 생성 시 | `수정지시서(.xlsx)` 및 `공유 리포트(.html)`는 정상 생성 |
 
 ### 프로그램 받기
-1. [GitHub Releases](https://github.com/HOOHOON/QTO-Reviewer/releases/latest)에서 최신 **`QTO_Reviewer_vX.Y.Z.zip`** 을 내려받아 압축을 풉니다.
-2. 압축을 푼 폴더에서 **`실행하기.bat`** 을 더블클릭합니다.
+1. [GitHub Releases](https://github.com/HOOHOON/QTO-Reviewer/releases/latest)에서 **`QTO_Reviewer_vX.Y.Z_Portable.zip`** *(처음 받으실 때 추천 — Python 무설치)* 을 내려받아 압축을 풉니다.
+2. 압축을 푼 폴더에서 **`QTO_Reviewer.exe`** 를 더블클릭합니다. *(바탕화면 바로가기·작업표시줄 고정 가능)*
+3. 이후 새 버전이 나오면 앱 상단의 **`[⚡ 업데이트하기]`** 버튼으로 코드만 빠르게(약 1초) 최신화할 수 있습니다.
 
 ---
 

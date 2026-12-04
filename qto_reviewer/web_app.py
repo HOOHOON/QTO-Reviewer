@@ -35,8 +35,9 @@ from .updater import (
     get_startup_update_status,
     load_update_config,
     mask_update_config,
-    run_startup_auto_update_once,
     save_update_config,
+    start_startup_update_check_async,
+    wait_for_startup_update_status,
 )
 
 WORKSPACE_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -49,8 +50,63 @@ HISTORY_DB = os.path.join(CACHE_ROOT, "review_history.db")
 _SESSIONS: Dict[str, Dict[str, Any]] = {}
 _SHARED_RUNS: Dict[int, ReviewReport] = {}
 _DOWNLOAD_TOKENS: Dict[str, Dict[str, Any]] = {}
+_ACTIVE_WEBVIEW_WINDOW: Any = None
 _LOCK = threading.Lock()
 _COM_LOCK = threading.Lock()
+
+
+def _pick_folder_native() -> str:
+    """
+    Pick a folder natively on Windows WITHOUT requiring tkinter (which is absent in Embeddable Python!).
+    Order:
+      1) Active pywebview native Windows Explorer folder dialog (modern Vista-style)
+      2) tkinter filedialog (when running in standard Python browser mode)
+      3) PowerShell WinForms FolderBrowserDialog (built into every Windows 10/11 PC)
+    """
+    if _ACTIVE_WEBVIEW_WINDOW is not None:
+        try:
+            import webview
+
+            dialog_type = getattr(getattr(webview, "FileDialog", None), "FOLDER", getattr(webview, "FOLDER_DIALOG", 20))
+            picked = _ACTIVE_WEBVIEW_WINDOW.create_file_dialog(dialog_type)
+            if isinstance(picked, (list, tuple)) and picked:
+                return str(picked[0])
+            if isinstance(picked, str) and picked:
+                return picked
+            return ""
+        except Exception:
+            pass
+
+    try:
+        import tkinter as tk
+        from tkinter import filedialog
+
+        root = tk.Tk()
+        root.withdraw()
+        root.attributes("-topmost", True)
+        picked = filedialog.askdirectory(title="검토할 프로젝트 폴더 선택")
+        root.destroy()
+        return picked or ""
+    except Exception:
+        pass
+
+    ps_script = (
+        "Add-Type -AssemblyName System.Windows.Forms; "
+        "$d = New-Object System.Windows.Forms.FolderBrowserDialog; "
+        "$d.Description = '검토할 프로젝트 폴더 선택'; "
+        "$d.ShowNewFolderButton = $false; "
+        "if ($d.ShowDialog() -eq 'OK') { [Console]::OutputEncoding=[System.Text.Encoding]::UTF8; Write-Output $d.SelectedPath }"
+    )
+    cp = subprocess.run(
+        ["powershell", "-NoProfile", "-STA", "-Command", ps_script],
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="ignore",
+        creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+        timeout=120,
+    )
+    return (cp.stdout or "").strip()
 
 
 def _check_excel_com_available() -> bool:
@@ -671,8 +727,12 @@ async function init() {
     document.getElementById('statusPill').textContent = `협업 링크 #${sharedRun} 연결됨`;
   }
 
-  // Show startup-once Git auto-update result (checked strictly 1 time on launch)
-  showStartupUpdateBanner(HEALTH.startup_update);
+  // Show startup-once Git update check result (runs strictly 1 time on launch in background)
+  if (HEALTH.startup_update && HEALTH.startup_update.checked) {
+    showStartupUpdateBanner(HEALTH.startup_update);
+  } else {
+    apiFetch('/api/startup_update').then(r => r.json()).then(showStartupUpdateBanner).catch(() => {});
+  }
 }
 
 function showStartupUpdateBanner(info) {
@@ -1568,6 +1628,9 @@ class WorkbenchHandler(BaseHTTPRequestHandler):
                 "lan_ip": _get_local_lan_ip(),
             })
 
+        elif parsed.path == "/api/startup_update":
+            self._send_json(wait_for_startup_update_status(timeout=5.0))
+
         elif parsed.path == "/api/update_check":
             self._send_json(check_for_updates(timeout=5))
 
@@ -1733,14 +1796,7 @@ class WorkbenchHandler(BaseHTTPRequestHandler):
 
         if parsed.path == "/api/pick_folder":
             try:
-                import tkinter as tk
-                from tkinter import filedialog
-
-                root = tk.Tk()
-                root.withdraw()
-                root.attributes("-topmost", True)
-                picked = filedialog.askdirectory(title="검토할 프로젝트 폴더 선택")
-                root.destroy()
+                picked = _pick_folder_native()
                 return self._send_json({"path": picked or ""})
             except Exception as exc:
                 return self._send_json({"error": str(exc), "path": ""}, 500)
@@ -1975,13 +2031,19 @@ def launch_workbench(host: str = "127.0.0.1", port: int = 8765, open_browser: bo
       - Native Desktop App Window mode (desktop_window=True -> pywebview WebView2 window, zero Chrome UI!)
       - Shared LAN Server mode (host='0.0.0.0' -> browser access for teammates on internal network!)
     """
-    # Ensure startup-once update check ran if launch_workbench was called directly
+    # Ensure startup-once update check started in background (0ms window-open delay)
     try:
-        run_startup_auto_update_once(timeout=4)
+        start_startup_update_check_async(timeout=4)
     except Exception:
         pass
 
-    server = ThreadingHTTPServer((host, port), WorkbenchHandler)
+    try:
+        server = ThreadingHTTPServer((host, port), WorkbenchHandler)
+    except OSError:
+        if host == "127.0.0.1" and port != 0:
+            server = ThreadingHTTPServer((host, 0), WorkbenchHandler)
+        else:
+            raise
     actual_port = server.server_address[1]
     local_url = f"http://127.0.0.1:{actual_port}"
 
@@ -1989,9 +2051,10 @@ def launch_workbench(host: str = "127.0.0.1", port: int = 8765, open_browser: bo
         srv_thread = threading.Thread(target=server.serve_forever, daemon=True)
         srv_thread.start()
         try:
+            global _ACTIVE_WEBVIEW_WINDOW
             import webview
 
-            webview.create_window(
+            _ACTIVE_WEBVIEW_WINDOW = webview.create_window(
                 f"수량산출서 자동검토 프로그램 v{get_current_version()} (QTO Reviewer)",
                 local_url,
                 width=1420,
@@ -1999,6 +2062,7 @@ def launch_workbench(host: str = "127.0.0.1", port: int = 8765, open_browser: bo
                 min_size=(1060, 680),
             )
             webview.start()
+            _ACTIVE_WEBVIEW_WINDOW = None
             server.shutdown()
             server.server_close()
             return

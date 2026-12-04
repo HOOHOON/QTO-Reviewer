@@ -12,6 +12,7 @@ import os
 import re
 import shutil
 import tempfile
+import threading
 import urllib.error
 import urllib.request
 import zipfile
@@ -25,6 +26,8 @@ INSTALLED_COMMIT_FILE = os.path.join(WORKSPACE_ROOT, ".qto_cache", "installed_co
 
 # Process-level state so startup check runs strictly ONCE per app launch
 _STARTUP_CHECK_DONE = False
+_STARTUP_THREAD_STARTED = False
+_STARTUP_EVENT = threading.Event()
 _STARTUP_RESULT: Dict[str, Any] = {
     "checked": False,
     "configured": False,
@@ -39,6 +42,7 @@ _STARTUP_RESULT: Dict[str, Any] = {
 # Whitelist of code files/folders updated during auto-update.
 # NEVER touches .qto_cache/, output/, sample*/, update_config.json, or custom rules!
 SAFE_UPDATE_FILES = (
+    "QTO_Reviewer.exe",
     "run_review.py",
     "requirements.txt",
     "VERSION",
@@ -203,8 +207,8 @@ def _check_github_release_redirect(gh_repo: str, timeout: int) -> Optional[Tuple
         return None
     raw_tag = m.group(1)
     ver = raw_tag.lstrip("vV")
-    # Standard GitHub tag source zip works for every release without needing API asset lookup
-    dl_url = f"https://github.com/{gh_repo}/archive/refs/tags/{raw_tag}.zip"
+    # Prefer packaged Release ZIP (includes compiled QTO_Reviewer.exe); falls back to tag source ZIP on 404
+    dl_url = f"https://github.com/{gh_repo}/releases/download/{raw_tag}/QTO_Reviewer_{raw_tag}.zip"
     return ver, final_url, dl_url
 
 
@@ -353,12 +357,23 @@ def apply_release_zip_update(download_url: Optional[str] = None, commit_sha: str
     token = (cfg.get("token") or "").strip()
 
     if url.lower().startswith(("http://", "https://")):
-        headers = {"User-Agent": "QTO-Reviewer-Updater/2.2"}
+        headers = {"User-Agent": "QTO-Reviewer-Updater/2.3"}
         if token:
             headers["Authorization"] = f"Bearer {token}"
-        req = urllib.request.Request(url, headers=headers)
-        with urllib.request.urlopen(req, timeout=60) as resp:
-            raw_zip = resp.read()
+        try:
+            req = urllib.request.Request(url, headers=headers)
+            with urllib.request.urlopen(req, timeout=60) as resp:
+                raw_zip = resp.read()
+        except urllib.error.HTTPError as he:
+            # Fallback to tag source archive if custom release asset ZIP is absent
+            m_rel = re.match(r"^(https://github\.com/[^/]+/[^/]+)/releases/download/([^/]+)/[^/]+\.zip$", url, re.I)
+            if he.code == 404 and m_rel:
+                fallback_url = f"{m_rel.group(1)}/archive/refs/tags/{m_rel.group(2)}.zip"
+                req2 = urllib.request.Request(fallback_url, headers=headers)
+                with urllib.request.urlopen(req2, timeout=60) as resp2:
+                    raw_zip = resp2.read()
+            else:
+                raise
     else:
         with open(url, "rb") as fp:
             raw_zip = fp.read()
@@ -378,8 +393,11 @@ def apply_release_zip_update(download_url: Optional[str] = None, commit_sha: str
         for fn in SAFE_UPDATE_FILES:
             sp = os.path.join(src_root, fn)
             if os.path.isfile(sp):
-                shutil.copy2(sp, os.path.join(WORKSPACE_ROOT, fn))
-                updated_files.append(fn)
+                try:
+                    shutil.copy2(sp, os.path.join(WORKSPACE_ROOT, fn))
+                    updated_files.append(fn)
+                except PermissionError:
+                    pass
 
         for dname in SAFE_UPDATE_DIRS:
             sd = os.path.join(src_root, dname)
@@ -467,6 +485,30 @@ def run_startup_auto_update_once(timeout: int = 4, force: bool = False) -> Dict[
             res["error"] = f"자동 업데이트 적용 실패: {type(exc).__name__}"
 
     _STARTUP_RESULT = res
+    _STARTUP_EVENT.set()
+    return dict(_STARTUP_RESULT)
+
+
+def start_startup_update_check_async(timeout: int = 4) -> None:
+    """Kick off the 1-time startup update check in a daemon thread so the GUI opens instantly."""
+    global _STARTUP_THREAD_STARTED
+    if _STARTUP_CHECK_DONE or _STARTUP_THREAD_STARTED:
+        return
+    _STARTUP_THREAD_STARTED = True
+
+    def _worker():
+        try:
+            run_startup_auto_update_once(timeout=timeout)
+        except Exception:
+            _STARTUP_EVENT.set()
+
+    threading.Thread(target=_worker, daemon=True).start()
+
+
+def wait_for_startup_update_status(timeout: float = 5.0) -> Dict[str, Any]:
+    """Wait briefly for the 1-time startup check thread if it is still running; never triggers extra network checks."""
+    if _STARTUP_THREAD_STARTED and not _STARTUP_EVENT.is_set():
+        _STARTUP_EVENT.wait(timeout=timeout)
     return dict(_STARTUP_RESULT)
 
 

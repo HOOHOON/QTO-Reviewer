@@ -24,6 +24,8 @@ venv/
 dist/
 build/
 *.spec
+QTO_Reviewer.exe
+runtime/
 .vscode/
 .idea/
 *.log
