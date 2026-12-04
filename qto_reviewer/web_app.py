@@ -737,7 +737,8 @@ HTML_PAGE = r"""<!DOCTYPE html>
   .prog-fill { height: 100%; width: 0%; background: linear-gradient(90deg, #2563eb, #0ea5e9); border-radius: 99px; transition: width 0.25s ease; }
   .progress-banner.done .prog-fill { background: linear-gradient(90deg, #16a34a, #10b981); }
   .progress-banner.err .prog-fill { background: #dc2626; }
-  .qty-pane { flex-direction: column; overflow-y: auto; gap: 12px; padding: 14px 16px; }
+  .qty-pane { flex-direction: column; overflow-y: auto !important; overflow-x: hidden; min-height: 0; gap: 12px; padding: 14px 16px 40px; }
+  .qty-pane > * { flex-shrink: 0; }
   .qty-toolbar { display: flex; flex-wrap: wrap; align-items: center; gap: 10px; background: #f8fafc; border: 1px solid var(--border); border-radius: 8px; padding: 10px 13px; }
   .qty-toolbar label { font-size: 12px; font-weight: 700; color: #334155; display: flex; align-items: center; gap: 6px; }
   .qty-toolbar input[type="number"], .qty-toolbar input[type="text"] { padding: 5px 8px; border: 1px solid #cbd5e1; border-radius: 6px; font-size: 12.5px; background: #fff; }
@@ -766,8 +767,18 @@ HTML_PAGE = r"""<!DOCTYPE html>
   .qty-pill.err { background: #fee2e2; color: #b91c1c; }
   .qty-chips { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 4px; }
   .qty-chip { background: #f1f5f9; border: 1px solid #cbd5e1; border-radius: 99px; padding: 3px 10px; font-size: 11.5px; color: #334155; }
-  .ai-deep-box { background: #f8fafc; border: 1.5px solid #c7d2fe; border-radius: 8px; padding: 13px 15px; }
-  .ai-deep-body { white-space: pre-wrap; font-size: 12.8px; line-height: 1.65; color: #1e293b; margin-top: 8px; }
+  .ai-deep-box { background: #f8fafc; border: 1.5px solid #c7d2fe; border-radius: 10px; padding: 14px 16px; }
+  .ai-deep-body { font-size: 12.6px; line-height: 1.65; color: #1e293b; margin-top: 10px; }
+  .ai-sec-grid { display: flex; flex-direction: column; gap: 10px; }
+  .ai-sec-card { background: #fff; border: 1px solid #dbe4f0; border-radius: 8px; overflow: hidden; box-shadow: 0 1px 2px rgba(15,23,42,0.03); }
+  .ai-sec-hdr { background: #eef2ff; color: #312e81; font-weight: 800; font-size: 12.8px; padding: 8px 12px; border-bottom: 1px solid #e0e7ff; }
+  .ai-sec-content { padding: 10px 13px; font-size: 12.5px; line-height: 1.65; color: #1e293b; }
+  .ai-sec-content ul { margin: 4px 0 6px 18px; padding: 0; }
+  .ai-sec-content li { margin-bottom: 4px; }
+  .ai-sec-content p { margin: 4px 0 6px; }
+  .ai-md-tbl { width: 100%; border-collapse: collapse; margin: 7px 0; font-size: 12px; }
+  .ai-md-tbl th { background: #f1f5f9; color: #334155; font-weight: 700; padding: 6px 8px; border: 1px solid #cbd5e1; text-align: left; }
+  .ai-md-tbl td { padding: 6px 8px; border: 1px solid #e2e8f0; vertical-align: top; }
 </style>
 </head>
 <body>
@@ -1888,17 +1899,114 @@ function renderQtyDashboard() {
     <div class="ai-deep-box" id="aiDeepBox">
       <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap;">
         <b style="color:#3730a3;font-size:13.5px;">🤖 AI 시니어 감리 심층 진단 소견</b>
-        <span style="font-size:11px;color:#64748b;">${aiText ? `${qa.ai_deep_model ? `사용 모델: ${esc(qa.ai_deep_model)} · ` : ''}공종별 세부 품목(BOM)·CAD 도면 주기·오류 통계를 근거로 생성됨 (엑셀·HTML 함께 저장)` : '선택 기능 · 상단 [⚙️ 설정]에서 AI 연결 시 실행 가능'}</span>
+        <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;">
+          <span style="font-size:11px;color:#64748b;">${aiText ? `${qa.ai_deep_model ? `사용 모델: ${esc(qa.ai_deep_model)} · ` : ''}공종별 세부 품목(BOM)·CAD 도면 주기·오류 통계를 근거로 생성됨 (엑셀·HTML 함께 저장)` : '선택 기능 · 상단 [⚙️ 설정]에서 AI 연결 시 실행 가능'}</span>
+          ${aiText ? `<button class="btn btn-outline" style="padding:3px 9px;font-size:11px;" onclick="copyAiReviewText()">📋 소견 복사</button>` : ''}
+        </div>
       </div>
       ${aiText
-        ? `<div class="ai-deep-body" id="aiDeepBody">${esc(aiText)}</div>`
-        : `<div class="ai-deep-body" id="aiDeepBody" style="color:#475569;font-size:12px;">위 <b>[🤖 AI 시니어 감리 심층 진단]</b> 버튼을 누르면 기본 검토 결과에 더해 아래 4가지를 추가 검토해 줍니다.<br/>
+        ? `<div class="ai-deep-body" id="aiDeepBody">${renderAiStructuredHtml(aiText)}</div>`
+        : `<div class="ai-deep-body" id="aiDeepBody" style="color:#475569;font-size:12px;">위 <b>[🤖 AI 시니어 감리 심층 진단]</b> 버튼을 누르면 기본 검토 결과에 더해 아래 4가지를 <b>섹션별 카드·표 형식</b>으로 정리해 줍니다.<br/>
 • <b>[1] 공종별 물량·규모 타당성</b>: 입력한 연장·규모 대비 공종별 콘크리트·철근·거푸집·토공 비중 및 이상치 진단<br/>
 • <b>[2] 세부 품목(BOM) 누락·품셈 점검</b>: 각 공종 실제 품목 리스트를 보고 빠진 연계·부대 품목과 품셈 규격 적정성 지적<br/>
 • <b>[3] CAD 도면 주기 ↔ 산출서 교차 점검</b>: 도면에서 추출한 설계강도(fck)·철근강종(SD)·강재·일반사항과 산출서 불일치 확인<br/>
 • <b>[4] 우선 조치 TOP 3 & 설계사 질의 포인트</b>: 검토 결과는 자동저장 및 <b>수정지시서(.xlsx)·공유 리포트(.html)</b>에 함께 포함됨</div>`}
     </div>
   `;
+}
+
+function fmtAiInline(s) {
+  let out = esc(s);
+  out = out.replace(/\*\*(.+?)\*\*/g, '<strong>$1</strong>');
+  out = out.replace(/`([^`]+)`/g, '<code style="background:#f1f5f9;padding:1px 4px;border-radius:3px;font-size:11.5px;">$1</code>');
+  return out;
+}
+
+function renderAiBlockLines(lines) {
+  let html = '';
+  let inUl = false;
+  let i = 0;
+  const closeUl = () => { if (inUl) { html += '</ul>'; inUl = false; } };
+  while (i < lines.length) {
+    const ln = lines[i].trim();
+    if (!ln) { closeUl(); i++; continue; }
+    // Markdown table block
+    if (ln.startsWith('|') && ln.endsWith('|') && i + 1 < lines.length && /^\|[\s:\-\|]+\|$/.test(lines[i + 1].trim())) {
+      closeUl();
+      const parseRow = r => r.trim().replace(/^\|/, '').replace(/\|$/, '').split('|').map(c => c.trim());
+      const hdrs = parseRow(ln);
+      i += 2;
+      const bodyRows = [];
+      while (i < lines.length && lines[i].trim().startsWith('|') && lines[i].trim().endsWith('|')) {
+        bodyRows.push(parseRow(lines[i]));
+        i++;
+      }
+      html += `<table class="ai-md-tbl"><thead><tr>${hdrs.map(h => `<th>${fmtAiInline(h)}</th>`).join('')}</tr></thead><tbody>`
+        + bodyRows.map(r => `<tr>${r.map(c => `<td>${fmtAiInline(c)}</td>`).join('')}</tr>`).join('')
+        + '</tbody></table>';
+      continue;
+    }
+    // Bullet line
+    const mBul = ln.match(/^(?:[-*•]|(?:\d+\.))\s+(.*)$/);
+    if (mBul) {
+      if (!inUl) { html += '<ul>'; inUl = true; }
+      html += `<li>${fmtAiInline(mBul[1])}</li>`;
+      i++;
+      continue;
+    }
+    // Sub-heading inside section
+    if (/^#{1,4}\s+/.test(ln)) {
+      closeUl();
+      html += `<p style="font-weight:700;color:#1e3a8a;margin-top:8px;">${fmtAiInline(ln.replace(/^#{1,4}\s+/, ''))}</p>`;
+      i++;
+      continue;
+    }
+    closeUl();
+    html += `<p>${fmtAiInline(ln)}</p>`;
+    i++;
+  }
+  closeUl();
+  return html;
+}
+
+function renderAiStructuredHtml(rawText) {
+  const lines = String(rawText || '').replace(/\r\n/g, '\n').split('\n');
+  const secRe = /^(?:#{1,4}\s*)?(?:\*\*)?(\[[1-9]\][^\n]*?)(?:\*\*)?\s*$/;
+  const sections = [];
+  let cur = { title: '', lines: [] };
+  for (const ln of lines) {
+    const m = ln.trim().match(secRe);
+    if (m) {
+      if (cur.title || cur.lines.some(x => x.trim())) sections.push(cur);
+      cur = { title: m[1].replace(/\*\*/g, '').trim(), lines: [] };
+    } else {
+      cur.lines.push(ln);
+    }
+  }
+  if (cur.title || cur.lines.some(x => x.trim())) sections.push(cur);
+
+  if (sections.length <= 1 && !sections[0]?.title) {
+    return `<div class="ai-sec-card"><div class="ai-sec-content">${renderAiBlockLines(lines)}</div></div>`;
+  }
+  const icons = { '1': '📊', '2': '🔍', '3': '📐', '4': '🚨' };
+  return `<div class="ai-sec-grid">${sections.map(s => {
+    const mNum = s.title.match(/^\[(\d+)\]/);
+    const ic = mNum ? (icons[mNum[1]] || '📌') : '📌';
+    const body = renderAiBlockLines(s.lines);
+    if (!s.title) return `<div class="ai-sec-card"><div class="ai-sec-content">${body}</div></div>`;
+    return `<div class="ai-sec-card"><div class="ai-sec-hdr">${ic} ${esc(s.title)}</div><div class="ai-sec-content">${body || '<p style="color:#64748b;">특이사항 없음</p>'}</div></div>`;
+  }).join('')}</div>`;
+}
+
+function copyAiReviewText() {
+  const txt = REPORT && REPORT.quantity_analysis ? (REPORT.quantity_analysis.ai_deep_review || '') : '';
+  if (!txt) return;
+  const clean = txt.replace(/\*\*/g, '').replace(/^#{1,4}\s+/gm, '');
+  if (navigator.clipboard && navigator.clipboard.writeText) {
+    navigator.clipboard.writeText(clean).then(() => alert('AI 심층 진단 소견이 클립보드에 복사되었습니다.'));
+  } else {
+    prompt('아래 텍스트를 복사하세요:', clean);
+  }
 }
 
 async function applyUserLength() {

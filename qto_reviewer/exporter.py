@@ -287,18 +287,19 @@ def export_revision_order_excel(report: ReviewReport, out_path: str, only_accept
             ws4.row_dimensions[ai_hdr_r].height = 24
 
             # Write line-by-line (or grouped paragraphs) so Excel prints & wraps cleanly without clipping at 409pt row limit
-            ai_lines = [ln for ln in ai_txt.splitlines() if ln.strip()]
+            ai_lines = [ln for ln in ai_txt.splitlines() if ln.strip() and not re.fullmatch(r"\|[\s:\-\|]+\|", ln.strip())]
             cur_r = ai_hdr_r + 1
-            for ln in ai_lines[:80]:
+            for ln in ai_lines[:200]:
+                clean_ln = re.sub(r"^#{1,4}\s*", "", ln.strip()).replace("**", "")
                 ws4.merge_cells(start_row=cur_r, start_column=1, end_row=cur_r, end_column=15)
-                c_al = _write_safe_cell(ws4, cur_r, 1, ln)
-                is_heading = ln.lstrip().startswith(("[", "#", "1.", "2.", "3.", "4."))
+                c_al = _write_safe_cell(ws4, cur_r, 1, clean_ln)
+                is_heading = clean_ln.startswith(("[1]", "[2]", "[3]", "[4]", "["))
                 c_al.font = font_bold if is_heading else font_body
                 c_al.fill = fill_sub if is_heading else fill_info
                 c_al.alignment = Alignment(horizontal="left", vertical="center", wrap_text=True)
                 for cc in range(1, 16):
                     ws4.cell(cur_r, cc).border = border
-                est_lines = max(1, (len(ln) // 95) + 1)
+                est_lines = max(1, (len(clean_ln) // 95) + 1)
                 ws4.row_dimensions[cur_r].height = min(140, 18 * est_lines + 6)
                 cur_r += 1
 
@@ -554,7 +555,10 @@ function renderQty(){{
     ${{anoms.length?anoms.map(a=>`<div class="qanom ${{a.level==='이상치'?'err':''}}"><b>[${{esc(a.trade)}}] ${{esc(a.category)}} (${{esc(a.metric)}})</b><br/>${{esc(a.message)}}</div>`).join(''):'<div class="qanom" style="background:#f0fdf4;border-color:#bbf7d0;color:#166534"><b>✅ 공종별 물량·원단위 특이 이상치 없음</b></div>'}}
     <table><thead><tr><th>공종</th><th style="text-align:right">콘크리트(㎥)</th><th style="text-align:right">철근(ton)</th><th style="text-align:right">거푸집(㎡)</th><th style="text-align:right">터파기(㎥)</th><th style="text-align:right">강재(ton)</th><th style="text-align:right">철근비(kg/㎥)</th><th style="text-align:right">거푸집비(㎡/㎥)</th><th style="text-align:center">판정</th></tr></thead>
     <tbody>${{rows}}<tr style="background:#eff6ff;font-weight:700"><td>전체 합계</td><td style="text-align:right">${{fn(tots.concrete_m3,1)}}</td><td style="text-align:right">${{fn(tots.rebar_ton,2)}}</td><td style="text-align:right">${{fn(tots.formwork_m2,1)}}</td><td style="text-align:right">${{fn(tots.excavation_m3,1)}}</td><td style="text-align:right">${{fn(tots.steel_ton,2)}}</td><td style="text-align:right">${{tots.rebar_ratio_kg_m3??'-'}}</td><td style="text-align:right">${{tots.formwork_ratio_m2_m3??'-'}}</td><td style="text-align:center">-</td></tr></tbody></table>
-    ${{aiTxt?`<div class="qaibox"><b style="color:#3730a3">🤖 AI 시니어 감리 심층 진단 소견</b><div class="qaibody">${{esc(aiTxt)}}</div></div>`:''}}`;
+    ${{aiTxt?`<div class="qaibox"><b style="color:#3730a3">🤖 AI 시니어 감리 심층 진단 소견</b><div class="qaibody">${{fmtAi(aiTxt)}}</div></div>`:''}}`;
+}}
+function fmtAi(raw){{
+  return esc(raw).replace(/\\*\\*(.+?)\\*\\*/g,'<b>$1</b>').replace(/^#{1,4}\\s*(.+)$/gm,'<div style="font-weight:700;color:#1e3a8a;margin-top:8px">$1</div>').replace(/^(\\[\\d+\\][^\\n]*)$/gm,'<div style="font-weight:800;color:#312e81;background:#eef2ff;padding:5px 9px;border-radius:5px;margin:10px 0 4px">$1</div>');
 }}
 render();
 renderQty();

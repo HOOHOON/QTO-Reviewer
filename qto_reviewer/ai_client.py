@@ -290,7 +290,9 @@ class AIClient:
             payload = {
                 "system_instruction": {"parts": [{"text": system_prompt}]},
                 "contents": [{"role": "user", "parts": [{"text": user_prompt}]}],
-                "generationConfig": {"temperature": 0.2, "maxOutputTokens": 2048},
+                # Gemini 2.5/3.x counts internal thinking tokens inside maxOutputTokens;
+                # 16384 ensures thinking + full 4-section Korean report is NEVER cut off mid-sentence!
+                "generationConfig": {"temperature": 0.2, "maxOutputTokens": 16384},
             }
             req = urllib.request.Request(
                 url,
@@ -303,7 +305,8 @@ class AIClient:
             cands = data.get("candidates") or []
             if not cands:
                 raise RuntimeError("Gemini 응답이 비어 있습니다.")
-            return "".join(p.get("text", "") for p in cands[0].get("content", {}).get("parts", [])).strip()
+            parts = cands[0].get("content", {}).get("parts", []) or []
+            return "".join(p.get("text", "") for p in parts if not p.get("thought")).strip()
 
         if prov == "openai":
             if not api_key and not base_url:
@@ -535,15 +538,16 @@ class AIClient:
         sys_p = (
             "당신은 25년 경력의 대한민국 토목·구조 수량산출서 수석 감리 기술사입니다.\n"
             "아래 제공되는 '공종별 물량 합계', '공종별 세부 품목·규격 리스트(BOM)', 'CAD 도면 주기·설계기준', '자동 검출 이상치', '오류 통계'만을 사실 근거로 삼아 "
-            "실무 검토자가 실제로 놓치기 쉬운 디테일을 구체적이고 날카롭게 진단하세요.\n"
+            "실무 검토자가 한눈에 보고 바로 조치할 수 있는 구조화된 감리 리포트를 작성하세요.\n"
             "규칙:\n"
             "1. 제공되지 않은 숫자를 지어내지 말고, 입력된 수치·품목명·도면 주기만 그대로 인용하세요.\n"
             "2. 획일적인 고정 기준 범위(예: 110~230)를 기계적으로 나열하지 말고, 이 프로젝트의 실제 품목 구성·연장·규모·도면 주기 관점에서 구체적으로 이상하거나 누락된 점에 집중하세요.\n"
-            "3. 아래 4개 소제목으로 깔끔한 한국어 감리 소견을 작성하세요:\n"
+            "3. 긴 줄글 대신 핵심 표(마크다운 테이블)와 짧은 글머리 기호(-) 위주로 간결하게 정리하세요.\n"
+            "4. 반드시 아래 4개 소제목을 정확히 사용해 작성하세요:\n"
             "   [1] 공종별 물량·규모 타당성 및 이상치 진단\n"
-            "   [2] 공종별 세부 품목 누락 · 품셈 규격 적정성 점검 (제공된 세부 품목 리스트를 보고 빠진 연계·부대 품목을 구체적으로 지적)\n"
+            "   [2] 공종별 세부 품목 누락 · 품셈 규격 적정성 점검\n"
             "   [3] CAD 도면 주기(설계강도·철근강종·강재·공법) ↔ 산출서 정합성 점검\n"
-            "   [4] 검출 오류 우선 조치 TOP 3 및 설계사 질의 포인트"
+            "   [4] 검출 오류 우선 조치 TOP 3 및 설계사 질의 포인트 (표 형식 권장: | 순위 | 대상 공종·항목 | 핵심 문제 | 설계사 질의·조치사항 |)"
         )
         eff_len = user_length_m or quantity_analysis.get("user_length_m") or quantity_analysis.get("detected_length_m")
         trades_compact = []
