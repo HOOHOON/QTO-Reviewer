@@ -1,5 +1,9 @@
 # 변경 이력 (CHANGELOG)
 
+## v2.2.2
+- **공식 `README.md` 신설 및 `README_사용법.md` 정비**: 프로그램 개요, 설치 준비, 3단계 사용방법, 결과 파일 3종 비교, 자동 업데이트 안내 및 6대 유의사항 정리
+- GitHub 릴리즈 배포 ZIP 및 자동 업데이트 목록에 `README.md` 포함
+
 ## v2.2.1
 - **사내 공용 IP 대응 무제한 Git 자동 업데이트**: `api.github.com` 60회/시간 제한에 걸리지 않도록 GitHub Releases 리다이렉트 및 `raw.githubusercontent.com` 직접 확인 방식으로 개선
 

@@ -43,6 +43,7 @@ SAFE_UPDATE_FILES = (
     "requirements.txt",
     "VERSION",
     "CHANGELOG.md",
+    "README.md",
     "README_사용법.md",
     "실행하기.bat",
     "서버모드_실행.bat",

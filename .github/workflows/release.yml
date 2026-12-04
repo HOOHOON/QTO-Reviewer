@@ -22,6 +22,7 @@ jobs:
           mkdir -p "${PKG_DIR}"
           cp -r qto_reviewer docs "${PKG_DIR}/"
           cp run_review.py requirements.txt VERSION CHANGELOG.md update_config.json 실행하기.bat 서버모드_실행.bat "${PKG_DIR}/"
+          if [ -f README.md ]; then cp README.md "${PKG_DIR}/"; fi
           if [ -f README_사용법.md ]; then cp README_사용법.md "${PKG_DIR}/"; fi
           # Remove any __pycache__ inside package
           find "${PKG_DIR}" -name "__pycache__" -type d -exec rm -rf {} +

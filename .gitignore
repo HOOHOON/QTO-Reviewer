@@ -35,6 +35,7 @@ ai_settings.json
 update_token.txt
 
 # 내부 전용 작업 스크립트·체크포인트 (공개 저장소 제외)
+AGENTS.md
 split_log.txt
 split_pdf.py
 docs/CHECKPOINT_현재상태_및_고도화로드맵.md
