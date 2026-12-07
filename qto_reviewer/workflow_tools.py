@@ -111,33 +111,39 @@ def normalize_text_key(text: str) -> str:
     return s[:80]
 
 
+def _clean_spec_token(val: Any) -> str:
+    """Strip embedded quantities like '(12.345)' and prefixes like '집계표:'/'산출근거:'."""
+    s = str(val or "").strip()
+    s = re.sub(r"\s*\([\d.,+\-\s]+[a-zA-Z㎥㎡%]*\)\s*", " ", s)
+    s = re.sub(r"^(?:집계표|산출근거|원천|도면|엑셀|수량)\s*[:：]\s*", "", s)
+    s = re.sub(r"\s+", " ", s).strip()
+    return s
+
+
 def _extract_cause_signature(issue: AuditIssue) -> Tuple[str, str]:
     """
     Build a concise human-readable grouping key + label for '동일 수정사항 모아보기'.
-    Groups issues that share the same category and underlying root pattern (e.g., same spec,
-    same error token, or same file/sheet rule).
+    Groups issues that share the same category and underlying root cause without splitting
+    on per-row numeric quantities or cell positions.
     """
     cat = issue.category or "기타"
     blob = f"{issue.item_name} {issue.current_value} {issue.expected_value} {issue.formula_or_expr}"
     m_spec = _SPEC_RE.search(blob)
-    if cat in ("CAD단위중량오기", "CAD표총길이계산오류", "CAD할증계산오류"):
+    if cat in ("CAD단위중량오기", "CAD표총길이계산오류", "CAD할증계산오류", "CAD→엑셀이기오류"):
         spec = m_spec.group(0).upper() if m_spec else normalize_text_key(issue.item_name) or "재료표"
         return (f"{cat}::{spec}", f"{cat} ({spec})")
     if cat == "수식에러":
         err_tok = str(issue.current_value or "").strip() or "수식에러"
         return (f"{cat}::{err_tok}", f"{cat} ({err_tok})")
     if cat in ("품셈등급불일치", "집계표규격불일치", "레미콘규격불일치"):
-        pair = f"{str(issue.current_value).strip()}→{str(issue.expected_value).strip()}"
-        if len(pair) <= 36 and pair != "→":
+        c_tok = _clean_spec_token(issue.current_value)
+        e_tok = _clean_spec_token(issue.expected_value)
+        if c_tok and e_tok:
+            pair = f"{c_tok} → {e_tok}"
             return (f"{cat}::{pair}", f"{cat} ({pair})")
-    if cat in ("숨김행·열합산", "숨김행참조", "숨김시트참조", "SUM범위누락", "수식열하드코딩", "집계표미반영의심"):
-        fn = os.path.basename(issue.file_name or "") or "파일"
-        return (f"{cat}::{fn}", f"{cat} · {fn}")
-    if m_spec:
-        spec = m_spec.group(0).upper()
-        return (f"{cat}::{spec}", f"{cat} ({spec})")
-    fn = os.path.basename(issue.file_name or "") or "기타"
-    return (f"{cat}::{fn}", f"{cat} · {fn}")
+        return (f"{cat}::all", cat)
+    # All other structural/formula/unit/rounding/quantity categories group cleanly by category itself
+    return (f"{cat}::all", cat)
 
 
 def summarize_issue_groups(issues: List[AuditIssue]) -> List[Dict[str, Any]]:

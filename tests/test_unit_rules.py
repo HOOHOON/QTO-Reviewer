@@ -472,6 +472,26 @@ class TestUniversalParsers(unittest.TestCase):
             self.assertTrue(delete_ignore_pattern(td, rule["id"]))
             self.assertEqual(len(load_ignore_patterns(td)), 0)
 
+    def test_cause_grouping_aggregates_concrete_spec_and_grade_with_embedded_quantities(self):
+        from qto_reviewer.models import AuditIssue
+        from qto_reviewer.workflow_tools import summarize_issue_groups
+
+        issues = [
+            AuditIssue("R-1", "확정오류", "CROSS-FILE", "레미콘규격불일치", "총괄.xlsx", "", "자재집계", "D10", "레미콘", "25-27-15 (12.345)", "25-27-12 (12.345)", 0, "㎥", "", "오집계", "수정"),
+            AuditIssue("R-2", "확정오류", "CROSS-FILE", "레미콘규격불일치", "총괄.xlsx", "", "자재집계", "D18", "레미콘", "25-27-15 (98.765)", "25-27-12 (98.765)", 0, "㎥", "", "오집계", "수정"),
+            AuditIssue("R-3", "확정오류", "CROSS-FILE", "레미콘규격불일치", "총괄2.xlsx", "", "자재집계", "E4", "레미콘", "25-24-15 (33.1)", "25-24-12 (33.1)", 0, "㎥", "", "오집계", "수정"),
+            AuditIssue("G-1", "확정오류", "EXCEL", "품셈등급불일치", "구조.xlsx", "", "집계", "G5", "철근", "집계표:보통 (4.12)", "산출근거:복잡", "", "ton", "", "불일치", "수정"),
+            AuditIssue("G-2", "확정오류", "EXCEL", "품셈등급불일치", "구조.xlsx", "", "집계", "G9", "철근", "집계표:보통 (19.8)", "산출근거:복잡", "", "ton", "", "불일치", "수정"),
+            AuditIssue("H-1", "확정오류", "EXCEL", "숨김행·열합산", "토공1.xlsx", "", "집계", "I10", "토공", 100, 80, -20, "m3", "", "숨김", "수정"),
+            AuditIssue("H-2", "확정오류", "EXCEL", "숨김행·열합산", "토공2.xlsx", "", "집계", "I12", "토공", 50, 40, -10, "m3", "", "숨김", "수정"),
+        ]
+        groups = summarize_issue_groups(issues)
+        by_label = {g["label"]: g["count"] for g in groups}
+        self.assertEqual(by_label.get("레미콘규격불일치 (25-27-15 → 25-27-12)"), 2)
+        self.assertEqual(by_label.get("레미콘규격불일치 (25-24-15 → 25-24-12)"), 1)
+        self.assertEqual(by_label.get("품셈등급불일치 (보통 → 복잡)"), 2)
+        self.assertEqual(by_label.get("숨김행·열합산"), 2)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

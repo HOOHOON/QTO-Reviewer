@@ -31,12 +31,8 @@ from .rule_builder import delete_custom_rule_pack, save_custom_rule_pack
 from .runner import load_report_sqlite, run_project_review, update_report_sqlite
 from .updater import (
     apply_release_zip_update,
-    check_for_updates,
     get_current_version,
     get_startup_update_status,
-    load_update_config,
-    mask_update_config,
-    save_update_config,
     start_startup_update_check_async,
     wait_for_startup_update_status,
 )
@@ -605,6 +601,23 @@ HTML_PAGE = r"""<!DOCTYPE html>
   .btn-ghost:hover { background: rgba(255,255,255,0.26); }
   .kpi-bar { display: flex; gap: 7px; padding: 7px 18px; background: #eef2f7; border-bottom: 1px solid var(--border); align-items: center; flex-wrap: wrap; }
   .kpi { background: var(--card); border: 1px solid var(--border); border-radius: 8px; padding: 4px 11px; min-width: 84px; }
+  .kpi.clickable { cursor: pointer; transition: 0.12s; user-select: none; }
+  .kpi.clickable:hover { border-color: #94a3b8; transform: translateY(-1px); box-shadow: 0 2px 6px rgba(15,23,42,0.08); }
+  .kpi.err.active-filter { background: #fef2f2; border-color: #dc2626; box-shadow: 0 0 0 2px rgba(220,38,38,0.2); }
+  .kpi.warn.active-filter { background: #fffbeb; border-color: #d97706; box-shadow: 0 0 0 2px rgba(217,119,6,0.2); }
+  .export-wrap { position: relative; display: inline-flex; }
+  .export-menu { display: none; position: absolute; right: 0; top: calc(100% + 5px); z-index: 60; background: #fff; border: 1px solid #cbd5e1; border-radius: 10px; box-shadow: 0 12px 32px rgba(15,23,42,0.18); padding: 10px; width: 245px; flex-direction: column; gap: 7px; }
+  .export-menu.open { display: flex; }
+  .export-menu-lbl { font-size: 11px; font-weight: 700; color: #475569; margin-bottom: -3px; }
+  .export-menu select { width: 100%; padding: 5px 7px; border: 1px solid #93c5fd; background: #eff6ff; color: #1e3a8a; border-radius: 6px; font-size: 12px; font-weight: 600; }
+  .export-menu .btn { width: 100%; text-align: left; }
+  .sync-split { display: inline-flex; border: 1px solid var(--primary); border-radius: 6px; overflow: hidden; background: #fff; }
+  .sync-split button { border: none; background: transparent; padding: 4px 8px; font-size: 11.5px; font-weight: 600; color: var(--primary); cursor: pointer; }
+  .sync-split button:hover { background: #eef4fa; }
+  .sync-split .sync-auto-seg { border-left: 1px solid #cbd5e1; color: #64748b; padding: 4px 7px; }
+  .sync-split.auto-on { border-color: #16a34a; background: #f0fdf4; }
+  .sync-split.auto-on button { color: #166534; }
+  .sync-split.auto-on .sync-auto-seg { background: #dcfce7; border-left-color: #86efac; color: #15803d; font-weight: 700; }
   .kpi .k-lbl { font-size: 10.5px; color: var(--muted); }
   .kpi .k-val { font-size: 15px; font-weight: 700; }
   .kpi.err .k-val { color: var(--red); }
@@ -868,12 +881,11 @@ HTML_PAGE = r"""<!DOCTYPE html>
   </div>
   <div class="hdr-right">
     <input class="user-input" id="reviewerName" placeholder="👤 내 이름(선택)" onchange="saveReviewerName()" title="팀 협업 시 수정자/담당자로 기록될 본인 이름 (혼자 쓸 땐 비워두셔도 됩니다)" />
-    <span class="env-pill" id="envOda">CAD</span>
-    <span class="env-pill" id="envExcel">Excel</span>
-    <span class="env-pill" id="envAi">AI</span>
+    <span class="env-pill" id="envOda" style="display:none">CAD</span>
+    <span class="env-pill" id="envExcel" style="display:none">Excel</span>
+    <span class="env-pill" id="envAi" style="display:none">AI</span>
     <span class="env-pill" id="statusPill">준비 완료</span>
     <button class="btn btn-ghost" onclick="openHelp()">❓ 사용법</button>
-    <button class="btn btn-ghost" onclick="openSettings('cache')" title="ODA 변환 도면·엑셀 변환·ZIP 임시파일 캐시 용량 정리">🧹 용량 정리</button>
     <button class="btn btn-ghost" onclick="openSettings('ai')">⚙️ 설정</button>
   </div>
 </header>
@@ -907,7 +919,7 @@ HTML_PAGE = r"""<!DOCTYPE html>
 </div>
 
 <div class="toolbar">
-  <label>빠른 선택:
+  <label id="presetWrap" style="display:none">빠른 선택:
     <select id="presetSelect" onchange="onPresetChange()"><option value="">-- 샘플/폴더 --</option></select>
   </label>
   <label>폴더:
@@ -924,24 +936,31 @@ HTML_PAGE = r"""<!DOCTYPE html>
 
 <div class="kpi-bar">
   <div class="kpi"><div class="k-lbl">엑셀 / CAD</div><div class="k-val"><span id="kExcel">0</span> / <span id="kCad">0</span></div></div>
-  <div class="kpi err"><div class="k-lbl">🔴 확정오류</div><div class="k-val" id="kErr">0</div></div>
-  <div class="kpi warn"><div class="k-lbl">🟡 검토필요</div><div class="k-val" id="kWarn">0</div></div>
+  <div class="kpi err clickable" id="kpiErrCard" onclick="toggleSevFilter('확정오류')" title="클릭: 확정오류만 필터링 (다시 클릭 시 전체)"><div class="k-lbl">🔴 확정오류</div><div class="k-val" id="kErr">0</div></div>
+  <div class="kpi warn clickable" id="kpiWarnCard" onclick="toggleSevFilter('검토필요')" title="클릭: 검토필요만 필터링 (다시 클릭 시 전체)"><div class="k-lbl">🟡 검토필요</div><div class="k-val" id="kWarn">0</div></div>
   <div class="kpi ok"><div class="k-lbl">✅ 채택 / 반영완료</div><div class="k-val"><span id="kAcc">0</span> / <span id="kDone">0</span></div></div>
   <div class="kpi-actions">
     <select id="historySelect" onchange="loadHistory(this.value)" style="padding:5px 7px;border:1px solid var(--border);border-radius:6px;font-size:12px;">
       <option value="">🕒 검토 이력</option>
     </select>
-    <select id="exportScope" title="내보낼 이슈 범위 선택 (수정지시서·공유리포트·검토표시본 공통 적용)" style="padding:5px 7px;border:1px solid #93c5fd;background:#eff6ff;color:#1e3a8a;border-radius:6px;font-size:12px;font-weight:600;">
-      <option value="accepted">📤 출력: 채택 전체</option>
-      <option value="requested_only">🔴 출력: 수정요청만</option>
-      <option value="open_only">⏳ 출력: 미처리만</option>
-      <option value="diff_active">🚨 출력: 미반영+신규만</option>
-      <option value="all">📋 출력: 제외 포함 전체</option>
-    </select>
-    <button class="btn btn-teal" onclick="exportHtmlReport()" title="팀원 PC에 설치 없이 더블클릭으로 열어보는 단일 HTML 리포트(CAD 도면 하이라이트 포함)">🌐 공유 리포트(.html)</button>
-    <button class="btn btn-green" onclick="exportOrder()">📥 수정지시서(.xlsx)</button>
-    <button class="btn btn-outline" onclick="exportAnnotated()">📥 검토표시본</button>
-    <button class="btn btn-outline" id="openOutBtn" onclick="openOutputFolder()" title="저장된 수정지시서·공유리포트·검토표시본 폴더 열기">📂 결과폴더</button>
+    <button class="btn btn-green" onclick="exportOrder()">📥 수정지시서(.xlsx)<span id="orderScopeTag" style="font-size:10.5px;opacity:.9;"></span></button>
+    <div class="export-wrap" id="exportWrap">
+      <button type="button" class="btn btn-teal" id="exportMenuBtn" onclick="toggleExportMenu(event)">📤 내보내기 ▾</button>
+      <div class="export-menu" id="exportMenu" onclick="event.stopPropagation()">
+        <div class="export-menu-lbl">출력 대상 범위 (모든 내보내기 공통)</div>
+        <select id="exportScope" onchange="onExportScopeChange()">
+          <option value="accepted">채택 전체 (기본)</option>
+          <option value="requested_only">🔴 수정요청만</option>
+          <option value="open_only">⏳ 미처리만 (검토중+요청)</option>
+          <option value="diff_active">🚨 재검토 미반영+신규만</option>
+          <option value="all">📋 제외 포함 전체</option>
+        </select>
+        <button class="btn btn-green" onclick="closeExportMenu();exportOrder()">📥 수정지시서 (.xlsx)</button>
+        <button class="btn btn-teal" onclick="closeExportMenu();exportHtmlReport()" title="팀원 PC에 설치 없이 더블클릭으로 열어보는 단일 HTML 리포트">🌐 공유 리포트 (.html)</button>
+        <button class="btn btn-outline" onclick="closeExportMenu();exportAnnotated()">📥 원본보존 검토표시본</button>
+        <button class="btn btn-outline" id="openOutBtn" onclick="closeExportMenu();openOutputFolder()">📂 결과폴더 열기</button>
+      </div>
+    </div>
   </div>
 </div>
 
@@ -957,8 +976,10 @@ HTML_PAGE = r"""<!DOCTYPE html>
       <input type="file" id="mergeJsonInput" accept=".json,.qto.json" style="display:none" onchange="mergeQtoJson(this)" />
     </label>
     <button class="btn btn-outline" style="padding:4px 9px;font-size:11.5px;" onclick="copyCollabLink()" title="같은 사내망 팀원에게 공유할 실시간 협업 주소 복사">🔗 협업 링크</button>
-    <button class="btn btn-outline" style="padding:4px 9px;font-size:11.5px;" onclick="syncSharedRun()" title="팀원이 수정한 최신 상태·메모 즉시 불러오기">🔄 동기화</button>
-    <button type="button" class="autosync-btn" id="autoSyncBtn" onclick="toggleAutoSync()" title="15초마다 팀원의 변경사항을 자동으로 반영합니다">⏱ 자동동기화</button>
+    <div class="sync-split" id="syncSplitWrap">
+      <button type="button" onclick="syncSharedRun()" title="팀원이 수정한 최신 상태·메모 즉시 불러오기">🔄 동기화</button>
+      <button type="button" class="sync-auto-seg" id="autoSyncBtn" onclick="toggleAutoSync()" title="15초마다 팀원 변경사항 자동 동기화 켜기/끄기">⏱ 자동</button>
+    </div>
   </div>
 </div>
 
@@ -977,12 +998,7 @@ HTML_PAGE = r"""<!DOCTYPE html>
       </div>
     </div>
     <div class="filter-bar">
-      <select id="fSev" onchange="renderIssueList()">
-        <option value="">전체 등급</option>
-        <option value="확정오류">🔴 확정오류</option>
-        <option value="검토필요">🟡 검토필요</option>
-        <option value="참고알림">🔵 참고알림</option>
-      </select>
+      <input type="hidden" id="fSev" value="" />
       <input type="hidden" id="fSt" value="" />
       <select id="fDomain" onchange="renderIssueList()" title="업무 영역별 분류">
         <option value="">전체 업무</option>
@@ -992,7 +1008,6 @@ HTML_PAGE = r"""<!DOCTYPE html>
         <option value="물량·총괄표">📊 물량·총괄표</option>
         <option value="반올림·참고">📝 반올림·참고</option>
       </select>
-      <input type="hidden" id="fSrc" value="" />
       <input type="text" id="fSearch" placeholder="파일·시트·유형·담당자·메모 검색..." oninput="renderIssueList()" style="flex:1" />
     </div>
     <div class="st-filter-row" id="stFilterRow">
@@ -1465,11 +1480,21 @@ async function init() {
   document.getElementById('verTag').textContent = 'v' + (HEALTH.version || '2.1.0');
 
   const odaEl = document.getElementById('envOda');
-  odaEl.textContent = HEALTH.oda_available ? 'CAD: ODA OK' : 'CAD: ODA 미설치';
-  odaEl.className = 'env-pill ' + (HEALTH.oda_available ? 'ok' : 'warn');
+  if (HEALTH.oda_available) {
+    odaEl.style.display = 'none';
+  } else {
+    odaEl.textContent = 'CAD 변환기 미설치';
+    odaEl.className = 'env-pill warn';
+    odaEl.style.display = 'inline-block';
+  }
   const exEl = document.getElementById('envExcel');
-  exEl.textContent = HEALTH.excel_com_available ? 'Excel: OK' : 'Excel: 미설치';
-  exEl.className = 'env-pill ' + (HEALTH.excel_com_available ? 'ok' : 'warn');
+  if (HEALTH.excel_com_available) {
+    exEl.style.display = 'none';
+  } else {
+    exEl.textContent = 'Excel 미설치';
+    exEl.className = 'env-pill warn';
+    exEl.style.display = 'inline-block';
+  }
   updateAiBadge(HEALTH.ai);
 
   if (!HEALTH.is_local_client) {
@@ -1478,12 +1503,14 @@ async function init() {
   }
 
   const sel = document.getElementById('presetSelect');
+  const pWrap = document.getElementById('presetWrap');
   sel.innerHTML = '<option value="">-- 샘플/폴더 --</option>';
   pre.projects.forEach(p => {
     const opt = document.createElement('option');
     opt.value = p.path; opt.textContent = p.name;
     sel.appendChild(opt);
   });
+  if (pWrap) pWrap.style.display = pre.projects.length > 0 ? 'flex' : 'none';
   if (pre.projects.length > 0 && !document.getElementById('projectDir').value) {
     sel.value = pre.projects[0].path;
     document.getElementById('projectDir').value = pre.projects[0].path;
@@ -1638,9 +1665,9 @@ function updateAiBadge(ai) {
   if (ai && ai.configured) {
     el.textContent = `AI: ${ai.provider}`;
     el.className = 'env-pill ok';
+    el.style.display = 'inline-block';
   } else {
-    el.textContent = 'AI: 오프라인';
-    el.className = 'env-pill';
+    el.style.display = 'none';
   }
 }
 
@@ -2363,12 +2390,44 @@ async function syncSharedRun(silent = false) {
   }
 }
 
+function toggleExportMenu(ev) {
+  if (ev) ev.stopPropagation();
+  const m = document.getElementById('exportMenu');
+  if (m) m.classList.toggle('open');
+}
+
+function closeExportMenu() {
+  const m = document.getElementById('exportMenu');
+  if (m) m.classList.remove('open');
+}
+
+function onExportScopeChange() {
+  const sc = _getSelectedExportScope();
+  const tag = document.getElementById('orderScopeTag');
+  const map = { requested_only: ' · 요청만', open_only: ' · 미처리', diff_active: ' · 미반영+신규', all: ' · 전체' };
+  if (tag) tag.textContent = map[sc] || '';
+}
+
+function toggleSevFilter(sev) {
+  const el = document.getElementById('fSev');
+  if (!el) return;
+  el.value = (el.value === sev) ? '' : sev;
+  const errC = document.getElementById('kpiErrCard');
+  const warnC = document.getElementById('kpiWarnCard');
+  if (errC) errC.classList.toggle('active-filter', el.value === '확정오류');
+  if (warnC) warnC.classList.toggle('active-filter', el.value === '검토필요');
+  renderIssueList();
+}
+
+document.addEventListener('click', () => closeExportMenu());
+
 function setAutoSync(on, quiet = false) {
   AUTO_SYNC_ON = !!on;
   const btn = document.getElementById('autoSyncBtn');
+  const wrap = document.getElementById('syncSplitWrap');
+  if (wrap) wrap.classList.toggle('auto-on', AUTO_SYNC_ON);
   if (btn) {
-    btn.classList.toggle('on', AUTO_SYNC_ON);
-    btn.textContent = AUTO_SYNC_ON ? '🟢 자동동기화 켜짐' : '⏱ 자동동기화';
+    btn.textContent = AUTO_SYNC_ON ? '🟢 자동' : '⏱ 자동';
   }
   if (AUTO_SYNC_TIMER) { clearInterval(AUTO_SYNC_TIMER); AUTO_SYNC_TIMER = null; }
   if (AUTO_SYNC_ON) {
@@ -2526,11 +2585,20 @@ function renderRowStatusButtons(i) {
   </div>${i.assignee ? `<div style="font-size:10px;color:#475569;margin-top:2px;">👤 ${esc(i.assignee)}</div>` : ''}`;
 }
 
+function cleanSpecToken(val) {
+  return String(val ?? '')
+    .trim()
+    .replace(/\s*\([\d.,+\-\s]+[a-zA-Z㎥㎡%]*\)\s*/g, ' ')
+    .replace(/^(?:집계표|산출근거|원천|도면|엑셀|수량)\s*[:：]\s*/, '')
+    .replace(/\s+/g, ' ')
+    .trim();
+}
+
 function getCauseGroupInfo(i) {
   const cat = i.category || '기타';
   const blob = `${i.item_name || ''} ${i.current_value ?? ''} ${i.expected_value ?? ''} ${i.formula_or_expr || ''}`;
   const mSpec = blob.match(/\b(?:[HD]\d{2}|SHD\d{2}|SD\d{3}|25-\d{2}-\d{2,3}|H-\d+x\d+(?:x\d+x\d+)?|LS-\d+x\d+x\d+|#[A-Z0-9\/!]+)\b/i);
-  if (['CAD단위중량오기', 'CAD표총길이계산오류', 'CAD할증계산오류'].includes(cat)) {
+  if (['CAD단위중량오기', 'CAD표총길이계산오류', 'CAD할증계산오류', 'CAD→엑셀이기오류'].includes(cat)) {
     const sp = mSpec ? mSpec[0].toUpperCase() : (i.item_name || '재료표').slice(0, 18);
     return { key: `${cat}::${sp}`, label: `${cat} (${sp})` };
   }
@@ -2539,17 +2607,15 @@ function getCauseGroupInfo(i) {
     return { key: `${cat}::${tok}`, label: `${cat} (${tok})` };
   }
   if (['품셈등급불일치', '집계표규격불일치', '레미콘규격불일치'].includes(cat)) {
-    const pair = `${String(i.current_value ?? '').trim()}→${String(i.expected_value ?? '').trim()}`;
-    if (pair.length <= 36 && pair !== '→') return { key: `${cat}::${pair}`, label: `${cat} (${pair})` };
+    const cTok = cleanSpecToken(i.current_value);
+    const eTok = cleanSpecToken(i.expected_value);
+    if (cTok && eTok) {
+      const pair = `${cTok} → ${eTok}`;
+      return { key: `${cat}::${pair}`, label: `${cat} (${pair})` };
+    }
+    return { key: `${cat}::all`, label: cat };
   }
-  if (['숨김행·열합산', '숨김행참조', '숨김시트참조', 'SUM범위누락', '수식열하드코딩', '집계표미반영의심'].includes(cat)) {
-    return { key: `${cat}::${i.file_name || ''}`, label: `${cat} · ${i.file_name || ''}` };
-  }
-  if (mSpec) {
-    const sp = mSpec[0].toUpperCase();
-    return { key: `${cat}::${sp}`, label: `${cat} (${sp})` };
-  }
-  return { key: `${cat}::${i.file_name || '기타'}`, label: `${cat} · ${i.file_name || '기타'}` };
+  return { key: `${cat}::all`, label: cat };
 }
 
 function renderIssueRowHtml(i) {
@@ -2672,11 +2738,12 @@ function renderIssueList() {
       ? { key: 'file::' + (i.file_name || '기타'), label: i.file_name || '기타 파일' }
       : getCauseGroupInfo(i);
     if (!gMap[info.key]) {
-      gMap[info.key] = { key: info.key, label: info.label, items: [], topSev: i.severity, diffSum: 0, hasNum: false, unit: '' };
+      gMap[info.key] = { key: info.key, label: info.label, items: [], files: new Set(), topSev: i.severity, diffSum: 0, hasNum: false, unit: '' };
       groups.push(gMap[info.key]);
     }
     const g = gMap[info.key];
     g.items.push(i);
+    if (i.file_name) g.files.add(i.file_name);
     if ((sevRank[i.severity] ?? 9) < (sevRank[g.topSev] ?? 9)) g.topSev = i.severity;
     if (i.diff_value !== '' && i.diff_value !== null && !isNaN(Number(i.diff_value))) {
       g.diffSum += Number(i.diff_value);
@@ -2698,6 +2765,9 @@ function renderIssueList() {
     const isOpen = !!EXPANDED_GROUPS[g.key];
     const doneCnt = g.items.filter(x => x.status === '반영완료' || x.status === '제외').length;
     const reqCnt = g.items.filter(x => x.status === '수정요청').length;
+    const fileCntBadge = (VIEW_MODE === 'cause' && g.files.size > 1)
+      ? `<span style="font-size:10.5px;color:#475569;font-weight:600;">· 파일 ${g.files.size}개</span>`
+      : '';
     const diffTxt = g.hasNum && Math.abs(g.diffSum) > 1e-6
       ? `<span style="font-size:11px;color:#b91c1c;font-weight:700;">(${g.diffSum > 0 ? '+' : ''}${fmtNum(g.diffSum, 2)} ${esc(g.unit)})</span>`
       : '';
@@ -2710,6 +2780,7 @@ function renderIssueList() {
               ${sevBadge(g.topSev)}
               <span>${esc(g.label)}</span>
               <span class="badge b-st">${g.items.length}건</span>
+              ${fileCntBadge}
               ${doneCnt ? `<span class="badge b-ok">처리 ${doneCnt}</span>` : ''}
               ${reqCnt ? `<span class="badge b-err">요청 ${reqCnt}</span>` : ''}
               ${diffTxt}
@@ -2898,6 +2969,7 @@ window.addEventListener('mouseup', () => {
 
 window.addEventListener('keydown', e => {
   if (e.key === 'Escape') {
+    closeExportMenu();
     closeCadZoomModal();
     closeExcelZoomModal();
     closeDiffModal();
@@ -4228,12 +4300,6 @@ class WorkbenchHandler(BaseHTTPRequestHandler):
         elif parsed.path == "/api/startup_update":
             self._send_json(wait_for_startup_update_status(timeout=5.0))
 
-        elif parsed.path == "/api/update_check":
-            self._send_json(check_for_updates(timeout=5))
-
-        elif parsed.path == "/api/update_config":
-            self._send_json(mask_update_config(load_update_config()))
-
         elif parsed.path == "/api/presets":
             projects = []
             if os.path.isdir(WORKSPACE_ROOT):
@@ -4964,9 +5030,6 @@ class WorkbenchHandler(BaseHTTPRequestHandler):
                 self._send_json(res)
             except Exception as exc:
                 self._send_json({"ok": False, "error": str(exc)}, 400)
-
-        elif parsed.path == "/api/update_config":
-            self._send_json(mask_update_config(save_update_config(body)))
 
         elif parsed.path == "/api/update_apply":
             try:
