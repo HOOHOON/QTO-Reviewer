@@ -11,6 +11,7 @@ from openpyxl.styles import Alignment, Border, Font, PatternFill, Side
 
 from .cad_geometry import render_dxf_region_svg
 from .models import AuditIssue, ReviewReport
+from .workflow_tools import filter_issues_by_scope, summarize_issue_groups
 
 _ILLEGAL_XML_RE = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\ufffe\uffff]")
 
@@ -43,7 +44,12 @@ def _write_safe_cell(ws, row: int, col: int, val: Any):
     return cell
 
 
-def export_revision_order_excel(report: ReviewReport, out_path: str, only_accepted: bool = False) -> str:
+def export_revision_order_excel(
+    report: ReviewReport,
+    out_path: str,
+    only_accepted: bool = False,
+    scope: str = "",
+) -> str:
     """Export a clean, A4-landscape print-ready Revision Order (수정지시서) Excel workbook."""
     os.makedirs(os.path.dirname(os.path.abspath(out_path)), exist_ok=True)
     wb = openpyxl.Workbook()
@@ -87,9 +93,21 @@ def export_revision_order_excel(report: ReviewReport, out_path: str, only_accept
         ws.page_setup.fitToWidth = 1
         ws.page_setup.fitToHeight = 0
 
-    issues = [i for i in report.issues if (i.accepted or not only_accepted)]
+    if scope:
+        issues = filter_issues_by_scope(report.issues, scope)
+    else:
+        issues = [i for i in report.issues if (i.accepted or not only_accepted)]
     sev_order = {"확정오류": 0, "검토필요": 1, "참고알림": 2}
     issues.sort(key=lambda x: (sev_order.get(x.severity, 9), x.source, x.file_name, x.sheet_or_drawing, x.location))
+
+    scope_labels = {
+        "all": "전체 검출 이슈",
+        "accepted": "채택 이슈만 (제외 항목 미포함)",
+        "requested_only": "🔴 수정요청 항목만",
+        "open_only": "미처리 항목만 (검토중 + 수정요청)",
+        "diff_active": "재검토 미반영 + 신규 항목만",
+    }
+    scope_desc = scope_labels.get(scope, "채택 이슈만" if only_accepted else "전체 검출 이슈")
 
     cnt_err = sum(1 for i in issues if i.severity == "확정오류")
     cnt_warn = sum(1 for i in issues if i.severity == "검토필요")
@@ -106,6 +124,7 @@ def export_revision_order_excel(report: ReviewReport, out_path: str, only_accept
         ("검토 파일 수", f"엑셀 {len(report.audited_excel_files)}개 / CAD {len(report.audited_cad_files)}개 (제외된 백업·구버전·비수량 파일 {len(report.skipped_files)}개)"),
         ("스캔 통계", f"검토 시트 {report.stats.get('audited_sheets',0)}개 (숨김시트 {report.stats.get('skipped_hidden_sheets',0)}개, 비출력시트 {report.stats.get('skipped_nonprint_sheets',0)}개 제외) / 표시행 {report.stats.get('audited_rows',0):,}행 / CAD 재료표 행 {len(report.cad_material_tables)}건"),
         ("검출 이슈 요약", f"총 {len(issues)}건 — 🔴 확정오류 {cnt_err}건 / 🟡 검토필요 {cnt_warn}건 / 🔵 참고알림 {cnt_info}건"),
+        ("출력 대상 범위", scope_desc),
     ]
     for idx, (k, v) in enumerate(rows1, 4):
         c1, c2 = _write_safe_cell(ws1, idx, 1, k), _write_safe_cell(ws1, idx, 2, v)
@@ -159,6 +178,52 @@ def export_revision_order_excel(report: ReviewReport, out_path: str, only_accept
         ws2.row_dimensions[r_idx].height = 52
 
     ws2.auto_filter.ref = f"A3:T{max(3, len(issues) + 3)}"
+
+    # Sheet 2-B: 유형별_묶음요약 (Same-cause grouped overview for fast executive/designer communication)
+    ws_grp = wb.create_sheet("유형별_묶음요약")
+    grp_headers = [
+        "No", "등급", "업무 구분", "동일 수정사항 묶음", "건수", "관련 파일 수",
+        "대표 위치 (최대 5곳)", "합계 증감", "상태 분포", "대표 수정지시 사항"
+    ]
+    grp_widths = [5, 10, 14, 30, 8, 11, 34, 15, 22, 44]
+    setup_sheet(ws_grp, f"동일 수정사항 묶음 요약 — {report.project_name} ({scope_desc})", 3, grp_headers, grp_widths)
+    grouped = summarize_issue_groups(issues)
+    for g_idx, g in enumerate(grouped, 1):
+        r_g = g_idx + 3
+        st_parts = [f"{k} {v}" for k, v in g["status_counts"].items() if v > 0]
+        diff_txt = f"{g['diff_sum']:+,.3f} {'/'.join(g['units'])}".strip() if g["diff_sum"] != "" else "-"
+        g_vals = [
+            g_idx,
+            g["severity"],
+            g["domain"],
+            g["label"],
+            g["count"],
+            len(g["files"]),
+            ", ".join(g["locations"]),
+            diff_txt,
+            " / ".join(st_parts),
+            g["sample_instruction"],
+        ]
+        for c_idx, val in enumerate(g_vals, 1):
+            cell = _write_safe_cell(ws_grp, r_g, c_idx, val)
+            cell.border = border
+            if c_idx == 2:
+                if val == "확정오류":
+                    cell.font, cell.fill = font_red, fill_err
+                elif val == "검토필요":
+                    cell.font, cell.fill = font_amber, fill_warn
+                else:
+                    cell.font, cell.fill = font_blue, fill_info
+            else:
+                cell.font = font_bold if c_idx in (1, 4, 5) else font_body
+            if c_idx in (1, 2, 3, 5, 6):
+                cell.alignment = Alignment(horizontal="center", vertical="center", wrap_text=True)
+            elif c_idx == 8:
+                cell.alignment = Alignment(horizontal="right", vertical="center", wrap_text=True)
+            else:
+                cell.alignment = Alignment(horizontal="left", vertical="center", wrap_text=True)
+        ws_grp.row_dimensions[r_g].height = 38
+    ws_grp.auto_filter.ref = f"A3:J{max(3, len(grouped) + 3)}"
 
     # Sheet 3: CAD_재료표_검산내역
     ws3 = wb.create_sheet("CAD_재료표_검산내역")
@@ -307,7 +372,12 @@ def export_revision_order_excel(report: ReviewReport, out_path: str, only_accept
     return out_path
 
 
-def export_annotated_excels_com(report: ReviewReport, out_dir: str, only_accepted: bool = True) -> List[str]:
+def export_annotated_excels_com(
+    report: ReviewReport,
+    out_dir: str,
+    only_accepted: bool = True,
+    scope: str = "",
+) -> List[str]:
     """
     Create '검토표시본' copies of original Excel files using Windows Excel COM (win32com),
     so embedded WMF CAD sketches, DrawingML shapes, print areas, and formulas are 100% preserved!
@@ -318,9 +388,10 @@ def export_annotated_excels_com(report: ReviewReport, out_dir: str, only_accepte
     by_file: Dict[str, List[AuditIssue]] = defaultdict(list)
     cell_coord_re = re.compile(r"\b([A-Z]{1,3}\d+)\b")
 
-    for it in report.issues:
-        if only_accepted and not it.accepted:
-            continue
+    target_issues = filter_issues_by_scope(report.issues, scope) if scope else [
+        it for it in report.issues if (it.accepted or not only_accepted)
+    ]
+    for it in target_issues:
         if it.file_path and os.path.exists(it.file_path) and it.file_path.lower().endswith((".xlsx", ".xlsm", ".xls")):
             by_file[it.file_path].append(it)
 
@@ -384,14 +455,22 @@ def export_annotated_excels_com(report: ReviewReport, out_dir: str, only_accepte
     return saved_files
 
 
-def export_standalone_html_report(report: ReviewReport, out_path: str, only_accepted: bool = False) -> str:
+def export_standalone_html_report(
+    report: ReviewReport,
+    out_path: str,
+    only_accepted: bool = False,
+    scope: str = "",
+) -> str:
     """
     Export a single, 100% self-contained interactive HTML report (.html) including
     issue filtering, search, team status/comments, AND pre-rendered CAD SVG highlight views!
     Teammates can double-click this 1 file with ZERO software installed.
     """
     os.makedirs(os.path.dirname(os.path.abspath(out_path)), exist_ok=True)
-    issues = [i for i in report.issues if (i.accepted or not only_accepted)]
+    if scope:
+        issues = filter_issues_by_scope(report.issues, scope)
+    else:
+        issues = [i for i in report.issues if (i.accepted or not only_accepted)]
     sev_order = {"확정오류": 0, "검토필요": 1, "참고알림": 2}
     issues.sort(key=lambda x: (sev_order.get(x.severity, 9), x.source, x.file_name, x.sheet_or_drawing, x.location))
 

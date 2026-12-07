@@ -312,6 +312,9 @@ def run_project_review(
         quantity_analysis=quantity_analysis,
     )
 
+    from .workflow_tools import apply_ignore_patterns_to_report
+    apply_ignore_patterns_to_report(report, cache_root)
+
     emit("4/4 단계 · 검토 결과 저장 중", f"총 {len(all_issues)}건 검출 · 이력 DB 기록 중...", 97, step=4, trade="결과 저장")
     db_path = os.path.join(cache_root, "review_history.db")
     run_id = _save_report_sqlite(report, db_path)

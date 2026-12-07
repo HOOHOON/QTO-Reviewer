@@ -375,6 +375,103 @@ class TestUniversalParsers(unittest.TestCase):
             self.assertTrue(os.path.exists(db_f))
             self.assertTrue(os.path.exists(ai_f))
 
+    def test_rereview_diff_engine_normalization_row_shift_and_inheritance(self):
+        from qto_reviewer.models import AuditIssue, ReviewReport
+        from qto_reviewer.workflow_tools import compare_reports, normalize_filename_for_match
+
+        self.assertEqual(
+            normalize_filename_for_match("토공수량_v1.xlsx"),
+            normalize_filename_for_match("토공수량_v2_수정_20260315.xlsx"),
+        )
+        baseline = ReviewReport(
+            project_dir="/tmp/p1", project_name="샘플A_1차", rule_packs=["common_ks"],
+            issues=[
+                # 1. Resolved in rev2
+                AuditIssue("EX-1", "확정오류", "EXCEL", "수식에러", "구조물_v1.xlsx", "", "집계", "E10", "콘크리트", "#REF!", 0, "", "m3", "=A1", "에러", "수정", status="수정요청", assignee="김과장"),
+                # 2. Persisted with row shift + versioned filename
+                AuditIssue("EX-2", "확정오류", "EXCEL", "숨김행·열합산", "토공수량_v1.xlsx", "", "토공집계", "I186", "절토량", 120.0, 100.0, -20.0, "m3", "=SUM(I10:I185)", "숨김행포함", "제외요망", status="수정요청", assignee="이대리", comment="설계사 확인중"),
+                # 3. Persisted & previously dismissed -> should inherit '제외'
+                AuditIssue("EX-3", "검토필요", "EXCEL", "정수단위소수표기", "토공수량_v1.xlsx", "", "부대공", "G22", "맨홀", 1.5, 2, 0.5, "개소", "", "소수", "확인", accepted=False, status="제외", comment="분할시공 정상"),
+            ],
+            quantity_analysis={"totals": {"concrete_m3": 1000.0, "rebar_ton": 120.0, "formwork_m2": 2500.0, "earthwork_m3": 5000.0}},
+        )
+        current = ReviewReport(
+            project_dir="/tmp/p2", project_name="샘플A_2차", rule_packs=["common_ks"],
+            issues=[
+                # Matched to EX-2 via row-shift fuzzy match (I186 -> I189, v1 -> v2_수정)
+                AuditIssue("EX-10", "확정오류", "EXCEL", "숨김행·열합산", "토공수량_v2_수정.xlsx", "", "토공집계", "I189", "절토량", 120.0, 100.0, -20.0, "m3", "=SUM(I10:I188)", "숨김행포함", "제외요망"),
+                # Matched to EX-3 -> inherit 제외
+                AuditIssue("EX-11", "검토필요", "EXCEL", "정수단위소수표기", "토공수량_v2_수정.xlsx", "", "부대공", "G22", "맨홀", 1.5, 2, 0.5, "개소", "", "소수", "확인"),
+                # Newly introduced issue
+                AuditIssue("EX-12", "확정오류", "CAD", "CAD단위중량오기", "배근도_rev2.dwg", "", "철근표", "H13", "H13", 0.900, 0.995, 0.095, "ton", "", "단위중량오기", "KS적용"),
+            ],
+            quantity_analysis={"totals": {"concrete_m3": 980.0, "rebar_ton": 115.0, "formwork_m2": 2500.0, "earthwork_m3": 5000.0}},
+        )
+        diff = compare_reports(current, baseline.to_dict(), inherit_decisions=True)
+        self.assertEqual(diff["counts"]["해결됨"], 1)
+        self.assertEqual(diff["counts"]["미반영"], 1)
+        self.assertEqual(diff["counts"]["제외승계"], 1)
+        self.assertEqual(diff["counts"]["신규"], 1)
+        self.assertEqual(len(diff["resolved_issues"]), 1)
+        self.assertEqual(current.issues[0].assignee, "이대리")
+        self.assertIn("설계사 확인중", current.issues[0].comment)
+        self.assertEqual(current.issues[1].status, "제외")
+        self.assertFalse(current.issues[1].accepted)
+        self.assertEqual(current.issues[2].meta.get("diff_status"), "신규")
+        conc_delta = next(q for q in diff["quantity_deltas"] if q["key"] == "concrete_m3")
+        self.assertEqual(conc_delta["delta"], -20.0)
+
+    def test_ignore_patterns_memory_and_export_scope_and_grouped_sheet(self):
+        import tempfile
+        import openpyxl
+        from qto_reviewer.models import AuditIssue, ReviewReport
+        from qto_reviewer.workflow_tools import (
+            add_ignore_pattern,
+            apply_ignore_patterns_to_report,
+            delete_ignore_pattern,
+            filter_issues_by_scope,
+            is_core_issue,
+            load_ignore_patterns,
+        )
+        from qto_reviewer.exporter import export_revision_order_excel
+
+        with tempfile.TemporaryDirectory() as td:
+            i_req = AuditIssue("A-1", "확정오류", "CAD", "CAD단위중량오기", "도면1.dwg", "", "재료표", "H13", "H13 철근", 0.9, 0.995, 0.095, "ton", "", "오기", "수정", status="수정요청")
+            i_done = AuditIssue("A-2", "확정오류", "CAD", "CAD단위중량오기", "도면2.dwg", "", "재료표", "H13", "H13 철근", 0.9, 0.995, 0.095, "ton", "", "오기", "수정", status="반영완료")
+            i_det = AuditIssue("A-3", "검토필요", "EXCEL", "정수단위소수표기", "산출_v1.xlsx", "", "집계", "D5", "가설재", 1.5, 2, 0.5, "개소", "", "소수", "확인", status="검토중")
+
+            self.assertTrue(is_core_issue(i_req))
+            self.assertFalse(is_core_issue(i_det))
+
+            # Save project ignore rule for i_det and verify auto-apply on revised filename
+            rule = add_ignore_pattern(td, i_det.to_dict(), project_name="샘플프로젝트", scope="project", reason="정상 반올림", created_by="테스터")
+            self.assertEqual(len(load_ignore_patterns(td)), 1)
+
+            rep = ReviewReport(project_dir=td, project_name="샘플프로젝트_v2", rule_packs=["common_ks"], issues=[i_req, i_done, i_det])
+            cnt = apply_ignore_patterns_to_report(rep, td)
+            self.assertEqual(cnt, 1)
+            self.assertEqual(i_det.status, "제외")
+            self.assertFalse(i_det.accepted)
+            self.assertTrue(i_det.meta.get("auto_ignored"))
+
+            # Verify export scopes
+            self.assertEqual(len(filter_issues_by_scope(rep.issues, "requested_only")), 1)
+            self.assertEqual(len(filter_issues_by_scope(rep.issues, "accepted")), 2)
+            self.assertEqual(len(filter_issues_by_scope(rep.issues, "all")), 3)
+
+            # Verify Excel export with requested_only scope AND 유형별_묶음요약 sheet
+            out_xlsx = os.path.join(td, "order_req.xlsx")
+            export_revision_order_excel(rep, out_xlsx, scope="requested_only")
+            wb = openpyxl.load_workbook(out_xlsx, data_only=True)
+            self.assertIn("유형별_묶음요약", wb.sheetnames)
+            self.assertEqual(wb["수정지시서(검토의견서)"].cell(4, 2).value, "A-1")
+            self.assertIsNone(wb["수정지시서(검토의견서)"].cell(5, 2).value)
+            self.assertEqual(wb["유형별_묶음요약"].cell(4, 5).value, 1)
+            wb.close()
+
+            self.assertTrue(delete_ignore_pattern(td, rule["id"]))
+            self.assertEqual(len(load_ignore_patterns(td)), 0)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

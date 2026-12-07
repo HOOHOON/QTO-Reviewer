@@ -40,6 +40,15 @@ from .updater import (
     start_startup_update_check_async,
     wait_for_startup_update_status,
 )
+from .workflow_tools import (
+    add_ignore_pattern,
+    clear_diff_from_report,
+    compare_reports,
+    delete_ignore_pattern,
+    filter_issues_by_scope,
+    load_ignore_patterns,
+    match_ignore_pattern,
+)
 
 WORKSPACE_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 OUTPUT_ROOT = os.path.join(WORKSPACE_ROOT, "output")
@@ -650,6 +659,66 @@ HTML_PAGE = r"""<!DOCTYPE html>
   table.xl-grid td.xl-gap, table.xl-grid th.xl-gap { background: #f1f5f9; color: #94a3b8; text-align: center; padding: 2px 5px; font-weight: 700; }
   .filter-bar { padding: 7px 9px; border-bottom: 1px solid var(--border); display: flex; gap: 6px; flex-wrap: wrap; align-items: center; background: #fafbfd; }
   .filter-bar select, .filter-bar input { padding: 4px 7px; font-size: 12px; border: 1px solid var(--border); border-radius: 5px; }
+  .st-filter-row { padding: 5px 9px; border-bottom: 1px solid var(--border); display: flex; gap: 5px; flex-wrap: wrap; align-items: center; background: #f8fafc; }
+  .st-chip { display: inline-flex; align-items: center; gap: 4px; padding: 3px 9px; border-radius: 99px; border: 1px solid #cbd5e1; background: #fff; color: #475569; font-size: 11.5px; font-weight: 600; cursor: pointer; transition: 0.12s; }
+  .st-chip:hover { background: #eef4fa; border-color: #93c5fd; color: #1e3a8a; }
+  .st-chip.active { background: var(--primary); color: #fff; border-color: var(--primary); }
+  .st-chip .cnt { font-size: 10.5px; padding: 0 5px; border-radius: 99px; background: rgba(15,23,42,0.08); }
+  .st-chip.active .cnt { background: rgba(255,255,255,0.22); color: #fff; }
+  .row-st-group { display: inline-flex; gap: 3px; align-items: center; flex-wrap: nowrap; }
+  .row-st-btn { padding: 2px 5px; border-radius: 4px; border: 1px solid #cbd5e1; background: #fff; color: #64748b; font-size: 10.5px; font-weight: 700; cursor: pointer; line-height: 1.25; transition: 0.1s; white-space: nowrap; }
+  .row-st-btn:hover { border-color: #94a3b8; color: #1e293b; background: #f1f5f9; }
+  .row-st-btn.act-req { background: #dc2626; border-color: #dc2626; color: #fff; }
+  .row-st-btn.act-done { background: #16a34a; border-color: #16a34a; color: #fff; }
+  .row-st-btn.act-excl { background: #64748b; border-color: #64748b; color: #fff; }
+  .detail-quickbar { display: flex; align-items: center; justify-content: space-between; gap: 8px; flex-wrap: wrap; margin-top: 8px; padding: 7px 10px; background: #f8fafc; border: 1px solid var(--border); border-radius: 8px; }
+  .status-pills { display: flex; gap: 5px; flex-wrap: wrap; align-items: center; }
+  .st-btn { padding: 5px 10px; border-radius: 6px; border: 1px solid #cbd5e1; background: #fff; color: #334155; font-size: 12px; font-weight: 700; cursor: pointer; transition: 0.12s; }
+  .st-btn:hover { background: #f1f5f9; border-color: #94a3b8; }
+  .st-btn.active.st-pending { background: #e2e8f0; border-color: #64748b; color: #1e293b; box-shadow: inset 0 0 0 1px #64748b; }
+  .st-btn.active.st-req { background: #dc2626; border-color: #b91c1c; color: #fff; }
+  .st-btn.active.st-done { background: #16a34a; border-color: #15803d; color: #fff; }
+  .st-btn.active.st-excl { background: #475569; border-color: #334155; color: #fff; }
+  tr.issue-row.done-row { background: #f7fdf9; }
+  tr.issue-row.done-row.selected { background: #dcfce7; }
+  .mode-bar { padding: 6px 9px; border-bottom: 1px solid var(--border); display: flex; gap: 6px; flex-wrap: wrap; align-items: center; justify-content: space-between; background: #f1f5f9; }
+  .seg-group { display: inline-flex; background: #e2e8f0; border-radius: 7px; padding: 2px; gap: 2px; }
+  .seg-btn { padding: 3px 8px; border: none; border-radius: 5px; background: transparent; color: #475569; font-size: 11.5px; font-weight: 700; cursor: pointer; transition: 0.12s; white-space: nowrap; }
+  .seg-btn.active { background: #fff; color: var(--primary); box-shadow: 0 1px 2px rgba(15,23,42,0.12); }
+  .core-toggle { padding: 3px 9px; border-radius: 99px; border: 1px solid #93c5fd; background: #eff6ff; color: #1d4ed8; font-size: 11.5px; font-weight: 700; cursor: pointer; white-space: nowrap; }
+  .core-toggle.all-mode { background: #fff; border-color: #cbd5e1; color: #475569; }
+  .mini-prog { display: flex; align-items: center; gap: 6px; font-size: 11px; font-weight: 700; color: #334155; white-space: nowrap; }
+  .mini-prog-track { width: 66px; height: 6px; background: #cbd5e1; border-radius: 99px; overflow: hidden; }
+  .mini-prog-fill { height: 100%; width: 0%; background: #16a34a; border-radius: 99px; transition: width 0.2s; }
+  .diff-banner { display: none; padding: 7px 10px; background: #fffbeb; border-bottom: 1px solid #fde68a; font-size: 11.5px; }
+  .diff-banner.show { display: block; }
+  .diff-top { display: flex; align-items: center; justify-content: space-between; gap: 6px; flex-wrap: wrap; margin-bottom: 5px; }
+  .diff-chips { display: flex; gap: 4px; flex-wrap: wrap; align-items: center; }
+  .diff-chip { padding: 2px 8px; border-radius: 99px; border: 1px solid #f59e0b; background: #fff; color: #92400e; font-size: 11px; font-weight: 700; cursor: pointer; }
+  .diff-chip.active { background: #d97706; color: #fff; border-color: #b45309; }
+  .diff-tag { display: inline-block; padding: 1px 5px; border-radius: 4px; font-size: 10px; font-weight: 700; margin-left: 3px; vertical-align: middle; }
+  .dt-persist { background: #fee2e2; color: #b91c1c; }
+  .dt-new { background: #dbeafe; color: #1d4ed8; }
+  .dt-changed { background: #fef3c7; color: #92400e; }
+  .dt-excl { background: #e2e8f0; color: #475569; }
+  .dt-autoign { background: #f1f5f9; color: #64748b; border: 1px solid #cbd5e1; }
+  tr.grp-hdr { background: #edf2f7; cursor: pointer; border-top: 2px solid #cbd5e1; }
+  tr.grp-hdr:hover { background: #e2e8f0; }
+  tr.grp-hdr td { padding: 7px 8px; font-weight: 700; color: #1e293b; }
+  .grp-hdr-inner { display: flex; align-items: center; justify-content: space-between; gap: 8px; flex-wrap: wrap; }
+  .grp-title { display: flex; align-items: center; gap: 6px; min-width: 0; }
+  .grp-actions { display: inline-flex; gap: 3px; align-items: center; flex-shrink: 0; }
+  .grp-btn { padding: 2px 6px; border-radius: 4px; border: 1px solid #94a3b8; background: #fff; color: #334155; font-size: 10.5px; font-weight: 700; cursor: pointer; }
+  .grp-btn:hover { background: #1f4e78; color: #fff; border-color: #1f4e78; }
+  .grp-btn.g-req:hover { background: #dc2626; border-color: #dc2626; color: #fff; }
+  .grp-btn.g-done:hover { background: #16a34a; border-color: #16a34a; color: #fff; }
+  .grp-btn.g-excl:hover { background: #475569; border-color: #475569; color: #fff; }
+  .autosync-btn { padding: 4px 9px; font-size: 11.5px; border-radius: 6px; border: 1px solid #cbd5e1; background: #fff; color: #475569; font-weight: 600; cursor: pointer; }
+  .autosync-btn.on { background: #dcfce7; border-color: #22c55e; color: #166534; }
+  .toast-box { position: fixed; right: 20px; bottom: 20px; z-index: 250; background: #0f172a; color: #fff; padding: 10px 15px; border-radius: 8px; font-size: 12.5px; font-weight: 600; box-shadow: 0 10px 30px rgba(0,0,0,0.3); opacity: 0; pointer-events: none; transform: translateY(10px); transition: 0.2s; max-width: 380px; }
+  .toast-box.show { opacity: 1; transform: translateY(0); }
+  .fast-chk { display: inline-flex; align-items: center; gap: 4px; font-size: 11.5px; font-weight: 600; color: #334155; cursor: pointer; user-select: none; }
+  .kb-hint { font-size: 10.5px; color: #64748b; margin-top: 3px; }
   .list-wrap { flex: 1; overflow-y: auto; }
   table { width: 100%; border-collapse: collapse; font-size: 12px; }
   th { position: sticky; top: 0; background: #f1f5f9; color: #334155; text-align: left; padding: 6px 7px; border-bottom: 1px solid var(--border); font-weight: 700; }
@@ -862,6 +931,13 @@ HTML_PAGE = r"""<!DOCTYPE html>
     <select id="historySelect" onchange="loadHistory(this.value)" style="padding:5px 7px;border:1px solid var(--border);border-radius:6px;font-size:12px;">
       <option value="">🕒 검토 이력</option>
     </select>
+    <select id="exportScope" title="내보낼 이슈 범위 선택 (수정지시서·공유리포트·검토표시본 공통 적용)" style="padding:5px 7px;border:1px solid #93c5fd;background:#eff6ff;color:#1e3a8a;border-radius:6px;font-size:12px;font-weight:600;">
+      <option value="accepted">📤 출력: 채택 전체</option>
+      <option value="requested_only">🔴 출력: 수정요청만</option>
+      <option value="open_only">⏳ 출력: 미처리만</option>
+      <option value="diff_active">🚨 출력: 미반영+신규만</option>
+      <option value="all">📋 출력: 제외 포함 전체</option>
+    </select>
     <button class="btn btn-teal" onclick="exportHtmlReport()" title="팀원 PC에 설치 없이 더블클릭으로 열어보는 단일 HTML 리포트(CAD 도면 하이라이트 포함)">🌐 공유 리포트(.html)</button>
     <button class="btn btn-green" onclick="exportOrder()">📥 수정지시서(.xlsx)</button>
     <button class="btn btn-outline" onclick="exportAnnotated()">📥 검토표시본</button>
@@ -874,18 +950,32 @@ HTML_PAGE = r"""<!DOCTYPE html>
   <div class="tab" id="tabQty" onclick="switchTab('qty')">📊 공종별 물량·타당성 <span id="qtyWarnBadge"></span></div>
   <div class="tab" id="tabCad" onclick="switchTab('cad')">CAD 재료표 KS 검산 (<span id="cadTblCnt">0</span>)</div>
   <div class="collab-bar">
+    <button class="btn btn-outline" style="padding:4px 9px;font-size:11.5px;border-color:#d97706;color:#b45309;" onclick="openDiffModal()" title="1차 검토 이력(또는 저장 파일)과 현재 수정본을 자동 비교해 해결됨/미반영/신규를 판정합니다">🔄 재검토 비교</button>
     <button class="btn btn-primary" style="padding:4px 10px;font-size:11.5px;" onclick="exportQtoJson()" title="현재 검토 결과와 체크·상태·메모를 파일(.qto.json)로 저장해 나중에 다시 이어서 볼 수 있습니다">💾 검토 저장</button>
     <label class="btn btn-outline" style="padding:4px 10px;font-size:11.5px;margin:0;cursor:pointer;" title="저장해 둔 검토 파일(.qto.json)을 불러오거나 팀원 검수 내용을 병합합니다">
       📂 불러오기 / 병합
       <input type="file" id="mergeJsonInput" accept=".json,.qto.json" style="display:none" onchange="mergeQtoJson(this)" />
     </label>
-    <button class="btn btn-outline" style="padding:4px 9px;font-size:11.5px;" onclick="copyCollabLink()" title="같은 사내망 팀원에게 공유할 실시간 협업 주소 복사">🔗 협업 링크 복사</button>
-    <button class="btn btn-outline" style="padding:4px 9px;font-size:11.5px;" onclick="syncSharedRun()" title="팀원이 수정한 최신 상태·메모 불러오기">🔄 동기화</button>
+    <button class="btn btn-outline" style="padding:4px 9px;font-size:11.5px;" onclick="copyCollabLink()" title="같은 사내망 팀원에게 공유할 실시간 협업 주소 복사">🔗 협업 링크</button>
+    <button class="btn btn-outline" style="padding:4px 9px;font-size:11.5px;" onclick="syncSharedRun()" title="팀원이 수정한 최신 상태·메모 즉시 불러오기">🔄 동기화</button>
+    <button type="button" class="autosync-btn" id="autoSyncBtn" onclick="toggleAutoSync()" title="15초마다 팀원의 변경사항을 자동으로 반영합니다">⏱ 자동동기화</button>
   </div>
 </div>
 
 <div class="main">
   <div class="pane-left" id="paneLeft">
+    <div class="mode-bar">
+      <div class="seg-group" id="viewModeGroup">
+        <button type="button" class="seg-btn active" data-mode="list" onclick="setViewMode('list')">📄 목록</button>
+        <button type="button" class="seg-btn" data-mode="cause" onclick="setViewMode('cause')" title="같은 오류 원인끼리 묶어 보고 한 번에 처리합니다">📦 동일 원인 묶기</button>
+        <button type="button" class="seg-btn" data-mode="file" onclick="setViewMode('file')" title="파일별로 묶어 담당자 배정 및 일괄 처리합니다">📁 파일별 묶기</button>
+      </div>
+      <button type="button" class="core-toggle" id="coreModeBtn" onclick="toggleCoreMode()" title="처음 검토할 때는 물량·금액에 바로 영향을 주는 핵심 항목만 집중해서 볼 수 있습니다">🎯 핵심만 보기</button>
+      <div class="mini-prog" title="반영완료 + 제외 처리 진행률">
+        <span id="progReviewTxt">처리 0/0</span>
+        <div class="mini-prog-track"><div class="mini-prog-fill" id="progReviewFill"></div></div>
+      </div>
+    </div>
     <div class="filter-bar">
       <select id="fSev" onchange="renderIssueList()">
         <option value="">전체 등급</option>
@@ -893,34 +983,37 @@ HTML_PAGE = r"""<!DOCTYPE html>
         <option value="검토필요">🟡 검토필요</option>
         <option value="참고알림">🔵 참고알림</option>
       </select>
-      <select id="fSt" onchange="renderIssueList()">
-        <option value="">전체 상태</option>
-        <option value="검토중">검토중</option>
-        <option value="수정요청">수정요청</option>
-        <option value="반영완료">반영완료</option>
-        <option value="제외">제외</option>
+      <input type="hidden" id="fSt" value="" />
+      <select id="fDomain" onchange="renderIssueList()" title="업무 영역별 분류">
+        <option value="">전체 업무</option>
+        <option value="수식·집계">📐 수식·집계</option>
+        <option value="규격·단위·중량">⚖️ 규격·단위·중량</option>
+        <option value="도면↔엑셀">🗺️ 도면↔엑셀</option>
+        <option value="물량·총괄표">📊 물량·총괄표</option>
+        <option value="반올림·참고">📝 반올림·참고</option>
       </select>
-      <select id="fSrc" onchange="renderIssueList()">
-        <option value="">전체 영역</option>
-        <option value="EXCEL">EXCEL</option>
-        <option value="CAD">CAD</option>
-        <option value="CAD-EXCEL">CAD-EXCEL</option>
-        <option value="CROSS-FILE">CROSS-FILE</option>
-        <option value="QUANTITY">물량타당성</option>
-        <option value="RULE-PACK">RULE-PACK</option>
-      </select>
+      <input type="hidden" id="fSrc" value="" />
       <input type="text" id="fSearch" placeholder="파일·시트·유형·담당자·메모 검색..." oninput="renderIssueList()" style="flex:1" />
     </div>
+    <div class="st-filter-row" id="stFilterRow">
+      <button type="button" class="st-chip active" data-st="" onclick="setStatusFilter('')">전체 <span class="cnt" id="cntStAll">0</span></button>
+      <button type="button" class="st-chip" data-st="검토중" onclick="setStatusFilter('검토중')">⏳ 검토중 <span class="cnt" id="cntStPending">0</span></button>
+      <button type="button" class="st-chip" data-st="수정요청" onclick="setStatusFilter('수정요청')">🔴 수정요청 <span class="cnt" id="cntStReq">0</span></button>
+      <button type="button" class="st-chip" data-st="반영완료" onclick="setStatusFilter('반영완료')">✅ 반영완료 <span class="cnt" id="cntStDone">0</span></button>
+      <button type="button" class="st-chip" data-st="제외" onclick="setStatusFilter('제외')">❌ 제외 <span class="cnt" id="cntStExcl">0</span></button>
+      <button type="button" class="st-chip" id="mineFilterBtn" onclick="toggleMineFilter()" title="상단 [👤 내 이름]과 일치하는 내 담당 항목만 보기">👤 내 담당만 <span class="cnt" id="cntMine">0</span></button>
+    </div>
+    <div class="diff-banner" id="diffBanner"></div>
     <div class="list-wrap">
       <table>
         <thead>
           <tr>
             <th style="width:30px">채택</th>
-            <th style="width:68px">등급</th>
-            <th style="width:66px">상태</th>
-            <th style="width:104px">유형</th>
+            <th style="width:66px">등급</th>
+            <th style="width:124px">바로 체크</th>
+            <th style="width:100px">유형</th>
             <th>파일 / 시트 / 위치</th>
-            <th style="width:88px">기존 → 적정</th>
+            <th style="width:86px">기존 → 적정</th>
           </tr>
         </thead>
         <tbody id="issueTbody">
@@ -1084,10 +1177,11 @@ HTML_PAGE = r"""<!DOCTYPE html>
       <button class="btn btn-outline" style="padding:3px 9px;" onclick="closeSettings()">닫기</button>
     </div>
 
-    <div class="modal-tabs">
-      <button class="modal-tab active" id="stabAi" onclick="switchSettingsTab('ai')">🤖 AI 심층 진단·문구 다듬기 (선택)</button>
-      <button class="modal-tab" id="stabRules" onclick="switchSettingsTab('rules')">📋 우리 팀 맞춤 체크 규칙 (선택)</button>
-      <button class="modal-tab" id="stabCache" onclick="switchSettingsTab('cache')">🧹 임시파일·용량 정리</button>
+    <div class="modal-tabs" style="flex-wrap:wrap;">
+      <button class="modal-tab active" id="stabAi" onclick="switchSettingsTab('ai')">🤖 AI 심층 진단 (선택)</button>
+      <button class="modal-tab" id="stabRules" onclick="switchSettingsTab('rules')">📋 우리 팀 맞춤 체크 규칙</button>
+      <button class="modal-tab" id="stabIgnores" onclick="switchSettingsTab('ignores')">🙈 반복 예외(오탐) 관리</button>
+      <button class="modal-tab" id="stabCache" onclick="switchSettingsTab('cache')">🧹 용량 정리</button>
     </div>
 
     <!-- Tab 1: Friendly AI Settings -->
@@ -1212,8 +1306,66 @@ HTML_PAGE = r"""<!DOCTYPE html>
         <button class="btn btn-primary" id="btnClearCache" onclick="clearCacheUI()" style="background:#dc2626;border-color:#dc2626;">🧹 선택한 임시파일 정리하기</button>
       </div>
     </div>
+
+    <!-- Tab 4: Project / Global Ignore Patterns (False-positive memory) -->
+    <div id="settingsPaneIgnores" style="display:none;">
+      <div class="info-box blue" style="margin-bottom:12px;">
+        <b>🙈 반복 예외(오탐) 자동 기억</b><br/>
+        검토 상세 화면에서 <b>[🙈 다음에도 제외]</b>를 눌러 등록한 패턴 목록입니다. 같은 프로젝트(또는 전체)를 다시 검토할 때 해당 패턴은 자동으로 <b>제외</b> 처리됩니다.
+      </div>
+      <div id="ignorePatternsHost" style="max-height:320px;overflow-y:auto;margin-bottom:10px;">목록 불러오는 중...</div>
+      <div style="display:flex;justify-content:flex-end;">
+        <button class="btn btn-outline" onclick="closeSettings()">닫기</button>
+      </div>
+    </div>
   </div>
 </div>
+
+<!-- Re-review Diff Comparison Modal -->
+<div class="modal-bg" id="diffModal" onclick="if(event.target===this) closeDiffModal()">
+  <div class="modal" style="width:560px;">
+    <div class="modal-hdr">
+      <h3 style="margin:0;">🔄 재검토 비교 (1차 검토 vs 현재 수정본)</h3>
+      <button class="btn btn-outline" style="padding:3px 9px;" onclick="closeDiffModal()">닫기</button>
+    </div>
+    <div class="info-box blue">
+      현재 열려 있는 수정본 검토 결과와 <b>이전(1차) 검토</b>를 자동 대조해 <b>✅ 해결됨 / 🚨 미반영 / 🆕 신규 발생 / ⏭️ 기존 제외 승계</b>를 판정합니다.<br/>
+      <i>(파일명의 _v2, _수정, 날짜 표기 차이나 행 번호 밀림도 자동으로 보정해 비교합니다.)</i>
+    </div>
+    <div class="form-row">
+      <label>① 저장된 검토 이력에서 비교 기준(1차 검토) 선택</label>
+      <select id="diffHistorySelect"><option value="">-- 이전 검토 이력 선택 --</option></select>
+    </div>
+    <div class="form-row">
+      <label>또는 ② 저장해 둔 검토 파일(.qto.json)로 비교</label>
+      <input type="file" id="diffJsonFile" accept=".json,.qto.json" />
+      <div class="hint">파일을 선택하면 위 이력 선택보다 파일이 우선 적용됩니다.</div>
+    </div>
+    <div class="form-row">
+      <label style="display:flex;align-items:center;gap:6px;cursor:pointer;font-weight:600;">
+        <input type="checkbox" id="diffInheritChk" checked style="width:auto;" />
+        1차 검토의 담당자·팀 메모·❌ 제외(오탐) 판단을 자동으로 이어받기
+      </label>
+    </div>
+    <div style="display:flex;gap:8px;justify-content:flex-end;margin-top:14px;">
+      <button class="btn btn-outline" onclick="closeDiffModal()">취소</button>
+      <button class="btn btn-primary" onclick="runDiffComparison()">🔍 재검토 비교 실행</button>
+    </div>
+  </div>
+</div>
+
+<!-- Resolved Issues Inspection Modal -->
+<div class="modal-bg" id="resolvedModal" onclick="if(event.target===this) closeResolvedModal()">
+  <div class="modal" style="width:820px;">
+    <div class="modal-hdr">
+      <h3 style="margin:0;">✅ 이번 수정본에서 해결된 항목 목록</h3>
+      <button class="btn btn-outline" style="padding:3px 9px;" onclick="closeResolvedModal()">닫기</button>
+    </div>
+    <div id="resolvedModalBody" style="max-height:66vh;overflow-y:auto;"></div>
+  </div>
+</div>
+
+<div class="toast-box" id="toastBox"></div>
 
 <script>
 let SESSION_ID = sessionStorage.getItem('qto_sid');
@@ -1227,6 +1379,55 @@ let SELECTED_ID = null;
 let HEALTH = {};
 let UPDATE_INFO = null;
 let ACTIVE_RUN_ID = null;
+let HISTORY_RUNS = [];
+let VIEW_MODE = 'list';        // 'list' | 'cause' | 'file'
+let CORE_ONLY = true;          // Beginner-friendly Core Review mode ON by default
+let MINE_ONLY = false;         // Filter issues assigned to current reviewer
+let DIFF_STATE = null;         // Active re-review comparison summary
+let DIFF_FILTER = '';          // '' | '미반영' | '신규' | '값변경' | '제외승계' | 'active'
+let EXPANDED_GROUPS = {};      // Accordion open state per group key
+let FAST_ADVANCE = localStorage.getItem('qto_fast_advance') === '1';
+let AUTO_SYNC_ON = false;
+let AUTO_SYNC_TIMER = null;
+let _TOAST_TIMER = null;
+
+const DETAIL_ONLY_CATS = new Set([
+  '정수단위소수표기', '중간반올림오차', '반올림수식불일치', 'CAD표단위혼용', '연계공종누락확인',
+]);
+const CAT_DOMAIN_MAP = {
+  '수식에러': '수식·집계', '숨김행·열합산': '수식·집계', '숨김행참조': '수식·집계',
+  '숨김시트참조': '수식·집계', 'SUM범위누락': '수식·집계', '수식열하드코딩': '수식·집계',
+  '타공종셀오참조': '수식·집계', '집계표미반영의심': '수식·집계', '산출식불일치': '수식·집계',
+  '중복규격행': '수식·집계', '외부링크불일치': '수식·집계',
+  'CAD단위중량오기': '규격·단위·중량', 'CAD표총길이계산오류': '규격·단위·중량', 'CAD할증계산오류': '규격·단위·중량',
+  '품셈등급불일치': '규격·단위·중량', '집계표규격불일치': '규격·단위·중량', '레미콘규격불일치': '규격·단위·중량',
+  '중량정수반올림오기': '규격·단위·중량', '단위혼용의심': '규격·단위·중량',
+  'CAD→엑셀이기오류': '도면↔엑셀', '도면↔수량공법불일치': '도면↔엑셀', '지층심도불일치': '도면↔엑셀',
+  '공종물량이상치': '물량·총괄표', '자재↔시공물량불일치': '물량·총괄표', '총괄표물량불일치': '물량·총괄표',
+  '정수단위소수표기': '반올림·참고', '중간반올림오차': '반올림·참고', '반올림수식불일치': '반올림·참고',
+  'CAD표단위혼용': '반올림·참고', '연계공종누락확인': '반올림·참고',
+};
+
+function showToast(msg, ms = 2800) {
+  const el = document.getElementById('toastBox');
+  if (!el) return;
+  el.textContent = msg;
+  el.classList.add('show');
+  if (_TOAST_TIMER) clearTimeout(_TOAST_TIMER);
+  _TOAST_TIMER = setTimeout(() => el.classList.remove('show'), ms);
+}
+
+function getIssueDomain(i) {
+  if (CAT_DOMAIN_MAP[i.category]) return CAT_DOMAIN_MAP[i.category];
+  if (i.severity === '참고알림') return '반올림·참고';
+  return '수식·집계';
+}
+
+function isCoreIssue(i) {
+  if (i.severity === '확정오류') return true;
+  if (i.severity === '참고알림') return false;
+  return !DETAIL_ONLY_CATS.has(i.category);
+}
 
 function apiFetch(url, opts = {}) {
   opts.headers = Object.assign({'X-Session-Id': SESSION_ID}, opts.headers || {});
@@ -1243,6 +1444,8 @@ function getReviewerName() {
 
 function saveReviewerName() {
   localStorage.setItem('qto_reviewer_name', document.getElementById('reviewerName').value.trim());
+  updateKPIs();
+  if (MINE_ONLY) renderIssueList();
 }
 
 let PACKS_LIST = [];
@@ -1296,6 +1499,7 @@ async function init() {
   if (sharedRun && /^\d+$/.test(sharedRun)) {
     await loadHistory(sharedRun);
     document.getElementById('statusPill').textContent = `협업 링크 #${sharedRun} 연결됨`;
+    setAutoSync(true, true);
   }
 
   // Show startup-once Git update check result (runs strictly 1 time on launch in background)
@@ -1329,15 +1533,16 @@ function openHelp() { document.getElementById('helpModal').classList.add('open')
 function closeHelp() { document.getElementById('helpModal').classList.remove('open'); }
 
 function refreshHistoryDropdown(runs) {
+  HISTORY_RUNS = runs || [];
   const hsel = document.getElementById('historySelect');
   hsel.innerHTML = '<option value="">🕒 검토 이력</option>';
-  runs.forEach(r => {
+  HISTORY_RUNS.forEach(r => {
     const opt = document.createElement('option');
     opt.value = r.id;
     opt.textContent = `#${r.id} [${r.date}] ${r.project_name} (${r.issue_count}건)`;
     hsel.appendChild(opt);
   });
-  renderRecentRunsCard(runs);
+  renderRecentRunsCard(HISTORY_RUNS);
 }
 
 function renderRecentRunsCard(runs) {
@@ -1670,18 +1875,42 @@ function switchTab(t) {
   document.getElementById('paneCad').style.display = t === 'cad' ? 'flex' : 'none';
 }
 
-function applyReport(data) {
+function applyReport(data, opts = {}) {
+  const prevRunId = ACTIVE_RUN_ID;
   REPORT = data;
   ACTIVE_RUN_ID = (REPORT.stats && REPORT.stats.run_id) ? REPORT.stats.run_id : null;
-  if (!SELECTED_ID || !REPORT.issues.some(x => x.issue_id === SELECTED_ID)) {
-    SELECTED_ID = REPORT.issues.length ? REPORT.issues[0].issue_id : null;
+  const isNewRun = prevRunId !== ACTIVE_RUN_ID;
+  if (isNewRun) {
+    EXPANDED_GROUPS = {};
+    DIFF_FILTER = '';
+    if (REPORT.stats && REPORT.stats.diff_summary) {
+      DIFF_STATE = Object.assign({ resolved_issues: [] }, REPORT.stats.diff_summary);
+    } else {
+      DIFF_STATE = null;
+    }
+    // Auto-fallback to All mode if a project has only detail/reference issues
+    const hasCore = (REPORT.issues || []).some(isCoreIssue);
+    if (CORE_ONLY && !hasCore && (REPORT.issues || []).length > 0) {
+      CORE_ONLY = false;
+    }
   }
   updateKPIs();
+  renderDiffBanner();
   renderIssueList();
+  if (!SELECTED_ID || !REPORT.issues.some(x => x.issue_id === SELECTED_ID) || (isNewRun && FILTERED_ISSUES.length && !FILTERED_ISSUES.some(x => x.issue_id === SELECTED_ID))) {
+    SELECTED_ID = FILTERED_ISSUES.length
+      ? FILTERED_ISSUES[0].issue_id
+      : (REPORT.issues.length ? REPORT.issues[0].issue_id : null);
+    renderIssueList();
+  }
   renderQtyDashboard();
   renderCadTables();
-  renderDetail();
-  document.getElementById('statusPill').textContent = `완료 (${REPORT.stats.elapsed_sec || 0}초, ${REPORT.issues.length}건)`;
+  if (!opts.skipDetail) renderDetail();
+  if (!opts.silent) {
+    const ignCnt = (REPORT.stats && REPORT.stats.auto_ignored_count) || 0;
+    const ignTxt = ignCnt > 0 ? ` · 자동제외 ${ignCnt}건` : '';
+    document.getElementById('statusPill').textContent = `완료 (${REPORT.stats.elapsed_sec || 0}초, ${REPORT.issues.length}건${ignTxt})`;
+  }
 }
 
 function fmtNum(v, d = 1) {
@@ -2097,10 +2326,67 @@ async function loadHistory(runId) {
   applyReport(data);
 }
 
-async function syncSharedRun() {
+async function syncSharedRun(silent = false) {
+  if (!ACTIVE_RUN_ID) {
+    if (!silent) alert('먼저 검토를 실행하거나 이력을 불러오세요.');
+    return;
+  }
+  try {
+    const res = await apiFetch('/api/history_load?id=' + encodeURIComponent(String(ACTIVE_RUN_ID)));
+    const data = await res.json();
+    if (!res.ok) {
+      if (!silent) alert(data.error || '동기화 실패');
+      return;
+    }
+    // Detect changes from teammates when running silently
+    let changedCnt = 0;
+    if (silent && REPORT && REPORT.issues && data.issues) {
+      const oldMap = {};
+      REPORT.issues.forEach(x => { oldMap[x.issue_id] = `${x.status}|${x.accepted}|${x.assignee}|${x.comment}|${x.instruction}`; });
+      data.issues.forEach(x => {
+        const sig = `${x.status}|${x.accepted}|${x.assignee}|${x.comment}|${x.instruction}`;
+        if (oldMap[x.issue_id] !== sig) changedCnt++;
+      });
+      if (changedCnt === 0) return;
+    }
+    const ae = document.activeElement;
+    const typingInDetail = ae && ['INPUT', 'TEXTAREA'].includes(ae.tagName) && ae.closest && ae.closest('#paneRight');
+    applyReport(data, { silent: true, skipDetail: !!typingInDetail });
+    if (silent && changedCnt > 0) {
+      showToast(`🔄 팀원 변경사항 ${changedCnt}건이 자동 반영되었습니다.`);
+    } else if (!silent) {
+      document.getElementById('statusPill').textContent = `공유 건 #${ACTIVE_RUN_ID} 최신 동기화 완료`;
+      showToast(`🔄 공유 건 #${ACTIVE_RUN_ID} 최신 동기화 완료`);
+    }
+  } catch (e) {
+    if (!silent) alert('동기화 오류: ' + e.message);
+  }
+}
+
+function setAutoSync(on, quiet = false) {
+  AUTO_SYNC_ON = !!on;
+  const btn = document.getElementById('autoSyncBtn');
+  if (btn) {
+    btn.classList.toggle('on', AUTO_SYNC_ON);
+    btn.textContent = AUTO_SYNC_ON ? '🟢 자동동기화 켜짐' : '⏱ 자동동기화';
+  }
+  if (AUTO_SYNC_TIMER) { clearInterval(AUTO_SYNC_TIMER); AUTO_SYNC_TIMER = null; }
+  if (AUTO_SYNC_ON) {
+    AUTO_SYNC_TIMER = setInterval(() => {
+      if (!ACTIVE_RUN_ID || document.hidden) return;
+      const ae = document.activeElement;
+      if (ae && ['INPUT', 'TEXTAREA'].includes(ae.tagName) && ae.closest && ae.closest('#paneRight')) return;
+      syncSharedRun(true);
+    }, 15000);
+    if (!quiet) showToast('🟢 사내 협업 자동동기화 켜짐 (15초마다 자동 갱신)');
+  } else if (!quiet) {
+    showToast('⏱ 자동동기화 꺼짐');
+  }
+}
+
+function toggleAutoSync() {
   if (!ACTIVE_RUN_ID) return alert('먼저 검토를 실행하거나 이력을 불러오세요.');
-  await loadHistory(String(ACTIVE_RUN_ID));
-  document.getElementById('statusPill').textContent = `공유 건 #${ACTIVE_RUN_ID} 최신 동기화 완료`;
+  setAutoSync(!AUTO_SYNC_ON);
 }
 
 async function copyCollabLink() {
@@ -2121,29 +2407,106 @@ async function copyCollabLink() {
   if (navigator.clipboard && navigator.clipboard.writeText) {
     try { await navigator.clipboard.writeText(link); } catch (e) {}
   }
+  setAutoSync(true, true);
   document.getElementById('statusPill').textContent = `사내 협업 활성화 (${host}:${port})`;
   alert(
     `팀원 실시간 협업 서버가 켜졌고 링크가 복사되었습니다:\n\n${link}\n\n` +
     `• 같은 사내망 팀원에게 이 주소를 메신저로 보내면 설치 없이 브라우저로 바로 접속해 함께 검수할 수 있습니다.\n` +
+    `• 자동동기화(15초 주기)도 자동으로 켜졌습니다.\n` +
     `• 이 프로그램을 닫으면 사내 협업 서버도 자동으로 종료됩니다.`
   );
 }
 
 function updateKPIs() {
   if (!REPORT) return;
+  const issues = REPORT.issues || [];
   document.getElementById('kExcel').textContent = REPORT.audited_excel_files.length;
   document.getElementById('kCad').textContent = REPORT.audited_cad_files.length;
-  document.getElementById('kErr').textContent = REPORT.issues.filter(i => i.severity === '확정오류').length;
-  document.getElementById('kWarn').textContent = REPORT.issues.filter(i => i.severity === '검토필요').length;
-  document.getElementById('kAcc').textContent = REPORT.issues.filter(i => i.accepted).length;
-  document.getElementById('kDone').textContent = REPORT.issues.filter(i => i.status === '반영완료').length;
+  document.getElementById('kErr').textContent = issues.filter(i => i.severity === '확정오류').length;
+  document.getElementById('kWarn').textContent = issues.filter(i => i.severity === '검토필요').length;
+  document.getElementById('kAcc').textContent = issues.filter(i => i.accepted).length;
+  document.getElementById('kDone').textContent = issues.filter(i => i.status === '반영완료').length;
   document.getElementById('cadTblCnt').textContent = REPORT.cad_material_tables.length;
+
+  const visibleBase = CORE_ONLY ? issues.filter(isCoreIssue) : issues;
+  const hiddenDetailCnt = issues.length - issues.filter(isCoreIssue).length;
+  const coreBtn = document.getElementById('coreModeBtn');
+  if (coreBtn) {
+    coreBtn.classList.toggle('all-mode', !CORE_ONLY);
+    coreBtn.textContent = CORE_ONLY
+      ? `🎯 핵심만 보기${hiddenDetailCnt > 0 ? ` (세부 ${hiddenDetailCnt}건 숨김)` : ''}`
+      : `🔍 전체(정밀) 보기 (${issues.length}건)`;
+  }
+
+  const setCnt = (id, v) => { const el = document.getElementById(id); if (el) el.textContent = v; };
+  setCnt('cntStAll', visibleBase.length);
+  setCnt('cntStPending', visibleBase.filter(i => (i.status || '검토중') === '검토중').length);
+  setCnt('cntStReq', visibleBase.filter(i => i.status === '수정요청').length);
+  setCnt('cntStDone', visibleBase.filter(i => i.status === '반영완료').length);
+  setCnt('cntStExcl', visibleBase.filter(i => i.status === '제외').length);
+  const myName = (document.getElementById('reviewerName').value || '').trim().toLowerCase();
+  setCnt('cntMine', myName ? visibleBase.filter(i => (i.assignee || '').trim().toLowerCase() === myName).length : 0);
+
+  // Progress bar (반영완료 + 제외 = 처리 완료)
+  const handled = visibleBase.filter(i => i.status === '반영완료' || i.status === '제외').length;
+  const tot = visibleBase.length;
+  const pct = tot > 0 ? Math.round((handled / tot) * 100) : 0;
+  const pTxt = document.getElementById('progReviewTxt');
+  const pFill = document.getElementById('progReviewFill');
+  if (pTxt) pTxt.textContent = `처리 ${handled}/${tot} (${pct}%)`;
+  if (pFill) pFill.style.width = pct + '%';
+}
+
+function setViewMode(mode) {
+  VIEW_MODE = mode;
+  document.querySelectorAll('#viewModeGroup .seg-btn').forEach(b => {
+    b.classList.toggle('active', b.dataset.mode === mode);
+  });
+  renderIssueList();
+}
+
+function toggleCoreMode() {
+  CORE_ONLY = !CORE_ONLY;
+  updateKPIs();
+  renderIssueList();
+}
+
+function toggleMineFilter() {
+  const myName = (document.getElementById('reviewerName').value || '').trim();
+  if (!MINE_ONLY && !myName) {
+    alert('먼저 오른쪽 위 [👤 내 이름(선택)] 칸에 본인 이름을 입력해 주세요.');
+    document.getElementById('reviewerName').focus();
+    return;
+  }
+  MINE_ONLY = !MINE_ONLY;
+  const btn = document.getElementById('mineFilterBtn');
+  if (btn) btn.classList.toggle('active', MINE_ONLY);
+  renderIssueList();
+}
+
+function setStatusFilter(st) {
+  const el = document.getElementById('fSt');
+  if (el) el.value = st;
+  document.querySelectorAll('#stFilterRow .st-chip[data-st]').forEach(btn => {
+    btn.classList.toggle('active', (btn.dataset.st || '') === st);
+  });
+  renderIssueList();
 }
 
 function sevBadge(s) {
   if (s === '확정오류') return '<span class="badge b-err">확정오류</span>';
   if (s === '검토필요') return '<span class="badge b-warn">검토필요</span>';
   return '<span class="badge b-info">참고알림</span>';
+}
+
+function diffBadge(i) {
+  const ds = i.meta && i.meta.diff_status;
+  if (!ds) return '';
+  if (ds === '미반영') return '<span class="diff-tag dt-persist" title="1차 검토에 이어 수정본에도 남아있는 오류">🚨미반영</span>';
+  if (ds === '신규') return '<span class="diff-tag dt-new" title="이번 수정본에서 새로 발생한 오류">🆕신규</span>';
+  if (ds === '값변경') return '<span class="diff-tag dt-changed" title="1차 대비 값이 변경되었으나 여전히 불일치">🔁값변경</span>';
+  if (ds === '제외승계') return '<span class="diff-tag dt-excl" title="1차 검토에서 제외(오탐) 처리되어 자동 승계됨">⏭️제외승계</span>';
+  return '';
 }
 
 function statusBadge(st) {
@@ -2153,42 +2516,218 @@ function statusBadge(st) {
   return '<span class="badge b-st">검토중</span>';
 }
 
+function renderRowStatusButtons(i) {
+  const st = i.status || '검토중';
+  const id = esc(i.issue_id);
+  return `<div class="row-st-group" onclick="event.stopPropagation()">
+    <button type="button" class="row-st-btn ${st==='수정요청'?'act-req':''}" title="수정요청 (다시 클릭 시 검토중)" onclick="setIssueStatus('${id}','수정요청',true)">요청</button>
+    <button type="button" class="row-st-btn ${st==='반영완료'?'act-done':''}" title="반영완료 / 검토완료 (다시 클릭 시 검토중)" onclick="setIssueStatus('${id}','반영완료',true)">✓완료</button>
+    <button type="button" class="row-st-btn ${st==='제외'?'act-excl':''}" title="제외(미채택) (다시 클릭 시 검토중)" onclick="setIssueStatus('${id}','제외',true)">제외</button>
+  </div>${i.assignee ? `<div style="font-size:10px;color:#475569;margin-top:2px;">👤 ${esc(i.assignee)}</div>` : ''}`;
+}
+
+function getCauseGroupInfo(i) {
+  const cat = i.category || '기타';
+  const blob = `${i.item_name || ''} ${i.current_value ?? ''} ${i.expected_value ?? ''} ${i.formula_or_expr || ''}`;
+  const mSpec = blob.match(/\b(?:[HD]\d{2}|SHD\d{2}|SD\d{3}|25-\d{2}-\d{2,3}|H-\d+x\d+(?:x\d+x\d+)?|LS-\d+x\d+x\d+|#[A-Z0-9\/!]+)\b/i);
+  if (['CAD단위중량오기', 'CAD표총길이계산오류', 'CAD할증계산오류'].includes(cat)) {
+    const sp = mSpec ? mSpec[0].toUpperCase() : (i.item_name || '재료표').slice(0, 18);
+    return { key: `${cat}::${sp}`, label: `${cat} (${sp})` };
+  }
+  if (cat === '수식에러') {
+    const tok = String(i.current_value || '수식에러').trim();
+    return { key: `${cat}::${tok}`, label: `${cat} (${tok})` };
+  }
+  if (['품셈등급불일치', '집계표규격불일치', '레미콘규격불일치'].includes(cat)) {
+    const pair = `${String(i.current_value ?? '').trim()}→${String(i.expected_value ?? '').trim()}`;
+    if (pair.length <= 36 && pair !== '→') return { key: `${cat}::${pair}`, label: `${cat} (${pair})` };
+  }
+  if (['숨김행·열합산', '숨김행참조', '숨김시트참조', 'SUM범위누락', '수식열하드코딩', '집계표미반영의심'].includes(cat)) {
+    return { key: `${cat}::${i.file_name || ''}`, label: `${cat} · ${i.file_name || ''}` };
+  }
+  if (mSpec) {
+    const sp = mSpec[0].toUpperCase();
+    return { key: `${cat}::${sp}`, label: `${cat} (${sp})` };
+  }
+  return { key: `${cat}::${i.file_name || '기타'}`, label: `${cat} · ${i.file_name || '기타'}` };
+}
+
+function renderIssueRowHtml(i) {
+  const autoIgnTag = (i.meta && i.meta.auto_ignored) ? '<span class="diff-tag dt-autoign" title="저장된 반복 예외 패턴에 의해 자동 제외됨">🙈자동제외</span>' : '';
+  return `
+    <tr class="issue-row ${i.issue_id === SELECTED_ID ? 'selected' : ''} ${i.accepted ? '' : 'rejected'} ${i.status === '반영완료' ? 'done-row' : ''}" data-issue-id="${esc(i.issue_id)}" onclick="selectIssue('${esc(i.issue_id)}')">
+      <td onclick="event.stopPropagation()">
+        <input type="checkbox" ${i.accepted ? 'checked' : ''} onchange="toggleIssueAccepted('${esc(i.issue_id)}', this.checked)" />
+      </td>
+      <td>${sevBadge(i.severity)}${diffBadge(i)}</td>
+      <td onclick="event.stopPropagation()">${renderRowStatusButtons(i)}</td>
+      <td><b>${esc(i.category)}</b>${autoIgnTag}<div style="font-size:10px;color:#6b7280">${esc(getIssueDomain(i))}</div></td>
+      <td><div style="font-weight:600">${esc(i.file_name)}</div><div style="color:#475569">${esc(i.sheet_or_drawing)} ! <b>${esc(i.location)}</b></div></td>
+      <td style="font-size:11px;text-align:right">${esc(i.current_value)}<br/>→ <b>${esc(i.expected_value)}</b></td>
+    </tr>`;
+}
+
+const _GROUP_KEYS = [];
+const _GROUP_ID_MAP = [];
+
+function toggleGroupExpand(gIdx) {
+  const gkey = _GROUP_KEYS[gIdx];
+  if (gkey === undefined) return;
+  EXPANDED_GROUPS[gkey] = !EXPANDED_GROUPS[gkey];
+  renderIssueList();
+}
+
+async function bulkUpdateGroup(gIdx, action) {
+  const ids = _GROUP_ID_MAP[gIdx] || [];
+  if (!ids.length) return;
+  const body = { issue_ids: ids, updated_by: getReviewerName() };
+  if (action === 'assign') {
+    const defName = (document.getElementById('reviewerName').value || '').trim();
+    const who = prompt(`이 묶음(${ids.length}건)에 일괄 배정할 담당자 이름을 입력하세요:\n(비우면 담당자 해제)`, defName);
+    if (who === null) return;
+    body.assignee = who.trim();
+  } else {
+    body.status = action;
+    body.accepted = action !== '제외';
+  }
+  const res = await apiFetch('/api/bulk_update_issues', {
+    method: 'POST', headers: {'Content-Type': 'application/json'},
+    body: JSON.stringify(body),
+  });
+  const data = await res.json();
+  if (!res.ok) return alert(data.error || '일괄 변경 실패');
+  const byId = {};
+  (data.issues || []).forEach(u => { byId[u.issue_id] = u; });
+  REPORT.issues.forEach(it => { if (byId[it.issue_id]) Object.assign(it, byId[it.issue_id]); });
+  updateKPIs();
+  renderIssueList();
+  if (SELECTED_ID && byId[SELECTED_ID]) syncDetailStatusUI(byId[SELECTED_ID]);
+  const msg = action === 'assign'
+    ? `👤 ${data.updated_count}건 담당자 일괄 지정됨 (${body.assignee || '해제'})`
+    : `✅ ${data.updated_count}건 일괄 상태 변경됨 (${action})`;
+  showToast(msg);
+  document.getElementById('statusPill').textContent = msg;
+}
+
 function renderIssueList() {
   const tbody = document.getElementById('issueTbody');
   if (!REPORT) return;
   const fSev = document.getElementById('fSev').value;
   const fSt = document.getElementById('fSt').value;
-  const fSrc = document.getElementById('fSrc').value;
+  const fDom = document.getElementById('fDomain') ? document.getElementById('fDomain').value : '';
   const q = document.getElementById('fSearch').value.trim().toLowerCase();
+  const myName = (document.getElementById('reviewerName').value || '').trim().toLowerCase();
 
   const filtered = REPORT.issues.filter(i => {
+    if (CORE_ONLY && !isCoreIssue(i)) return false;
     if (fSev && i.severity !== fSev) return false;
     if (fSt && (i.status || '검토중') !== fSt) return false;
-    if (fSrc && i.source !== fSrc) return false;
+    if (fDom && getIssueDomain(i) !== fDom) return false;
+    if (MINE_ONLY && myName && (i.assignee || '').trim().toLowerCase() !== myName) return false;
+    if (DIFF_FILTER) {
+      const ds = (i.meta && i.meta.diff_status) || '';
+      if (DIFF_FILTER === 'active') {
+        if (!['미반영', '값변경', '신규'].includes(ds)) return false;
+      } else if (ds !== DIFF_FILTER) {
+        return false;
+      }
+    }
     if (q) {
-      const blob = `${i.file_name} ${i.sheet_or_drawing} ${i.location} ${i.category} ${i.item_name} ${i.detail} ${i.assignee||''} ${i.comment||''}`.toLowerCase();
+      const blob = `${i.file_name} ${i.sheet_or_drawing} ${i.location} ${i.category} ${getIssueDomain(i)} ${i.item_name} ${i.detail} ${i.assignee||''} ${i.comment||''}`.toLowerCase();
       if (!blob.includes(q)) return false;
     }
     return true;
   });
 
+  // Priority sort: 확정오류 -> 검토필요 -> 참고알림, then larger |diff_value| first
+  const sevRank = { '확정오류': 0, '검토필요': 1, '참고알림': 2 };
+  filtered.sort((a, b) => {
+    const sr = (sevRank[a.severity] ?? 9) - (sevRank[b.severity] ?? 9);
+    if (sr !== 0) return sr;
+    const da = Math.abs(Number(a.diff_value) || 0);
+    const db = Math.abs(Number(b.diff_value) || 0);
+    if (db !== da) return db - da;
+    return (a.file_name || '').localeCompare(b.file_name || '');
+  });
+
   FILTERED_ISSUES = filtered;
   if (!filtered.length) {
-    tbody.innerHTML = '<tr><td colspan="6" class="empty">조건에 맞는 이슈가 없습니다.</td></tr>';
+    const hint = CORE_ONLY && REPORT.issues.length > 0
+      ? '<br/><button type="button" class="btn btn-outline" style="margin-top:8px;" onclick="toggleCoreMode()">🔍 전체(정밀) 모드로 전환해 보기</button>'
+      : '';
+    tbody.innerHTML = `<tr><td colspan="6" class="empty">조건에 맞는 이슈가 없습니다.${hint}</td></tr>`;
     return;
   }
-  tbody.innerHTML = filtered.map(i => `
-    <tr class="issue-row ${i.issue_id === SELECTED_ID ? 'selected' : ''} ${i.accepted ? '' : 'rejected'}" data-issue-id="${esc(i.issue_id)}" onclick="selectIssue('${esc(i.issue_id)}')">
-      <td onclick="event.stopPropagation()">
-        <input type="checkbox" ${i.accepted ? 'checked' : ''} onchange="updateIssueField('${esc(i.issue_id)}', {accepted: this.checked})" />
-      </td>
-      <td>${sevBadge(i.severity)}</td>
-      <td>${statusBadge(i.status || '검토중')}${i.assignee ? `<div style="font-size:10px;color:#475569">${esc(i.assignee)}</div>` : ''}</td>
-      <td><b>${esc(i.category)}</b><div style="font-size:10px;color:#6b7280">${esc(i.source)}</div></td>
-      <td><div style="font-weight:600">${esc(i.file_name)}</div><div style="color:#475569">${esc(i.sheet_or_drawing)} ! <b>${esc(i.location)}</b></div></td>
-      <td style="font-size:11px;text-align:right">${esc(i.current_value)}<br/>→ <b>${esc(i.expected_value)}</b></td>
-    </tr>
-  `).join('');
+
+  if (VIEW_MODE === 'list') {
+    tbody.innerHTML = filtered.map(renderIssueRowHtml).join('');
+    return;
+  }
+
+  // Grouped Accordion View ('cause' or 'file')
+  const groups = [];
+  const gMap = {};
+  filtered.forEach(i => {
+    const info = VIEW_MODE === 'file'
+      ? { key: 'file::' + (i.file_name || '기타'), label: i.file_name || '기타 파일' }
+      : getCauseGroupInfo(i);
+    if (!gMap[info.key]) {
+      gMap[info.key] = { key: info.key, label: info.label, items: [], topSev: i.severity, diffSum: 0, hasNum: false, unit: '' };
+      groups.push(gMap[info.key]);
+    }
+    const g = gMap[info.key];
+    g.items.push(i);
+    if ((sevRank[i.severity] ?? 9) < (sevRank[g.topSev] ?? 9)) g.topSev = i.severity;
+    if (i.diff_value !== '' && i.diff_value !== null && !isNaN(Number(i.diff_value))) {
+      g.diffSum += Number(i.diff_value);
+      g.hasNum = true;
+      if (!g.unit && i.unit) g.unit = i.unit;
+    }
+  });
+  groups.sort((a, b) => ((sevRank[a.topSev] ?? 9) - (sevRank[b.topSev] ?? 9)) || (b.items.length - a.items.length));
+
+  const htmlParts = [];
+  _GROUP_KEYS.length = 0;
+  _GROUP_ID_MAP.length = 0;
+  groups.forEach((g, idx) => {
+    _GROUP_KEYS[idx] = g.key;
+    _GROUP_ID_MAP[idx] = g.items.map(x => x.issue_id);
+    if (EXPANDED_GROUPS[g.key] === undefined) {
+      EXPANDED_GROUPS[g.key] = (groups.length <= 4 || filtered.length <= 25 || idx < 2);
+    }
+    const isOpen = !!EXPANDED_GROUPS[g.key];
+    const doneCnt = g.items.filter(x => x.status === '반영완료' || x.status === '제외').length;
+    const reqCnt = g.items.filter(x => x.status === '수정요청').length;
+    const diffTxt = g.hasNum && Math.abs(g.diffSum) > 1e-6
+      ? `<span style="font-size:11px;color:#b91c1c;font-weight:700;">(${g.diffSum > 0 ? '+' : ''}${fmtNum(g.diffSum, 2)} ${esc(g.unit)})</span>`
+      : '';
+    htmlParts.push(`
+      <tr class="grp-hdr" onclick="toggleGroupExpand(${idx})">
+        <td colspan="6">
+          <div class="grp-hdr-inner">
+            <div class="grp-title">
+              <span style="font-size:11px;color:#475569;width:14px;">${isOpen ? '▼' : '▶'}</span>
+              ${sevBadge(g.topSev)}
+              <span>${esc(g.label)}</span>
+              <span class="badge b-st">${g.items.length}건</span>
+              ${doneCnt ? `<span class="badge b-ok">처리 ${doneCnt}</span>` : ''}
+              ${reqCnt ? `<span class="badge b-err">요청 ${reqCnt}</span>` : ''}
+              ${diffTxt}
+            </div>
+            <div class="grp-actions" onclick="event.stopPropagation()">
+              <button type="button" class="grp-btn g-req" title="이 묶음 전체를 수정요청으로 일괄 변경" onclick="bulkUpdateGroup(${idx},'수정요청')">일괄요청</button>
+              <button type="button" class="grp-btn g-done" title="이 묶음 전체를 반영완료로 일괄 변경" onclick="bulkUpdateGroup(${idx},'반영완료')">일괄완료</button>
+              <button type="button" class="grp-btn g-excl" title="이 묶음 전체를 제외(미채택)로 일괄 변경" onclick="bulkUpdateGroup(${idx},'제외')">일괄제외</button>
+              <button type="button" class="grp-btn" title="이 묶음 전체에 담당자 일괄 배정" onclick="bulkUpdateGroup(${idx},'assign')">👤담당</button>
+            </div>
+          </div>
+        </td>
+      </tr>`);
+    if (isOpen) {
+      g.items.forEach(it => htmlParts.push(renderIssueRowHtml(it)));
+    }
+  });
+  tbody.innerHTML = htmlParts.join('');
 }
 
 function selectIssue(id, scrollIntoView = false) {
@@ -2211,7 +2750,25 @@ function selectIssue(id, scrollIntoView = false) {
   if (pr) pr.scrollTop = 0;
 }
 
-async function updateIssueField(id, patch) {
+function syncDetailStatusUI(it) {
+  if (!it || SELECTED_ID !== it.issue_id) return;
+  const curSt = it.status || '검토중';
+  const stEl = document.getElementById('stSelect');
+  if (stEl) stEl.value = curSt;
+  document.querySelectorAll('#detailStatusPills .st-btn').forEach(btn => {
+    btn.classList.toggle('active', btn.dataset.st === curSt);
+  });
+  const asgEl = document.getElementById('assigneeBox');
+  if (asgEl && document.activeElement !== asgEl) {
+    asgEl.value = it.assignee || '';
+  }
+  const metaEl = document.getElementById('detailUpdatedMeta');
+  if (metaEl && it.updated_by) {
+    metaEl.textContent = `최근수정: ${it.updated_by} (${it.updated_at || ''})`;
+  }
+}
+
+async function updateIssueField(id, patch, opts = {}) {
   const it = REPORT.issues.find(x => x.issue_id === id);
   if (!it) return;
   patch.issue_id = id;
@@ -2228,8 +2785,66 @@ async function updateIssueField(id, patch) {
   }
   updateKPIs();
   renderIssueList();
-  if (SELECTED_ID === id) renderDetail();
-  document.getElementById('statusPill').textContent = '검수 내용 저장됨';
+  if (SELECTED_ID === id) {
+    if (opts.lightweight) syncDetailStatusUI(it);
+    else renderDetail();
+  }
+  document.getElementById('statusPill').textContent = opts.msg || '검수 내용 저장됨';
+}
+
+function toggleFastAdvance(checked) {
+  FAST_ADVANCE = !!checked;
+  localStorage.setItem('qto_fast_advance', FAST_ADVANCE ? '1' : '0');
+  showToast(FAST_ADVANCE ? '⚡ 빠른 연속 검수 켜짐 (상태 클릭 시 다음 미검토 항목으로 자동 이동)' : '연속 검수 꺼짐');
+}
+
+function advanceToNextPending(currentId, prevIdx = -1) {
+  if (!FILTERED_ISSUES || !FILTERED_ISSUES.length) return;
+  const idx = FILTERED_ISSUES.findIndex(x => x.issue_id === currentId);
+  const start = idx >= 0 ? (idx + 1) : Math.max(0, Math.min(prevIdx, FILTERED_ISSUES.length - 1));
+  for (let offset = 0; offset < FILTERED_ISSUES.length; offset++) {
+    const cand = FILTERED_ISSUES[(start + offset) % FILTERED_ISSUES.length];
+    if (cand && cand.issue_id !== currentId && (cand.status || '검토중') === '검토중') {
+      selectIssue(cand.issue_id, true);
+      return;
+    }
+  }
+}
+
+async function setIssueStatus(id, newStatus, toggleBack = false, fromDetail = false) {
+  if (!REPORT) return;
+  const it = REPORT.issues.find(x => x.issue_id === id);
+  if (!it) return;
+  const prevIdx = FILTERED_ISSUES.findIndex(x => x.issue_id === id);
+  const curSt = it.status || '검토중';
+  const targetSt = (toggleBack && curSt === newStatus) ? '검토중' : newStatus;
+  const patch = {
+    status: targetSt,
+    accepted: targetSt !== '제외',
+  };
+  if (SELECTED_ID === id) {
+    const instEl = document.getElementById('instBox');
+    const asgEl = document.getElementById('assigneeBox');
+    const cmtEl = document.getElementById('commentBox');
+    if (instEl) patch.instruction = instEl.value;
+    if (asgEl) patch.assignee = asgEl.value.trim();
+    if (cmtEl) patch.comment = cmtEl.value.trim();
+  }
+  await updateIssueField(id, patch, { lightweight: true, msg: `상태 변경됨: ${targetSt}` });
+  if (fromDetail && FAST_ADVANCE && targetSt !== '검토중') {
+    advanceToNextPending(id, prevIdx);
+  }
+}
+
+function toggleIssueAccepted(id, checked) {
+  const it = REPORT && REPORT.issues.find(x => x.issue_id === id);
+  const patch = { accepted: checked };
+  if (!checked) {
+    patch.status = '제외';
+  } else if (it && it.status === '제외') {
+    patch.status = '검토중';
+  }
+  updateIssueField(id, patch, { lightweight: true });
 }
 
 function saveDetailEdits(id) {
@@ -2240,7 +2855,7 @@ function saveDetailEdits(id) {
     accepted: statusVal !== '제외',
     assignee: document.getElementById('assigneeBox').value.trim(),
     comment: document.getElementById('commentBox').value.trim(),
-  });
+  }, { lightweight: true, msg: '메모·지시문 저장됨' });
 }
 
 async function aiPolish(id) {
@@ -2285,16 +2900,29 @@ window.addEventListener('keydown', e => {
   if (e.key === 'Escape') {
     closeCadZoomModal();
     closeExcelZoomModal();
+    closeDiffModal();
+    closeResolvedModal();
     closeHelp();
     closeSettings();
     return;
   }
-  if (e.key !== 'ArrowDown' && e.key !== 'ArrowUp') return;
 
-  // Never hijack arrow keys while typing in an input/textarea/select or when a modal is open
+  // Never hijack keys while typing in an input/textarea/select or when a modal is open
   const ae = document.activeElement;
   if (ae && (['INPUT', 'TEXTAREA', 'SELECT'].includes(ae.tagName) || ae.isContentEditable)) return;
   if (document.querySelector('.modal-bg.open')) return;
+
+  // Quick status shortcuts on Issues tab: 1(요청), 2(완료), 3(제외), 0(검토중)
+  if (CURRENT_TAB === 'issues' && SELECTED_ID && !e.ctrlKey && !e.altKey && !e.metaKey) {
+    const keyStMap = { '1': '수정요청', '2': '반영완료', '3': '제외', '0': '검토중' };
+    if (keyStMap[e.key]) {
+      e.preventDefault();
+      setIssueStatus(SELECTED_ID, keyStMap[e.key], false, true);
+      return;
+    }
+  }
+
+  if (e.key !== 'ArrowDown' && e.key !== 'ArrowUp') return;
 
   const delta = e.key === 'ArrowDown' ? 1 : -1;
   if (CURRENT_TAB === 'issues' && FILTERED_ISSUES.length > 0) {
@@ -2587,11 +3215,42 @@ function renderDetail() {
   const isCadRelated = hasCadMeta || it.source === 'CAD' || it.source === 'CAD-EXCEL';
   const isExcelRelated = (it.source === 'EXCEL' || it.source === 'CAD-EXCEL' || /\.(xlsx|xlsm|xls)$/i.test(it.file_name || ''));
   const curSt = it.status || '검토중';
+  const dm = it.meta || {};
+  let diffDetailHtml = '';
+  if (dm.diff_status) {
+    const dCls = dm.diff_status === '미반영' ? 'warn' : (dm.diff_status === '신규' ? 'blue' : 'ok');
+    const prevInfo = dm.prev_status ? ` · 1차 상태: <b>${esc(dm.prev_status)}</b>` : '';
+    const prevVal = (dm.diff_status === '값변경' && dm.prev_value !== undefined && dm.prev_value !== '') ? ` · 1차 값: <b>${esc(dm.prev_value)}</b> → 현재: <b>${esc(it.current_value)}</b>` : '';
+    const prevLoc = (dm.prev_location && dm.prev_location !== it.location) ? ` · 위치이동: ${esc(dm.prev_location)} → ${esc(it.location)}` : '';
+    diffDetailHtml = `<div class="info-box ${dCls}" style="margin:8px 0 0;padding:6px 10px;font-size:12px;">🔄 재검토 비교: ${diffBadge(it)}${prevInfo}${prevVal}${prevLoc}</div>`;
+  }
 
   pane.innerHTML = `
     <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;border-bottom:1px solid #dce2ec;padding-bottom:8px;">
-      <div>${sevBadge(it.severity)} <b style="font-size:15px;margin-left:5px">${esc(it.category)}</b> <span style="color:#6b7280;font-size:11px">(${esc(it.issue_id)} / ${esc(it.source)})</span></div>
-      <div style="font-size:11px;color:#64748b;">${it.updated_by ? `최근수정: ${esc(it.updated_by)} (${esc(it.updated_at)})` : ''}</div>
+      <div>${sevBadge(it.severity)} <b style="font-size:15px;margin-left:5px">${esc(it.category)}</b> <span style="color:#6b7280;font-size:11px">(${esc(it.issue_id)} · ${esc(getIssueDomain(it))})</span></div>
+      <div id="detailUpdatedMeta" style="font-size:11px;color:#64748b;">${it.updated_by ? `최근수정: ${esc(it.updated_by)} (${esc(it.updated_at)})` : ''}</div>
+    </div>
+    ${diffDetailHtml}
+    <div class="detail-quickbar">
+      <input type="hidden" id="stSelect" value="${esc(curSt)}" />
+      <div>
+        <div class="status-pills" id="detailStatusPills">
+          <button type="button" class="st-btn st-pending ${curSt==='검토중'?'active':''}" data-st="검토중" onclick="setIssueStatus('${esc(it.issue_id)}','검토중',false,true)">⏳ 검토중</button>
+          <button type="button" class="st-btn st-req ${curSt==='수정요청'?'active':''}" data-st="수정요청" onclick="setIssueStatus('${esc(it.issue_id)}','수정요청',false,true)">🔴 수정요청</button>
+          <button type="button" class="st-btn st-done ${curSt==='반영완료'?'active':''}" data-st="반영완료" onclick="setIssueStatus('${esc(it.issue_id)}','반영완료',false,true)">✅ 반영완료</button>
+          <button type="button" class="st-btn st-excl ${curSt==='제외'?'active':''}" data-st="제외" onclick="setIssueStatus('${esc(it.issue_id)}','제외',false,true)">❌ 제외</button>
+        </div>
+        <div class="kb-hint">단축키: ↑↓ 이동 · <b>1</b> 요청 · <b>2</b> 완료 · <b>3</b> 제외 · <b>0</b> 검토중</div>
+      </div>
+      <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;">
+        <div style="display:flex;align-items:center;gap:4px;">
+          <span style="font-size:11.5px;color:#64748b;font-weight:600;">담당:</span>
+          <input id="assigneeBox" value="${esc(it.assignee || '')}" placeholder="담당자 이름" style="width:98px;padding:4px 7px;border:1px solid var(--border);border-radius:5px;font-size:12px;" onchange="saveDetailEdits('${esc(it.issue_id)}')" />
+        </div>
+        <label class="fast-chk" title="체크하면 요청/완료/제외 클릭 시 자동으로 다음 미검토 항목으로 넘어갑니다">
+          <input type="checkbox" ${FAST_ADVANCE ? 'checked' : ''} onchange="toggleFastAdvance(this.checked)" /> ⚡ 연속검수
+        </label>
+      </div>
     </div>
     <div class="detail-grid">
       <div class="dt">대상 파일</div><div class="dd"><b>${esc(it.file_name)}</b></div>
@@ -2600,26 +3259,15 @@ function renderDetail() {
       <div class="dt">수량 비교</div><div class="dd">기존: <b>${esc(it.current_value)}</b> → 적정: <b style="color:#c0392b">${esc(it.expected_value)}</b> ${it.diff_value !== '' ? `(증감: ${esc(it.diff_value)} ${esc(it.unit)})` : esc(it.unit)}</div>
       <div class="dt">수식 / 근거식</div><div class="dd"><div class="formula-box">${esc(it.formula_or_expr || '-')}</div></div>
       <div class="dt">검토 근거</div><div class="dd" style="line-height:1.45">${esc(it.detail)}</div>
-      <div class="dt">팀 협업 상태</div>
-      <div class="dd">
-        <div class="collab-row">
-          <select id="stSelect">
-            <option value="검토중" ${curSt==='검토중'?'selected':''}>검토중</option>
-            <option value="수정요청" ${curSt==='수정요청'?'selected':''}>🔴 수정요청</option>
-            <option value="반영완료" ${curSt==='반영완료'?'selected':''}>✅ 반영완료</option>
-            <option value="제외" ${curSt==='제외'?'selected':''}>❌ 제외(미채택)</option>
-          </select>
-          <input id="assigneeBox" value="${esc(it.assignee || '')}" placeholder="담당자 이름" style="width:120px;" />
-        </div>
-      </div>
       <div class="dt">팀 협의 메모</div>
       <div class="dd"><textarea id="commentBox" style="min-height:46px;" placeholder="설계사/팀원 협의 내용, 확인 결과 메모...">${esc(it.comment || '')}</textarea></div>
       <div class="dt">수정지시 문구</div>
       <div class="dd">
         <textarea id="instBox">${esc(it.instruction)}</textarea>
         <div style="margin-top:6px;display:flex;gap:6px;flex-wrap:wrap;">
-          <button class="btn btn-primary" onclick="saveDetailEdits('${esc(it.issue_id)}')">💾 상태·메모·지시문 저장</button>
+          <button class="btn btn-primary" onclick="saveDetailEdits('${esc(it.issue_id)}')">💾 메모·지시문 저장</button>
           <button class="btn btn-purple" onclick="aiPolish('${esc(it.issue_id)}')">✨ AI 문구 다듬기</button>
+          <button class="btn btn-outline" style="border-color:#64748b;color:#334155;" onclick="registerIgnorePattern('${esc(it.issue_id)}')" title="이 현장(또는 전체)에서 의도된 예외라면 저장해 두고 다음 재검토부터 자동으로 제외합니다">🙈 다음에도 제외</button>
           ${isCadRelated ? `<button class="btn btn-outline" onclick="loadCadGeom('${esc(it.file_name)}')">📐 도면 치수·블록 요약</button>` : ''}
         </div>
         <div id="cadGeomBox" class="geom-box" style="display:none"></div>
@@ -2739,10 +3387,28 @@ function triggerDownload(url, savedPathMsg) {
   if (savedPathMsg) document.getElementById('statusPill').textContent = savedPathMsg;
 }
 
+function _getSelectedExportScope() {
+  const el = document.getElementById('exportScope');
+  return el ? el.value : 'accepted';
+}
+
+function _validateExportScope(scope) {
+  if (scope === 'diff_active' && !DIFF_STATE) {
+    alert('먼저 상단 [🔄 재검토 비교]를 실행한 뒤 [미반영+신규만] 출력을 사용해 주세요.');
+    return false;
+  }
+  return true;
+}
+
 async function exportOrder() {
   if (!REPORT) return alert('먼저 검토를 실행하세요.');
+  const scope = _getSelectedExportScope();
+  if (!_validateExportScope(scope)) return;
   document.getElementById('statusPill').textContent = '수정지시서 생성 중...';
-  const res = await apiFetch('/api/export_order', {method: 'POST'});
+  const res = await apiFetch('/api/export_order', {
+    method: 'POST', headers: {'Content-Type': 'application/json'},
+    body: JSON.stringify({ scope }),
+  });
   const data = await res.json();
   if (!res.ok) return alert(data.error);
   triggerDownload(data.download_url, '수정지시서 저장 완료');
@@ -2751,8 +3417,13 @@ async function exportOrder() {
 
 async function exportHtmlReport() {
   if (!REPORT) return alert('먼저 검토를 실행하세요.');
+  const scope = _getSelectedExportScope();
+  if (!_validateExportScope(scope)) return;
   document.getElementById('statusPill').textContent = '단일 HTML 공유 리포트 생성 중... (CAD SVG 포함)';
-  const res = await apiFetch('/api/export_html', {method: 'POST'});
+  const res = await apiFetch('/api/export_html', {
+    method: 'POST', headers: {'Content-Type': 'application/json'},
+    body: JSON.stringify({ scope }),
+  });
   const data = await res.json();
   if (!res.ok) return alert(data.error);
   triggerDownload(data.download_url, '공유 리포트(.html) 생성 완료');
@@ -2761,15 +3432,251 @@ async function exportHtmlReport() {
 
 async function exportAnnotated() {
   if (!REPORT) return alert('먼저 검토를 실행하세요.');
+  const scope = _getSelectedExportScope();
+  if (!_validateExportScope(scope)) return;
   document.getElementById('statusPill').textContent = '원본보존 검토표시본 생성 중 (Excel COM)...';
-  const res = await apiFetch('/api/export_annotated', {method: 'POST'});
+  const res = await apiFetch('/api/export_annotated', {
+    method: 'POST', headers: {'Content-Type': 'application/json'},
+    body: JSON.stringify({ scope }),
+  });
   const data = await res.json();
   if (!res.ok) return alert(data.error);
   if (data.download_url) {
     triggerDownload(data.download_url, `검토표시본 ${data.files.length}개 생성 완료`);
     alert(`원본보존 검토표시본 ${data.files.length}개 생성 완료!\n폴더: ` + data.out_dir);
   } else {
-    alert('생성 대상 엑셀 이슈가 없습니다.');
+    alert('선택한 출력 범위에 해당하는 엑셀 이슈가 없습니다.');
+  }
+}
+
+/* ==================== Re-review Diff Comparison ==================== */
+function openDiffModal() {
+  if (!REPORT) return alert('먼저 현재(수정본) 검토를 실행하거나 불러오세요.');
+  const sel = document.getElementById('diffHistorySelect');
+  sel.innerHTML = '<option value="">-- 이전 검토 이력 선택 --</option>';
+  (HISTORY_RUNS || []).forEach(r => {
+    if (ACTIVE_RUN_ID && Number(r.id) === Number(ACTIVE_RUN_ID)) return;
+    const opt = document.createElement('option');
+    opt.value = r.id;
+    opt.textContent = `#${r.id} [${r.date}] ${r.project_name} (${r.issue_count}건)`;
+    sel.appendChild(opt);
+  });
+  const fEl = document.getElementById('diffJsonFile');
+  if (fEl) fEl.value = '';
+  document.getElementById('diffModal').classList.add('open');
+}
+
+function closeDiffModal() {
+  const m = document.getElementById('diffModal');
+  if (m) m.classList.remove('open');
+}
+
+async function runDiffComparison() {
+  const fEl = document.getElementById('diffJsonFile');
+  const sel = document.getElementById('diffHistorySelect');
+  const inherit = document.getElementById('diffInheritChk').checked;
+  const payload = { inherit_decisions: inherit };
+
+  if (fEl && fEl.files && fEl.files[0]) {
+    try {
+      payload.baseline_report = JSON.parse(await fEl.files[0].text());
+    } catch (e) {
+      return alert('선택한 .qto.json 파일을 읽을 수 없습니다: ' + e.message);
+    }
+  } else if (sel && sel.value) {
+    payload.baseline_run_id = Number(sel.value);
+  } else {
+    return alert('비교할 1차 검토 이력을 선택하거나 .qto.json 파일을 골라 주세요.');
+  }
+
+  document.getElementById('statusPill').textContent = '1차 vs 2차 재검토 비교 중...';
+  const res = await apiFetch('/api/diff_report', {
+    method: 'POST', headers: {'Content-Type': 'application/json'},
+    body: JSON.stringify(payload),
+  });
+  const data = await res.json();
+  if (!res.ok) return alert(data.error || '비교 실패');
+
+  DIFF_STATE = data.diff;
+  DIFF_FILTER = '';
+  closeDiffModal();
+  applyReport(data.report, { silent: true });
+  renderDiffBanner();
+  const c = DIFF_STATE.counts || {};
+  const msg = `🔄 비교 완료! 해결 ${c['해결됨']||0}건 · 미반영 ${c['미반영']||0}건 · 신규 ${c['신규']||0}건`;
+  document.getElementById('statusPill').textContent = msg;
+  showToast(msg, 4000);
+}
+
+function setDiffFilter(df) {
+  DIFF_FILTER = (DIFF_FILTER === df) ? '' : df;
+  renderDiffBanner();
+  renderIssueList();
+}
+
+async function clearDiffComparison() {
+  if (!REPORT) return;
+  const res = await apiFetch('/api/clear_diff', { method: 'POST' });
+  const data = await res.json();
+  DIFF_STATE = null;
+  DIFF_FILTER = '';
+  if (res.ok && data.report) applyReport(data.report, { silent: true });
+  renderDiffBanner();
+  renderIssueList();
+  showToast('재검토 비교 표시를 해제했습니다.');
+}
+
+function renderDiffBanner() {
+  const el = document.getElementById('diffBanner');
+  if (!el) return;
+  if (!DIFF_STATE) {
+    el.classList.remove('show');
+    el.innerHTML = '';
+    return;
+  }
+  const c = DIFF_STATE.counts || {};
+  const resCnt = c['해결됨'] || 0;
+  const perCnt = c['미반영'] || 0;
+  const chgCnt = c['값변경'] || 0;
+  const newCnt = c['신규'] || 0;
+  const excCnt = c['제외승계'] || 0;
+  const activeCnt = perCnt + chgCnt + newCnt;
+  const qtyParts = (DIFF_STATE.quantity_deltas || []).map(q => {
+    const sign = q.delta > 0 ? '+' : '';
+    const pct = q.pct !== null && q.pct !== undefined ? ` (${sign}${q.pct}%)` : '';
+    return `<span style="background:#fff;border:1px solid #fde68a;border-radius:5px;padding:1px 6px;">${esc(q.label)}: ${fmtNum(q.before,1)}→<b>${fmtNum(q.after,1)}${esc(q.unit)}</b> <b style="color:${q.delta===0?'#64748b':'#b45309'}">${sign}${fmtNum(q.delta,1)}</b>${pct}</span>`;
+  }).join(' ');
+  el.classList.add('show');
+  el.innerHTML = `
+    <div class="diff-top">
+      <div>
+        <b>🔄 재검토 비교</b> <span style="color:#78350f;">(기준: ${esc(DIFF_STATE.baseline_project || '이전 검토')})</span>
+        · <b style="color:#15803d;">✅ 해결 ${resCnt}건 (${DIFF_STATE.resolved_rate_pct || 0}%)</b>
+      </div>
+      <div style="display:flex;gap:4px;">
+        ${(DIFF_STATE.resolved_issues && DIFF_STATE.resolved_issues.length) ? `<button type="button" class="grp-btn" onclick="openResolvedModal()">✅ 해결 목록(${DIFF_STATE.resolved_issues.length})</button>` : ''}
+        <button type="button" class="grp-btn" onclick="clearDiffComparison()">✕ 닫기</button>
+      </div>
+    </div>
+    <div class="diff-chips">
+      <button type="button" class="diff-chip ${DIFF_FILTER===''?'active':''}" onclick="setDiffFilter('')">전체</button>
+      <button type="button" class="diff-chip ${DIFF_FILTER==='active'?'active':''}" onclick="setDiffFilter('active')">🚨 미반영+신규 (${activeCnt})</button>
+      <button type="button" class="diff-chip ${DIFF_FILTER==='미반영'?'active':''}" onclick="setDiffFilter('미반영')">🚨 미반영 (${perCnt})</button>
+      ${chgCnt ? `<button type="button" class="diff-chip ${DIFF_FILTER==='값변경'?'active':''}" onclick="setDiffFilter('값변경')">🔁 값변경 (${chgCnt})</button>` : ''}
+      <button type="button" class="diff-chip ${DIFF_FILTER==='신규'?'active':''}" onclick="setDiffFilter('신규')">🆕 신규 (${newCnt})</button>
+      ${excCnt ? `<button type="button" class="diff-chip ${DIFF_FILTER==='제외승계'?'active':''}" onclick="setDiffFilter('제외승계')">⏭️ 제외승계 (${excCnt})</button>` : ''}
+    </div>
+    ${qtyParts ? `<div style="margin-top:5px;display:flex;gap:5px;flex-wrap:wrap;font-size:11px;">📊 물량 변화: ${qtyParts}</div>` : ''}
+  `;
+}
+
+function openResolvedModal() {
+  const host = document.getElementById('resolvedModalBody');
+  const list = (DIFF_STATE && DIFF_STATE.resolved_issues) || [];
+  if (!list.length) {
+    host.innerHTML = '<div class="empty">해결된 항목이 없습니다.</div>';
+  } else {
+    host.innerHTML = `
+      <div class="info-box ok">이전 검토에서 지적되었으나 이번 수정본에서 <b>정상 반영되어 사라진 항목 ${list.length}건</b>입니다.</div>
+      <table>
+        <thead><tr><th>등급</th><th>유형</th><th>파일 / 시트 / 위치</th><th>공종·항목</th><th>1차 상태</th><th>담당자</th></tr></thead>
+        <tbody>
+          ${list.map(r => `<tr>
+            <td>${sevBadge(r.severity)}</td>
+            <td><b>${esc(r.category)}</b></td>
+            <td>${esc(r.file_name)}<div style="font-size:11px;color:#475569">${esc(r.sheet_or_drawing)} ! <b>${esc(r.location)}</b></div></td>
+            <td>${esc(r.item_name)}</td>
+            <td>${statusBadge(r.prev_status || '검토중')}</td>
+            <td>${esc(r.assignee || '-')}</td>
+          </tr>`).join('')}
+        </tbody>
+      </table>`;
+  }
+  document.getElementById('resolvedModal').classList.add('open');
+}
+
+function closeResolvedModal() {
+  const m = document.getElementById('resolvedModal');
+  if (m) m.classList.remove('open');
+}
+
+/* ==================== Ignore Pattern Memory ==================== */
+async function registerIgnorePattern(issueId) {
+  if (!REPORT) return;
+  const it = REPORT.issues.find(x => x.issue_id === issueId);
+  if (!it) return;
+  const reason = prompt(
+    `[🙈 반복 예외 패턴 등록]\n\n` +
+    `• 유형: ${it.category}\n` +
+    `• 대상: ${it.file_name} (${it.sheet_or_drawing})\n` +
+    `• 항목: ${it.item_name || '-'}\n\n` +
+    `이 패턴을 앞으로도 자동 제외할 사유를 입력하세요:`,
+    '현장 특성상 정상 설계 항목 (오탐 예외)'
+  );
+  if (reason === null) return;
+  const isGlobal = confirm(
+    '이 예외 패턴을 어느 범위까지 적용할까요?\n\n' +
+    '• [확인]: 모든 프로젝트에 공통 적용\n' +
+    '• [취소]: 현재 프로젝트에만 적용 (권장)'
+  );
+  const res = await apiFetch('/api/add_ignore_pattern', {
+    method: 'POST', headers: {'Content-Type': 'application/json'},
+    body: JSON.stringify({
+      issue_id: issueId,
+      scope: isGlobal ? 'global' : 'project',
+      reason: reason.trim() || '사용자 반복 예외 등록',
+      created_by: getReviewerName(),
+    }),
+  });
+  const data = await res.json();
+  if (!res.ok) return alert(data.error || '예외 등록 실패');
+  if (data.report) applyReport(data.report, { silent: true });
+  showToast(`🙈 반복 예외 패턴 저장 완료 (현재 ${data.affected_count}건 자동 제외됨)`, 3500);
+}
+
+async function loadIgnorePatternsUI() {
+  const host = document.getElementById('ignorePatternsHost');
+  if (!host) return;
+  host.innerHTML = '<div style="padding:12px;color:#64748b;font-size:12.5px;">예외 목록 불러오는 중...</div>';
+  try {
+    const res = await apiFetch('/api/ignore_patterns');
+    const data = await res.json();
+    const list = data.patterns || [];
+    if (!list.length) {
+      host.innerHTML = '<div class="empty" style="padding:24px;">저장된 반복 예외(오탐) 패턴이 없습니다.<br/><span style="font-size:11.5px;">이슈 상세 화면에서 [🙈 다음에도 제외]를 누르면 여기에 기록됩니다.</span></div>';
+      return;
+    }
+    host.innerHTML = list.map(p => `
+      <div class="pack-item">
+        <div>
+          <div>
+            <span class="badge ${p.scope==='global'?'b-warn':'b-info'}">${p.scope==='global'?'전체 프로젝트':'프로젝트 전용'}</span>
+            <b style="margin-left:4px;">${esc(p.category)}</b>
+            ${p.project_name ? `<span style="font-size:11px;color:#64748b;"> · ${esc(p.project_name)}</span>` : ''}
+          </div>
+          <div style="font-size:11.5px;color:#334155;margin-top:3px;">
+            대상: <b>${esc(p.file_name || '전체 파일')}</b>${p.sheet_or_drawing ? ` / ${esc(p.sheet_or_drawing)}` : ''}${p.item_name ? ` / ${esc(p.item_name)}` : ''}
+          </div>
+          <div style="font-size:11px;color:#64748b;margin-top:2px;">
+            사유: ${esc(p.reason || '-')} ${p.created_by ? `(${esc(p.created_by)}, ${esc(p.created_at||'')})` : ''}
+          </div>
+        </div>
+        <button class="btn-danger-sm" onclick="deleteIgnorePatternUI('${esc(p.id)}')">삭제</button>
+      </div>`).join('');
+  } catch (e) {
+    host.innerHTML = `<div class="info-box warn">목록 불러오기 실패: ${esc(e.message)}</div>`;
+  }
+}
+
+async function deleteIgnorePatternUI(pid) {
+  if (!confirm('이 반복 예외 패턴을 삭제할까요?\n(다음 검토부터 해당 항목이 다시 검출됩니다.)')) return;
+  const res = await apiFetch('/api/delete_ignore_pattern', {
+    method: 'POST', headers: {'Content-Type': 'application/json'},
+    body: JSON.stringify({ pattern_id: pid }),
+  });
+  if (res.ok) {
+    loadIgnorePatternsUI();
+    showToast('예외 패턴을 삭제했습니다.');
   }
 }
 
@@ -2877,11 +3784,14 @@ const PACK_TEMPLATES = {
 function switchSettingsTab(tab) {
   document.getElementById('stabAi').classList.toggle('active', tab === 'ai');
   document.getElementById('stabRules').classList.toggle('active', tab === 'rules');
+  document.getElementById('stabIgnores').classList.toggle('active', tab === 'ignores');
   document.getElementById('stabCache').classList.toggle('active', tab === 'cache');
   document.getElementById('settingsPaneAi').style.display = tab === 'ai' ? 'block' : 'none';
   document.getElementById('settingsPaneRules').style.display = tab === 'rules' ? 'block' : 'none';
+  document.getElementById('settingsPaneIgnores').style.display = tab === 'ignores' ? 'block' : 'none';
   document.getElementById('settingsPaneCache').style.display = tab === 'cache' ? 'block' : 'none';
   if (tab === 'cache') loadCacheStatusUI();
+  if (tab === 'ignores') loadIgnorePatternsUI();
 }
 
 let CACHE_STATUS = null;
@@ -3359,6 +4269,9 @@ class WorkbenchHandler(BaseHTTPRequestHandler):
                     pass
             self._send_json({"runs": runs})
 
+        elif parsed.path == "/api/ignore_patterns":
+            self._send_json({"patterns": load_ignore_patterns(CACHE_ROOT)})
+
         elif parsed.path == "/api/history_load":
             rid_s = qs.get("id", [""])[0]
             if not rid_s.isdigit():
@@ -3668,6 +4581,135 @@ class WorkbenchHandler(BaseHTTPRequestHandler):
                     update_report_sqlite(int(rid), rep, HISTORY_DB)
             self._send_json({"ok": True, "issue": updated_issue})
 
+        elif parsed.path == "/api/bulk_update_issues":
+            rep = self._get_report()
+            if not rep:
+                return self._send_json({"error": "활성 검토 결과가 없습니다."}, 400)
+            id_set = set(body.get("issue_ids") or [])
+            if not id_set:
+                return self._send_json({"error": "변경할 항목이 없습니다."}, 400)
+            now_str = time.strftime("%m-%d %H:%M")
+            updated_list = []
+            with _LOCK:
+                for it in rep.issues:
+                    if it.issue_id not in id_set:
+                        continue
+                    if "accepted" in body:
+                        it.accepted = bool(body["accepted"])
+                    if "status" in body and body["status"]:
+                        it.status = str(body["status"])
+                        if "accepted" not in body:
+                            it.accepted = it.status != "제외"
+                    if "assignee" in body:
+                        it.assignee = str(body["assignee"] or "").strip()
+                    if "comment" in body and str(body["comment"] or "").strip():
+                        c_txt = str(body["comment"]).strip()
+                        if body.get("append_comment", True) and it.comment and c_txt not in it.comment:
+                            it.comment = f"{it.comment}\n{c_txt}"
+                        else:
+                            it.comment = c_txt
+                    if body.get("updated_by"):
+                        it.updated_by = str(body["updated_by"])
+                    it.updated_at = now_str
+                    updated_list.append(it.to_dict())
+                rid = rep.stats.get("run_id") if isinstance(rep.stats, dict) else None
+                if rid:
+                    update_report_sqlite(int(rid), rep, HISTORY_DB)
+            self._send_json({"ok": True, "updated_count": len(updated_list), "issues": updated_list})
+
+        elif parsed.path == "/api/diff_report":
+            rep = self._get_report()
+            if not rep:
+                return self._send_json({"error": "먼저 현재(수정본) 검토를 실행하거나 불러오세요."}, 400)
+            base_dict = None
+            base_rid = body.get("baseline_run_id")
+            if base_rid is not None and str(base_rid).isdigit():
+                base_dict = load_report_sqlite(int(base_rid), HISTORY_DB)
+                if not base_dict:
+                    return self._send_json({"error": "선택한 이전 검토 이력을 찾을 수 없습니다."}, 404)
+            elif isinstance(body.get("baseline_report"), dict):
+                base_dict = body["baseline_report"]
+            else:
+                return self._send_json({"error": "비교 기준(이전 이력 또는 .qto.json 파일)을 선택하세요."}, 400)
+
+            inherit = bool(body.get("inherit_decisions", True))
+            with _LOCK:
+                diff_summary = compare_reports(rep, base_dict, inherit_decisions=inherit)
+                rid = rep.stats.get("run_id") if isinstance(rep.stats, dict) else None
+                if rid:
+                    update_report_sqlite(int(rid), rep, HISTORY_DB)
+            self._send_json({"ok": True, "diff": diff_summary, "report": rep.to_dict()})
+
+        elif parsed.path == "/api/clear_diff":
+            rep = self._get_report()
+            if not rep:
+                return self._send_json({"error": "활성 검토 결과가 없습니다."}, 400)
+            with _LOCK:
+                clear_diff_from_report(rep)
+                rid = rep.stats.get("run_id") if isinstance(rep.stats, dict) else None
+                if rid:
+                    update_report_sqlite(int(rid), rep, HISTORY_DB)
+            self._send_json({"ok": True, "report": rep.to_dict()})
+
+        elif parsed.path == "/api/add_ignore_pattern":
+            rep = self._get_report()
+            issue_dict = body.get("issue") if isinstance(body.get("issue"), dict) else None
+            iid = body.get("issue_id")
+            if not issue_dict and rep and iid:
+                found = next((x for x in rep.issues if x.issue_id == iid), None)
+                if found:
+                    issue_dict = found.to_dict()
+            if not issue_dict:
+                return self._send_json({"error": "예외 등록할 이슈 정보를 찾을 수 없습니다."}, 400)
+            scope = "global" if body.get("scope") == "global" else "project"
+            reason = str(body.get("reason") or "사용자 반복 예외 등록").strip()
+            created_by = str(body.get("created_by") or "").strip()
+            proj_name = rep.project_name if rep else str(body.get("project_name") or "")
+
+            with _LOCK:
+                rule = add_ignore_pattern(
+                    CACHE_ROOT,
+                    issue_dict,
+                    project_name=proj_name,
+                    scope=scope,
+                    reason=reason,
+                    created_by=created_by,
+                )
+                affected = 0
+                now_str = time.strftime("%m-%d %H:%M")
+                if rep:
+                    for it in rep.issues:
+                        if match_ignore_pattern(it, rule, rep.project_name):
+                            it.status = "제외"
+                            it.accepted = False
+                            if not isinstance(it.meta, dict):
+                                it.meta = {}
+                            it.meta["auto_ignored"] = True
+                            it.meta["ignore_pattern_id"] = rule["id"]
+                            tag = f"[예외등록] {reason}"
+                            if tag not in (it.comment or ""):
+                                it.comment = f"{it.comment}\n{tag}".strip() if it.comment else tag
+                            if created_by:
+                                it.updated_by = created_by
+                            it.updated_at = now_str
+                            affected += 1
+                    rid = rep.stats.get("run_id") if isinstance(rep.stats, dict) else None
+                    if rid:
+                        update_report_sqlite(int(rid), rep, HISTORY_DB)
+            self._send_json({
+                "ok": True,
+                "pattern": rule,
+                "affected_count": affected,
+                "report": rep.to_dict() if rep else None,
+            })
+
+        elif parsed.path == "/api/delete_ignore_pattern":
+            pid = str(body.get("pattern_id") or "").strip()
+            if not pid:
+                return self._send_json({"error": "삭제할 패턴 ID가 필요합니다."}, 400)
+            ok = delete_ignore_pattern(CACHE_ROOT, pid)
+            self._send_json({"ok": ok, "patterns": load_ignore_patterns(CACHE_ROOT)})
+
         elif parsed.path == "/api/merge_qto_json":
             rep = self._get_report()
             if not rep:
@@ -3762,9 +4804,13 @@ class WorkbenchHandler(BaseHTTPRequestHandler):
             rep = self._get_report()
             if not rep:
                 return self._send_json({"error": "활성 검토 결과가 없습니다."}, 400)
+            scope = str(body.get("scope") or "").strip()
+            if scope in ("requested_only", "open_only", "diff_active") and not filter_issues_by_scope(rep.issues, scope):
+                return self._send_json({"error": "선택한 출력 범위에 해당하는 항목이 0건입니다. 먼저 항목 상태를 지정하거나 출력 범위를 변경해 주세요."}, 400)
             safe_name = re.sub(r'[<>:"/\\|?*]', "_", rep.project_name)
-            out_path = os.path.join(OUTPUT_ROOT, f"공유리포트_{safe_name}.html")
-            export_standalone_html_report(rep, out_path, only_accepted=False)
+            suffix = f"_{scope}" if scope and scope != "accepted" else ""
+            out_path = os.path.join(OUTPUT_ROOT, f"공유리포트_{safe_name}{suffix}.html")
+            export_standalone_html_report(rep, out_path, only_accepted=False, scope=scope)
             dl_url = _register_download(out_path, os.path.basename(out_path))
             self._send_json({"ok": True, "path": out_path, "download_url": dl_url})
 
@@ -3772,9 +4818,13 @@ class WorkbenchHandler(BaseHTTPRequestHandler):
             rep = self._get_report()
             if not rep:
                 return self._send_json({"error": "활성 검토 결과가 없습니다."}, 400)
+            scope = str(body.get("scope") or "").strip()
+            if scope in ("requested_only", "open_only", "diff_active") and not filter_issues_by_scope(rep.issues, scope):
+                return self._send_json({"error": "선택한 출력 범위에 해당하는 항목이 0건입니다. 먼저 항목 상태를 지정하거나 출력 범위를 변경해 주세요."}, 400)
             safe_name = re.sub(r'[<>:"/\\|?*]', "_", rep.project_name)
-            out_path = os.path.join(OUTPUT_ROOT, f"수정지시서_{safe_name}.xlsx")
-            export_revision_order_excel(rep, out_path, only_accepted=True)
+            suffix = f"_{scope}" if scope and scope != "accepted" else ""
+            out_path = os.path.join(OUTPUT_ROOT, f"수정지시서_{safe_name}{suffix}.xlsx")
+            export_revision_order_excel(rep, out_path, only_accepted=True, scope=scope)
             dl_url = _register_download(out_path, os.path.basename(out_path))
             self._send_json({"ok": True, "path": out_path, "download_url": dl_url})
 
@@ -3787,10 +4837,11 @@ class WorkbenchHandler(BaseHTTPRequestHandler):
                     {"error": "이 PC에 Microsoft Excel(pywin32)이 설치되어 있지 않아 원본보존 검토표시본을 생성할 수 없습니다."},
                     400,
                 )
+            scope = str(body.get("scope") or "").strip()
             safe_name = re.sub(r'[<>:"/\\|?*]', "_", rep.project_name)
             out_dir = os.path.join(OUTPUT_ROOT, f"검토표시본_{safe_name}")
             with _COM_LOCK:
-                files = export_annotated_excels_com(rep, out_dir, only_accepted=True)
+                files = export_annotated_excels_com(rep, out_dir, only_accepted=True, scope=scope)
             dl_url = ""
             if files:
                 zip_path = os.path.join(OUTPUT_ROOT, f"검토표시본_{safe_name}.zip")
