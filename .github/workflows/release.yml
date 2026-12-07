@@ -33,8 +33,10 @@ jobs:
           $ErrorActionPreference = "Stop"
           $tag = $env:GITHUB_REF_NAME
 
-          # Stage single clean distribution folder (zero samples/caches/secrets)
-          $pkgDir = "QTO_Reviewer_$tag"
+          # Stage single clean distribution folder without version suffix (zero samples/caches/secrets)
+          $pkgDir = "QTO_Reviewer"
+          $zipName = "QTO_Reviewer_$tag.zip"
+          if (Test-Path $pkgDir) { Remove-Item -Recurse -Force $pkgDir }
           New-Item -ItemType Directory -Force -Path $pkgDir | Out-Null
           Copy-Item -Recurse -Path "qto_reviewer", "docs" -Destination $pkgDir
           $files = @(
@@ -78,8 +80,8 @@ jobs:
           & (Join-Path $rtDir "python.exe") -c "import openpyxl, lxml, ezdxf, fitz, webview, win32com.client, qto_reviewer.web_app; print('PORTABLE_RUNTIME_OK')"
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
-          # Package single user-facing ZIP (QTO_Reviewer_vX.Y.Z.zip)
-          python -c "import os, zipfile; d=r'$pkgDir'; zf=zipfile.ZipFile(d+'.zip','w',zipfile.ZIP_DEFLATED,compresslevel=6); [zf.write(os.path.join(r,f), os.path.join(os.path.relpath(r,'.'),f)) for r,_,fs in os.walk(d) for f in fs]; zf.close(); print('RELEASE_ZIP:', os.path.getsize(d+'.zip'))"
+          # Package single user-facing ZIP (QTO_Reviewer_vX.Y.Z.zip) with root folder 'QTO_Reviewer/'
+          python -c "import os, zipfile; d=r'$pkgDir'; z=r'$zipName'; zf=zipfile.ZipFile(z,'w',zipfile.ZIP_DEFLATED,compresslevel=6); [zf.write(os.path.join(r,f), os.path.join(os.path.relpath(r,'.'),f)) for r,_,fs in os.walk(d) for f in fs]; zf.close(); print('RELEASE_ZIP:', z, os.path.getsize(z))"
 
       - name: Publish GitHub Release
         uses: softprops/action-gh-release@v2
