@@ -14,14 +14,42 @@ from .models import AuditIssue, ScopeConfig
 
 EXCEL_ERRORS = ("#REF!", "#DIV/0!", "#VALUE!", "#NAME?", "#N/A", "#NUM!", "#NULL!")
 
-SUM_RANGE_RE = re.compile(r"SUM\(\s*\$?([A-Z]+)\$?(\d+)\s*:\s*\$?([A-Z]+)\$?(\d+)\s*\)", re.IGNORECASE)
-EXT_REF_RE = re.compile(r"'?\[(\d+)\]([^'!]+)'?!\$?([A-Z]+)\$?(\d+)")
-SAME_WB_REF_RE = re.compile(r"(?:'([^']+)'|([A-Za-z0-9가-힣_#\-\(\)\s]+))!\$?([A-Z]+)\$?(\d+)")
-ROUND_ZERO_RE = re.compile(r"ROUND(?:UP|DOWN)?\s*\([^,]+,\s*0\s*\)", re.IGNORECASE)
+SUM_RANGE_RE = re.compile(r"\bSUM\(\s*\$?([A-Z]+)\$?(\d+)\s*:\s*\$?([A-Z]+)\$?(\d+)\s*\)", re.IGNORECASE)
+EXT_REF_RE = re.compile(r"'?(?:[^'\[]*)\[(\d+)\]([^'!]+)'?!\$?([A-Z]+)\$?(\d+)")
+EXT_PATH_REF_RE = re.compile(r"'[^'\[]*\[([^\]]+\.xlsx?m?)\]([^'!]+)'!\$?([A-Z]+)\$?(\d+)", re.IGNORECASE)
+SAME_WB_REF_RE = re.compile(r"(?:'([^']+)'|(?<![A-Za-z0-9가-힣_\]])([A-Za-z0-9가-힣_#\.]+))!\$?([A-Z]+)\$?(\d+)")
+ROUND_CALL_RE = re.compile(r"\bROUND(?:UP|DOWN)?\s*\(", re.IGNORECASE)
 MID_ROUND_RE = re.compile(r"ROUND\s*\(([^,]+),\s*(\d+)\s*\)\s*([\*\/])\s*(.+)", re.IGNORECASE)
-CONC_SPEC_RE = re.compile(r"(20|25|40)\s*-\s*(18|21|24|27|30|35|40|45|50)\s*-\s*(8|12|15|18|21)")
+CONC_SPEC_RE = re.compile(r"(?<!\d)(20|25|40)\s*-\s*(18|21|24|27|30|35|40|45|50)\s*-\s*(8|12|15|18|21)(?!\d)")
 SINGLE_CELL_REF_RE = re.compile(r"^=\s*\$?([A-Z]{1,3})\$?(\d+)\s*$")
-CELL_REF_ALL_RE = re.compile(r"(?<![A-Z0-9_!])\$?([A-Z]{1,3})\$?(\d+)\b")
+CELL_REF_ALL_RE = re.compile(r"(?<![A-Za-z0-9_!])\$?([A-Za-z]{1,3})\$?(\d+)\b")
+
+
+def _has_round_zero(formula: str) -> bool:
+    """Return True iff formula contains a ROUND/ROUNDUP/ROUNDDOWN call whose 2nd top-level argument is 0."""
+    if not formula:
+        return False
+    for m in ROUND_CALL_RE.finditer(formula):
+        start = m.end()
+        depth = 1
+        last_comma = -1
+        end_pos = -1
+        for i in range(start, len(formula)):
+            ch = formula[i]
+            if ch == "(":
+                depth += 1
+            elif ch == ")":
+                depth -= 1
+                if depth == 0:
+                    end_pos = i
+                    break
+            elif ch == "," and depth == 1:
+                last_comma = i
+        if end_pos != -1 and last_comma != -1:
+            arg2 = formula[last_comma + 1 : end_pos].strip()
+            if arg2 == "0":
+                return True
+    return False
 SECTION_MARKER_RE = re.compile(r"^\s*[■□◆◎▶]")
 STRATA_RE = re.compile(r"(토\s*사|풍\s*화\s*토|풍\s*화\s*암|연\s*암|경\s*암)")
 STRUCT_TAG_RE = re.compile(r"(#\d+|수직구\s*#?\d+|환기구\s*#?\d+|출입구\s*#?\d+|분기구\s*#?\d+|교대\s*A\d+|교각\s*P\d+|\bA\d+\b|\bP\d+\b)")
@@ -112,10 +140,14 @@ def _tokenize_visual_expr(cell_vals: List[Tuple[int, Any]]) -> Tuple[Optional[st
             .replace("²", "**2")
             .replace("³", "**3")
             .replace("^", "**")
-            .replace("π", str(math.pi))
-            .replace("Π", str(math.pi))
             .replace(" ", "")
         )
+        # Insert explicit multiplication for '2π', 'π2', '0.5x1.2' and strip thousands commas
+        s_norm = re.sub(r"(?<=\d),(?=\d{3}(?!\d))", "", s_norm)
+        s_norm = re.sub(r"(?<=\d|\))([πΠ])", r"*\1", s_norm)
+        s_norm = re.sub(r"([πΠ])(?=\d|\()", r"\1*", s_norm)
+        s_norm = s_norm.replace("π", str(math.pi)).replace("Π", str(math.pi))
+        s_norm = re.sub(r"(?<=\d|\))[xX](?=\d|\()", "*", s_norm)
         # Handle standalone superscripts or combined superscript+operator like '²/' or '²×'
         if s_norm in ("**2", "**3"):
             tokens.append(s_norm)
@@ -192,13 +224,14 @@ GRADE_PATTERNS = [
     ("간단", re.compile(r"간\s*단")),
 ]
 DEPTH_PATTERNS = [
-    ("0~5m", re.compile(r"(?<!\d)0\s*[~∼\-]\s*5\s*m", re.I)),
-    ("5~10m", re.compile(r"(?<!\d)5\s*[~∼\-]\s*10\s*m", re.I)),
-    ("8m~10m", re.compile(r"(?<!\d)8\s*m?\s*[~∼\-]\s*10\s*m", re.I)),
-    ("10m이상", re.compile(r"(?<!\d)10\s*m?\s*이\s*상", re.I)),
-    ("10~15m", re.compile(r"(?<!\d)10\s*[~∼\-]\s*15\s*m", re.I)),
-    ("15~20m", re.compile(r"(?<!\d)15\s*[~∼\-]\s*20\s*m", re.I)),
-    ("20~25m", re.compile(r"(?<!\d)20\s*[~∼\-]\s*25\s*m", re.I)),
+    ("0~5m", re.compile(r"(?<![\d\.])0\s*m?\s*[~∼\-]\s*5\s*m", re.I)),
+    ("5~10m", re.compile(r"(?<![\d\.])5\s*m?\s*[~∼\-]\s*10\s*m", re.I)),
+    ("8m~10m", re.compile(r"(?<![\d\.])8\s*m?\s*[~∼\-]\s*10\s*m", re.I)),
+    ("10m이상", re.compile(r"(?<![\d\.])10\s*m?\s*이\s*상", re.I)),
+    ("10~15m", re.compile(r"(?<![\d\.])10\s*m?\s*[~∼\-]\s*15\s*m", re.I)),
+    ("15~20m", re.compile(r"(?<![\d\.])15\s*m?\s*[~∼\-]\s*20\s*m", re.I)),
+    ("20~25m", re.compile(r"(?<![\d\.])20\s*m?\s*[~∼\-]\s*25\s*m", re.I)),
+    ("20m이상", re.compile(r"(?<![\d\.])20\s*m?\s*이\s*상", re.I)),
 ]
 
 
@@ -227,6 +260,35 @@ def get_hidden_cols(ws) -> Set[int]:
     return hidden
 
 
+def _split_print_area_parts(raw: str) -> List[str]:
+    """Split comma-separated Print_Area ranges without breaking single-quoted sheet names containing commas."""
+    parts: List[str] = []
+    cur: List[str] = []
+    in_quote = False
+    i = 0
+    while i < len(raw):
+        ch = raw[i]
+        if ch == "'":
+            if in_quote and i + 1 < len(raw) and raw[i + 1] == "'":
+                cur.append("''")
+                i += 2
+                continue
+            in_quote = not in_quote
+            cur.append(ch)
+        elif ch == "," and not in_quote:
+            tok = "".join(cur).strip()
+            if tok:
+                parts.append(tok)
+            cur = []
+        else:
+            cur.append(ch)
+        i += 1
+    tok = "".join(cur).strip()
+    if tok:
+        parts.append(tok)
+    return parts
+
+
 def parse_print_areas(ws) -> List[Tuple[int, int, int, int]]:
     pa = ws.print_area
     if not pa:
@@ -234,11 +296,10 @@ def parse_print_areas(ws) -> List[Tuple[int, int, int, int]]:
     raw_list = pa if isinstance(pa, list) else [pa]
     bounds: List[Tuple[int, int, int, int]] = []
     for item in raw_list:
-        for part in str(item).split(","):
-            part = part.strip()
+        for part in _split_print_area_parts(str(item)):
             if "!" in part:
-                part = part.split("!")[-1]
-            part = part.replace("$", "")
+                part = part.rsplit("!", 1)[-1]
+            part = part.replace("$", "").strip()
             if not part:
                 continue
             try:
@@ -247,6 +308,166 @@ def parse_print_areas(ws) -> List[Tuple[int, int, int, int]]:
             except Exception:
                 pass
     return bounds
+
+
+_EVAL_CELL_REF_RE = re.compile(
+    r"(?:'((?:[^']|'')+)'!|([A-Za-z0-9가-힣_\-\.\(\)]+)!)?\$?([A-Z]{1,3})\$?(\d{1,7})(?!\s*\()"
+)
+_EVAL_FUNC_RANGE_RE = re.compile(
+    r"\b(SUM|AVERAGE)\s*\(\s*([^()]+?)\s*\)",
+    re.IGNORECASE,
+)
+_EVAL_ROUND_RE = re.compile(
+    r"\b(ROUND|ROUNDUP|ROUNDDOWN|INT)\s*\(\s*([^()]+?)\s*\)",
+    re.IGNORECASE,
+)
+
+
+def _cell_num_val(ws_v, ws_f, wb_v, wb_f, r: int, c: int, depth: int) -> Optional[float]:
+    cell_v = ws_v._cells.get((r, c)) if ws_v is not None else None
+    v = cell_v.value if cell_v is not None else None
+    if isinstance(v, (int, float)) and not isinstance(v, bool):
+        return float(v)
+    if v is None and ws_f is not None and depth < 4:
+        cell_f = ws_f._cells.get((r, c))
+        fv = cell_f.value if cell_f is not None else None
+        if isinstance(fv, str) and fv.startswith("="):
+            return eval_simple_excel_formula(fv, ws_v, ws_f=ws_f, wb_v=wb_v, wb_f=wb_f, depth=depth + 1)
+    if v is None or v == "":
+        return 0.0
+    return None
+
+
+def eval_simple_excel_formula(
+    formula: str,
+    ws_v,
+    ws_f=None,
+    wb_v=None,
+    wb_f=None,
+    depth: int = 0,
+) -> Optional[float]:
+    """
+    Safe AST-based local evaluator for uncached Excel formulas (SUM, AVERAGE, ROUND/ROUNDUP/ROUNDDOWN/INT,
+    cell references, and arithmetic + - * /). Never uses Python eval(); bounded depth prevents cycles.
+    """
+    if depth > 4 or not isinstance(formula, str):
+        return None
+    expr = formula.strip()
+    if not expr.startswith("="):
+        return None
+    expr = expr[1:].strip()
+    if not expr or "[" in expr or "]" in expr or '"' in expr:
+        return None
+
+    def _resolve_sheet(sname: Optional[str]):
+        if not sname:
+            return ws_v, ws_f
+        clean = sname.replace("''", "'")
+        tv = wb_v[clean] if (wb_v is not None and clean in wb_v.sheetnames) else None
+        tf = wb_f[clean] if (wb_f is not None and clean in wb_f.sheetnames) else None
+        return tv, tf
+
+    def _eval_range_vals(arg_s: str) -> Optional[List[float]]:
+        vals: List[float] = []
+        for token in _split_print_area_parts(arg_s):
+            token = token.strip()
+            if not token:
+                continue
+            if ":" in token:
+                sh_name = None
+                rng_part = token
+                if "!" in token:
+                    sh_raw, rng_part = token.rsplit("!", 1)
+                    sh_name = sh_raw.strip().strip("'")
+                tv, tf = _resolve_sheet(sh_name)
+                if tv is None:
+                    return None
+                try:
+                    c1, r1, c2, r2 = range_boundaries(rng_part.replace("$", "").strip())
+                except Exception:
+                    return None
+                if (r2 - r1 + 1) * (c2 - c1 + 1) > 5000:
+                    return None
+                for rr in range(r1, r2 + 1):
+                    for cc in range(c1, c2 + 1):
+                        nv = _cell_num_val(tv, tf, wb_v, wb_f, rr, cc, depth)
+                        if nv is not None:
+                            vals.append(nv)
+            else:
+                ev = eval_simple_excel_formula("=" + token, ws_v, ws_f=ws_f, wb_v=wb_v, wb_f=wb_f, depth=depth + 1)
+                if ev is None:
+                    return None
+                vals.append(ev)
+        return vals
+
+    # 1) Reduce SUM(...) / AVERAGE(...)
+    for _ in range(6):
+        m = _EVAL_FUNC_RANGE_RE.search(expr)
+        if not m:
+            break
+        fn = m.group(1).upper()
+        nums = _eval_range_vals(m.group(2))
+        if nums is None:
+            return None
+        val = sum(nums) if fn == "SUM" else (sum(nums) / len(nums) if nums else 0.0)
+        expr = expr[:m.start()] + f"({val:.12g})" + expr[m.end():]
+
+    # 2) Reduce ROUND / ROUNDUP / ROUNDDOWN / INT
+    for _ in range(6):
+        m = _EVAL_ROUND_RE.search(expr)
+        if not m:
+            break
+        fn = m.group(1).upper()
+        args = _split_print_area_parts(m.group(2))
+        if fn == "INT":
+            if len(args) != 1:
+                return None
+            v0 = eval_simple_excel_formula("=" + args[0], ws_v, ws_f=ws_f, wb_v=wb_v, wb_f=wb_f, depth=depth + 1)
+            if v0 is None:
+                return None
+            res = float(math.floor(v0))
+        else:
+            if len(args) != 2:
+                return None
+            v0 = eval_simple_excel_formula("=" + args[0], ws_v, ws_f=ws_f, wb_v=wb_v, wb_f=wb_f, depth=depth + 1)
+            v1 = eval_simple_excel_formula("=" + args[1], ws_v, ws_f=ws_f, wb_v=wb_v, wb_f=wb_f, depth=depth + 1)
+            if v0 is None or v1 is None:
+                return None
+            nd = int(round(v1))
+            factor = 10.0 ** nd
+            if fn == "ROUND":
+                res = math.floor(v0 * factor + 0.5) / factor if v0 >= 0 else -math.floor(-v0 * factor + 0.5) / factor
+            elif fn == "ROUNDUP":
+                res = math.ceil(v0 * factor - 1e-12) / factor if v0 >= 0 else -math.ceil(-v0 * factor - 1e-12) / factor
+            else:
+                res = math.floor(v0 * factor + 1e-12) / factor if v0 >= 0 else -math.floor(-v0 * factor + 1e-12) / factor
+        expr = expr[:m.start()] + f"({res:.12g})" + expr[m.end():]
+
+    # 3) Substitute remaining single cell references
+    failed = False
+
+    def _repl_cell(m: re.Match) -> str:
+        nonlocal failed
+        sh = m.group(1) or m.group(2)
+        col_l = m.group(3)
+        row_n = int(m.group(4))
+        tv, tf = _resolve_sheet(sh)
+        if tv is None:
+            failed = True
+            return "0"
+        nv = _cell_num_val(tv, tf, wb_v, wb_f, row_n, column_index_from_string(col_l), depth)
+        if nv is None:
+            failed = True
+            return "0"
+        return f"({nv:.12g})"
+
+    expr_sub = _EVAL_CELL_REF_RE.sub(_repl_cell, expr)
+    if failed:
+        return None
+    expr_sub = expr_sub.replace("^", "**")
+    if re.search(r"[A-Za-z가-힣_]", expr_sub):
+        return None
+    return _safe_eval_math(expr_sub)
 
 
 def in_bounds(r: int, c: int, bounds: List[Tuple[int, int, int, int]]) -> bool:
@@ -283,9 +504,11 @@ def _extract_depth_band(text: str) -> Optional[str]:
     return None
 
 
-def _get_row_label_text(ws_v, r: int, max_col: int = 8) -> str:
+def _get_row_label_text(ws_v, r: int, max_col: int = 8, hcols: Optional[Set[int]] = None) -> str:
     parts = []
     for c in range(1, min(max_col + 1, (ws_v.max_column or 1) + 1)):
+        if hcols and c in hcols:
+            continue
         v = ws_v._cells.get((r, c))
         val = v.value if v else None
         if isinstance(val, str) and val.strip():
@@ -293,14 +516,17 @@ def _get_row_label_text(ws_v, r: int, max_col: int = 8) -> str:
     return " | ".join(parts)
 
 
-def _get_row_unit(ws_v, r: int, col_c: int, max_col: int = 12) -> str:
+def _get_row_unit(ws_v, r: int, col_c: int, max_col: int = 12, hcols: Optional[Set[int]] = None) -> str:
     """Look for a unit string in nearby columns of the same row (e.g., EA, ton, tonf, m3, m2)."""
-    unit_candidates = ("tonf", "ton", "ea", "개소", "본", "조", "공", "회", "식", "포대", "대", "매", "㎥", "㎡", "m3", "m2", "m", "kg", "t")
+    unit_candidates = (
+        "tonf", "ton", "톤", "ea", "개소", "본", "조", "공", "회", "식", "포대", "대", "매",
+        "㎥", "㎡", "m³", "m²", "m3", "m2", "m", "kgf", "kg", "t",
+    )
     # Search columns 1..col_c+2, prioritizing col_c-1, col_c+1, and col 3..5
     check_cols = [col_c + 1, col_c - 1, 3, 4, 2, 5] + list(range(1, min(max_col + 1, 15)))
     seen = set()
     for c in check_cols:
-        if c < 1 or c in seen:
+        if c < 1 or c in seen or (hcols and c in hcols):
             continue
         seen.add(c)
         cell = ws_v._cells.get((r, c))
@@ -308,6 +534,11 @@ def _get_row_unit(ws_v, r: int, col_c: int, max_col: int = 12) -> str:
         if isinstance(val, str):
             s = val.strip().replace(" ", "")
             if s.lower() in unit_candidates:
+                # Avoid mistaking thickness variable 't' (e.g. '| t | = | 0.4 |') for weight unit 'ton'
+                if s.lower() == "t":
+                    nxt = ws_v._cells.get((r, c + 1))
+                    if nxt and isinstance(nxt.value, str) and nxt.value.strip() in ("=", ":"):
+                        continue
                 return s
     return ""
 
@@ -363,10 +594,13 @@ class ExcelAuditor:
         hidden_cols_cache: Dict[Tuple[str, str], Set[int]] = {}
         print_areas_cache: Dict[Tuple[str, str], List[Tuple[int, int, int, int]]] = {}
 
-        # Map lowercase basename -> canonical key in workbooks_v for resilient external link resolution
+        # Map lowercase basename -> canonical key in workbooks_v (including original .xls basenames from path_map)
         basename_to_key: Dict[str, str] = {}
         for key in workbooks_f.keys():
             basename_to_key[os.path.basename(key).lower()] = key
+            orig_p = path_map.get(key)
+            if orig_p:
+                basename_to_key[os.path.basename(orig_p).lower()] = key
 
         for wkey, wb_f in workbooks_f.items():
             lmap: Dict[int, str] = {}
@@ -465,12 +699,30 @@ class ExcelAuditor:
                 m_sheet_tag = re.search(r"(#\d+|\bA\d+\b|\bP\d+\b)", sname)
                 sheet_struct_tag = m_sheet_tag.group(1) if m_sheet_tag else None
 
+                # Detect column header semantics (rows 1..15) so unit-weight / unit-price cols are not misread as quantities
+                unit_weight_cols: Set[int] = set()
+                non_qty_cols: Set[int] = set()
+                for hr in range(1, min(16, (ws_v.max_row or 1) + 1)):
+                    if hr in hrows:
+                        continue
+                    for hc in range(1, min(26, (ws_v.max_column or 1) + 1)):
+                        if hc in hcols:
+                            continue
+                        hv_cell = val_map.get((hr, hc))
+                        if isinstance(hv_cell, str) and hv_cell.strip():
+                            ht = re.sub(r"\s+", "", hv_cell).lower()
+                            if any(k in ht for k in ("단위중량", "단중", "kg/m")):
+                                unit_weight_cols.add(hc)
+                                non_qty_cols.add(hc)
+                            elif any(k in ht for k in ("단가", "금액", "할증", "%", "비율", "요율", "비고")):
+                                non_qty_cols.add(hc)
+
                 for r, cells in sorted(rows_vis.items()):
                     cells.sort(key=lambda x: x[0])
                     stats["audited_rows"] += 1
-                    row_label = _get_row_label_text(ws_v, r, max_col=6)
-                    row_unit = _get_row_unit(ws_v, r, cells[-1][0] if cells else 3)
-                    if not is_summary_sheet and row_unit and any(isinstance(vv, (int, float)) and abs(vv) > 0.01 for _, _, vv in cells):
+                    row_label = _get_row_label_text(ws_v, r, max_col=6, hcols=hcols)
+                    row_unit = _get_row_unit(ws_v, r, cells[-1][0] if cells else 3, hcols=hcols)
+                    if not is_summary_sheet and row_unit and any(isinstance(vv, (int, float)) and not isinstance(vv, bool) and abs(vv) > 0.01 for _, _, vv in cells):
                         detail_qty_row_cnt += 1
 
                     # Track duplicate concrete spec rows in summary sheets (e.g. '25- 27- 15' vs '25-27-15 ')
@@ -482,16 +734,25 @@ class ExcelAuditor:
                         spec_t = _extract_concrete_spec(spec_txt)
                         if spec_t and isinstance(c1_val, str) and _extract_concrete_spec(c1_val):
                             sub_kind = str(c3_val or "").replace(" ", "")
-                            conc_spec_rows[(spec_t[0], spec_t[1], spec_t[2], sub_kind)].append((r, c1_val.strip()))
+                            c2_kind = str(c2_val or "").replace(" ", "")
+                            # Include col 2 when col 3 is just a unit so distinct structures (A1 vs A2) don't collide
+                            if sub_kind.lower() in ("m3", "㎥", "m³", ""):
+                                kind_key = f"{c2_kind}|{sub_kind}"
+                            else:
+                                kind_key = sub_kind
+                            conc_spec_rows[(spec_t[0], spec_t[1], spec_t[2], kind_key)].append((r, c1_val.strip()))
 
-                    # Collect rebar summary totals for CAD cross-checking
+                    # Collect rebar summary totals for CAD cross-checking (exclude explicit unit-weight columns!)
                     if any(k in sname for k in ("철근", "자재집계", "수직구", "교대", "교각", "거더", "상부", "하부")):
                         m_dia = re.search(r"\b(?:HD|SHD|H|D)(10|13|16|19|22|25|29|32|35)\b", row_label, re.I)
                         if m_dia and row_unit.upper() in ("TON", "TONF", "T"):
-                            num_vals = [(c, vv) for c, _, vv in cells if isinstance(vv, (int, float)) and vv > 0]
+                            num_vals = [
+                                (c, vv) for c, _, vv in cells
+                                if isinstance(vv, (int, float)) and not isinstance(vv, bool) and vv > 0 and c not in unit_weight_cols
+                            ]
                             if num_vals:
                                 extracted_meta["rebar_totals"].append({
-                                    "file": fname, "sheet": sname, "row": r,
+                                    "file": fname, "file_path": fpath, "sheet": sname, "row": r,
                                     "dia": f"H{m_dia.group(1)}",
                                     "values": [(get_column_letter(c), round(v, 3)) for c, v in num_vals],
                                     "label": row_label[:60],
@@ -534,10 +795,10 @@ class ExcelAuditor:
                                 is_station_formula = bool(re.search(r"\*\s*(?:20|40|100)\b", vf_up)) or any(
                                     k in (row_label or "").upper() for k in ("STA", "NO.", "측점")
                                 )
-                                if not is_station_formula and not any(fn in vf_up for fn in ("SUM(", "IF(", "VLOOKUP", "INDEX(", "AVERAGE", "MAX(", "MIN(")):
+                                if not is_station_formula and "!" not in res_vf and not any(fn in vf_up for fn in ("SUM(", "IF(", "VLOOKUP", "INDEX(", "AVERAGE", "MAX(", "MIN(")):
                                     # Check strictly single-row arithmetic expressions (avoids multi-row column wrap ambiguity)
                                     ref_rows = {int(m_r.group(2)) for m_r in CELL_REF_ALL_RE.finditer(res_vf)}
-                                    if ref_rows != {r}:
+                                    if ref_rows and ref_rows != {r}:
                                         left_vals = []
                                     else:
                                         left_vals = [(cc, vv) for cc, _, vv in cells if cc < eq_c]
@@ -610,31 +871,41 @@ class ExcelAuditor:
                                         if sr <= ref_r:
                                             prev_sec = (sr, stitle)
                                     if cur_sec and prev_sec and cur_sec[0] > prev_sec[0] and ref_r > prev_sec[0]:
-                                        rel_off = ref_r - prev_sec[0]
-                                        cand_r = cur_sec[0] + rel_off
-                                        if cur_sec[0] <= cand_r < r:
-                                            cand_v = val_map.get((cand_r, ref_col_idx))
-                                            ref_unit_c = val_map.get((ref_r, ref_col_idx + 1))
-                                            cand_unit_c = val_map.get((cand_r, ref_col_idx + 1))
-                                            if (
-                                                isinstance(cand_v, (int, float))
-                                                and abs(cand_v) > 1e-6
-                                                and abs(cand_v - vv) > max(0.05, abs(vv) * 0.01)
-                                                and ref_unit_c == cand_unit_c
-                                            ):
-                                                issues.append(AuditIssue(
-                                                    issue_id=self._next_id(),
-                                                    severity="확정오류", source="EXCEL", category="타공종셀오참조",
-                                                    file_name=fname, file_path=fpath, sheet_or_drawing=sname, location=coord,
-                                                    item_name=f"{cur_sec[1][:24]} ({row_label[:22]})",
-                                                    current_value=round(vv, 3), expected_value=round(cand_v, 3),
-                                                    diff_value=round(cand_v - vv, 3),
-                                                    unit=str(cand_unit_c or row_unit),
-                                                    formula_or_expr=f"현재: {vf} ({prev_sec[1][:18]}) → 적정: ={m_sref.group(1)}{cand_r} ({cur_sec[1][:18]})",
-                                                    detail=f"현재 공종('{cur_sec[1]}') 내 산출셀({coord})이 동일 열의 현 공종 기준값({m_sref.group(1)}{cand_r}={round(cand_v,3)}) 대신 이전 공종('{prev_sec[1]}')의 셀({m_sref.group(1)}{ref_r}={round(vv,3)})을 복사·오참조함.",
-                                                    instruction=f"{sname}!{coord} 수식을 ={m_sref.group(1)}{cand_r} ({round(cand_v,3)})로 수정하여 현재 공종 기준값을 반영할 것.",
-                                                    rule_ref="공종별 산출 기준값(연장·단면) 참조 정합성",
-                                                ))
+                                        # Skip legitimate references to top-of-sheet global design parameter sections
+                                        prev_title_clean = re.sub(r"\s+", "", prev_sec[1] or "")
+                                        if any(k in prev_title_clean for k in ("제원", "설계조건", "기본조건", "설계개요", "일반사항", "공통")):
+                                            pass
+                                        else:
+                                            rel_off = ref_r - prev_sec[0]
+                                            cand_r = cur_sec[0] + rel_off
+                                            if cur_sec[0] <= cand_r < r:
+                                                cand_v = val_map.get((cand_r, ref_col_idx))
+                                                ref_unit_c = val_map.get((ref_r, ref_col_idx + 1))
+                                                cand_unit_c = val_map.get((cand_r, ref_col_idx + 1))
+                                                ref_row_lbl = _get_row_label_text(ws_v, ref_r, max_col=4, hcols=hcols)
+                                                cand_row_lbl = _get_row_label_text(ws_v, cand_r, max_col=4, hcols=hcols)
+                                                units_match = (ref_unit_c is not None and str(ref_unit_c).strip() != "" and ref_unit_c == cand_unit_c)
+                                                labels_match = bool(ref_row_lbl and cand_row_lbl and ref_row_lbl[:8] == cand_row_lbl[:8])
+                                                if (
+                                                    isinstance(cand_v, (int, float))
+                                                    and not isinstance(cand_v, bool)
+                                                    and abs(cand_v) > 1e-6
+                                                    and abs(cand_v - vv) > max(0.05, abs(vv) * 0.01)
+                                                    and (units_match or labels_match)
+                                                ):
+                                                    issues.append(AuditIssue(
+                                                        issue_id=self._next_id(),
+                                                        severity="확정오류", source="EXCEL", category="타공종셀오참조",
+                                                        file_name=fname, file_path=fpath, sheet_or_drawing=sname, location=coord,
+                                                        item_name=f"{cur_sec[1][:24]} ({row_label[:22]})",
+                                                        current_value=round(vv, 3), expected_value=round(cand_v, 3),
+                                                        diff_value=round(cand_v - vv, 3),
+                                                        unit=str(cand_unit_c or row_unit),
+                                                        formula_or_expr=f"현재: {vf} ({prev_sec[1][:18]}) → 적정: ={m_sref.group(1)}{cand_r} ({cur_sec[1][:18]})",
+                                                        detail=f"현재 공종('{cur_sec[1]}') 내 산출셀({coord})이 동일 열의 현 공종 기준값({m_sref.group(1)}{cand_r}={round(cand_v,3)}) 대신 이전 공종('{prev_sec[1]}')의 셀({m_sref.group(1)}{ref_r}={round(vv,3)})을 복사·오참조함.",
+                                                        instruction=f"{sname}!{coord} 수식을 ={m_sref.group(1)}{cand_r} ({round(cand_v,3)})로 수정하여 현재 공종 기준값을 반영할 것.",
+                                                        rule_ref="공종별 산출 기준값(연장·단면) 참조 정합성",
+                                                    ))
 
                         # ----------------------------------------------------------
                         # CHECK 2: Visible SUM() including hidden/collapsed rows OR cols!
@@ -647,39 +918,71 @@ class ExcelAuditor:
                                     sc1, sc2 = sc2, sc1
                                 if sr1 > sr2:
                                     sr1, sr2 = sr2, sr1
+                                max_r_eff = ws_f.max_row or sr2
+                                max_c_eff = ws_f.max_column or sc2
+                                sr2_clamped = min(sr2, max_r_eff)
+                                sc2_clamped = min(sc2, max_c_eff)
 
                                 hidden_sum = 0.0
                                 hidden_hits: List[str] = []
-                                # Vertical sum (same col, multiple rows) -> iterate ONLY hidden rows in range (O(|hrows|), instant even for SUM(A1:A1048576)!)
+                                # Vertical sum (same col, multiple rows) -> iterate ONLY hidden rows in range
                                 if sc1 == sc2 and sr2 > sr1:
-                                    if sr2 - sr1 >= 2 and sc1 == c and isinstance(vv, (int, float)) and abs(vv) > 1e-6:
-                                        col_sum_ranges[sc1].append((r, sr1, sr2, vf, float(vv), row_label[:45], row_unit))
+                                    if sr2_clamped - sr1 >= 2 and sc1 == c and isinstance(vv, (int, float)) and not isinstance(vv, bool) and abs(vv) > 1e-6:
+                                        col_sum_ranges[sc1].append((r, sr1, sr2_clamped, vf, float(vv), row_label[:45], row_unit))
                                     for rr in sorted(hrows):
-                                        if sr1 <= rr <= sr2:
+                                        if sr1 <= rr <= sr2_clamped:
                                             hv = val_map.get((rr, sc1))
-                                            if isinstance(hv, (int, float)) and abs(hv) > 1e-6:
+                                            if isinstance(hv, (int, float)) and not isinstance(hv, bool) and abs(hv) > 1e-6:
                                                 hidden_sum += hv
                                                 hidden_hits.append(f"{get_column_letter(sc1)}{rr}(숨김행)={round(hv,3)}")
                                 # Horizontal sum (same row, multiple cols) -> iterate ONLY hidden cols in range
                                 elif sr1 == sr2 and sc2 > sc1:
                                     for cc in sorted(hcols):
-                                        if sc1 <= cc <= sc2:
+                                        if sc1 <= cc <= sc2_clamped:
                                             hv = val_map.get((sr1, cc))
-                                            if isinstance(hv, (int, float)) and abs(hv) > 1e-6:
+                                            if isinstance(hv, (int, float)) and not isinstance(hv, bool) and abs(hv) > 1e-6:
                                                 hidden_sum += hv
                                                 hidden_hits.append(f"{get_column_letter(cc)}{sr1}(숨김열)={round(hv,3)}")
+                                # 2D block sum -> iterate hidden rows and hidden cols intersecting the block
+                                elif sr2 > sr1 and sc2 > sc1:
+                                    seen_2d: Set[Tuple[int, int]] = set()
+                                    for rr in sorted(hrows):
+                                        if sr1 <= rr <= sr2_clamped:
+                                            for cc in range(sc1, sc2_clamped + 1):
+                                                hv = val_map.get((rr, cc))
+                                                if isinstance(hv, (int, float)) and not isinstance(hv, bool) and abs(hv) > 1e-6:
+                                                    seen_2d.add((rr, cc))
+                                                    hidden_sum += hv
+                                                    hidden_hits.append(f"{get_column_letter(cc)}{rr}(숨김행)={round(hv,3)}")
+                                    for cc in sorted(hcols):
+                                        if sc1 <= cc <= sc2_clamped:
+                                            for rr in range(sr1, sr2_clamped + 1):
+                                                if (rr, cc) in seen_2d:
+                                                    continue
+                                                hv = val_map.get((rr, cc))
+                                                if isinstance(hv, (int, float)) and not isinstance(hv, bool) and abs(hv) > 1e-6:
+                                                    hidden_sum += hv
+                                                    hidden_hits.append(f"{get_column_letter(cc)}{rr}(숨김열)={round(hv,3)}")
 
-                                if hidden_hits and isinstance(vv, (int, float)):
-                                    vis_expected = round(vv - hidden_sum, 3)
+                                if hidden_hits and isinstance(vv, (int, float)) and not isinstance(vv, bool):
+                                    # Account for explicit /1000 or *0.001 unit conversion on SUM(...)
+                                    after_sum = vf[m.end():].lstrip()
+                                    scale = 1.0
+                                    if re.match(r"^/\s*1000\b|^\*\s*0\.001\b", after_sum):
+                                        scale = 0.001
+                                    elif re.match(r"^\*\s*1000\b", after_sum):
+                                        scale = 1000.0
+                                    adj_hidden = hidden_sum * scale
+                                    vis_expected = round(vv - adj_hidden, 3)
                                     issues.append(AuditIssue(
                                         issue_id=self._next_id(),
                                         severity="확정오류", source="EXCEL", category="숨김행·열합산",
                                         file_name=fname, file_path=fpath, sheet_or_drawing=sname, location=coord,
                                         item_name=row_label[:45] or f"{sname} 합계",
                                         current_value=round(vv, 3), expected_value=vis_expected,
-                                        diff_value=round(-hidden_sum, 3), unit=row_unit,
+                                        diff_value=round(-adj_hidden, 3), unit=row_unit,
                                         formula_or_expr=vf,
-                                        detail=f"인쇄 표시 합계({round(vv,3)})에 숨김/접힘 셀 값({', '.join(hidden_hits[:3])}, 합={round(hidden_sum,3)})이 합산되어 인쇄물 합계 불일치.",
+                                        detail=f"인쇄 표시 합계({round(vv,3)})에 숨김/접힘 셀 값({', '.join(hidden_hits[:3])}, 합={round(adj_hidden,3)})이 합산되어 인쇄물 합계 불일치.",
                                         instruction=f"반영 대상이면 숨김 해제, 제외 대상이면 숨김 셀 값 삭제 또는 {coord} 합계 범위에서 제외할 것.",
                                         rule_ref="인쇄영역 표시합계 일치 원칙",
                                     ))
@@ -687,9 +990,11 @@ class ExcelAuditor:
                         # ----------------------------------------------------------
                         # CHECK 3: Same-workbook cross-sheet ref -> hidden sheet/row & spec/grade/depth mismatch!
                         # ----------------------------------------------------------
-                        if isinstance(vf, str) and vf.startswith("=") and "!" in vf and "[" not in vf:
+                        if isinstance(vf, str) and vf.startswith("=") and "!" in vf:
                             for m in SAME_WB_REF_RE.finditer(vf):
                                 ref_sheet = (m.group(1) or m.group(2) or "").strip()
+                                if not ref_sheet or "[" in ref_sheet or "]" in ref_sheet:
+                                    continue
                                 ref_col_l = m.group(3)
                                 ref_row = int(m.group(4))
                                 if ref_sheet not in wb_f.sheetnames:
@@ -769,9 +1074,18 @@ class ExcelAuditor:
                         # CHECK 4: External workbook link check (value mismatch + concrete slump mismatch!)
                         # ----------------------------------------------------------
                         if isinstance(vf, str) and vf.startswith("=") and "[" in vf:
+                            ext_matches: List[Tuple[str, str, str, int, bool]] = []
                             for m in EXT_REF_RE.finditer(vf):
                                 lidx, tsheet, tcol_l, trow_s = int(m.group(1)), m.group(2), m.group(3), int(m.group(4))
                                 tfile_bn = lmap.get(lidx, "")
+                                is_direct = bool(EXT_REF_RE.fullmatch(vf[1:].strip()))
+                                ext_matches.append((tfile_bn, tsheet, tcol_l, trow_s, is_direct))
+                            for m in EXT_PATH_REF_RE.finditer(vf):
+                                tfile_bn, tsheet, tcol_l, trow_s = m.group(1), m.group(2), m.group(3), int(m.group(4))
+                                is_direct = bool(EXT_PATH_REF_RE.fullmatch(vf[1:].strip()))
+                                ext_matches.append((tfile_bn, tsheet, tcol_l, trow_s, is_direct))
+
+                            for tfile_bn, tsheet, tcol_l, trow_s, is_direct in ext_matches:
                                 tkey = basename_to_key.get(tfile_bn.lower())
                                 if not tkey or tsheet not in workbooks_v[tkey].sheetnames:
                                     continue
@@ -779,14 +1093,24 @@ class ExcelAuditor:
                                 if is_summary_sheet:
                                     wb_summary_ref_counts[tkey] += 1
                                 tws_v = workbooks_v[tkey][tsheet]
+                                tws_f = workbooks_f[tkey][tsheet]
                                 tcol = column_index_from_string(tcol_l)
                                 tcell = tws_v._cells.get((trow_s, tcol))
                                 tval = tcell.value if tcell else None
 
                                 # 4A. Single direct ref value mismatch (stale external link!)
-                                if EXT_REF_RE.fullmatch(vf[1:].strip()):
-                                    a_num = float(tval) if isinstance(tval, (int, float)) else 0.0
-                                    c_num = float(vv) if isinstance(vv, (int, float)) else 0.0
+                                if is_direct:
+                                    # Evaluate uncached target formula locally when <v> is absent (A-1)
+                                    tf_cell = tws_f._cells.get((trow_s, tcol))
+                                    if tval is None and tf_cell and isinstance(tf_cell.value, str) and tf_cell.value.startswith("="):
+                                        eval_t = eval_simple_excel_formula(
+                                            tf_cell.value, tws_v, ws_f=tws_f, wb_v=workbooks_v[tkey], wb_f=workbooks_f[tkey]
+                                        )
+                                        if eval_t is None:
+                                            continue
+                                        tval = eval_t
+                                    a_num = float(tval) if isinstance(tval, (int, float)) and not isinstance(tval, bool) else 0.0
+                                    c_num = float(vv) if isinstance(vv, (int, float)) and not isinstance(vv, bool) else 0.0
                                     if abs(a_num - c_num) > 1e-3:
                                         issues.append(AuditIssue(
                                             issue_id=self._next_id(),
@@ -802,7 +1126,7 @@ class ExcelAuditor:
                                         ))
 
                                 # 4B. Concrete spec (strength / slump) contradiction across external link!
-                                if isinstance(tval, (int, float)) and abs(tval) > 1e-6:
+                                if isinstance(tval, (int, float)) and not isinstance(tval, bool) and abs(tval) > 1e-6:
                                     tgt_spec = _find_nearest_upward(ws_v, r, _extract_concrete_spec, lookback=2, max_col=5)
                                     src_spec = _find_nearest_upward(tws_v, trow_s, _extract_concrete_spec, lookback=2, max_col=5)
                                     if tgt_spec and src_spec and tgt_spec != src_spec:
@@ -825,10 +1149,10 @@ class ExcelAuditor:
                         # CHECK 5: Rounding / Unit consistency
                         # ----------------------------------------------------------
                         # 5A. ton/tonf weight cell rounded to 0 decimals with >1% distortion
-                        if is_summary_sheet and row_unit.upper() in decimal_3_units and isinstance(vf, str) and ROUND_ZERO_RE.search(vf) and isinstance(vv, (int, float)) and vv > 0:
-                            # Check if referenced cells inside SUM have fractional part
+                        if is_summary_sheet and row_unit.upper() in decimal_3_units and isinstance(vf, str) and _has_round_zero(vf) and isinstance(vv, (int, float)) and not isinstance(vv, bool) and vv > 0:
+                            # Skip scaled SUM formulas like ROUND(SUM(...)/1000, 0) or ROUND(SUM(...)*1.03, 0)
                             m_sum = SUM_RANGE_RE.search(vf)
-                            if m_sum:
+                            if m_sum and not re.search(r"SUM\([^)]+\)\s*[\*\/]", vf, re.I):
                                 sc1, sr1 = column_index_from_string(m_sum.group(1)), int(m_sum.group(2))
                                 sc2, sr2 = column_index_from_string(m_sum.group(3)), int(m_sum.group(4))
                                 r_lo, r_hi = min(sr1, sr2), min(max(sr1, sr2), ws_f.max_row or 1)
@@ -837,9 +1161,10 @@ class ExcelAuditor:
                                 for rr in range(r_lo, r_hi + 1):
                                     for cc in range(c_lo, c_hi + 1):
                                         v0 = val_map.get((rr, cc))
-                                        if isinstance(v0, (int, float)):
+                                        if isinstance(v0, (int, float)) and not isinstance(v0, bool):
                                             raw_s += v0
-                                if abs(raw_s - vv) > 0.05 and abs(raw_s - vv) / max(raw_s, 1e-6) > 0.015:
+                                # Require raw_s > 0 and reasonably close to vv (prevents ZeroDivisionError & extra-term mismatch)
+                                if raw_s > 1e-6 and abs(raw_s - vv) <= 1.0 and abs(raw_s - vv) > 0.05 and abs(raw_s - vv) / raw_s > 0.015:
                                     issues.append(AuditIssue(
                                         issue_id=self._next_id(),
                                         severity="확정오류", source="EXCEL", category="중량정수반올림오기",
@@ -854,10 +1179,11 @@ class ExcelAuditor:
                                     ))
 
                         # 5B. Integer unit (EA/개소/본) holding fractional decimal in summary sheet
-                        if is_summary_sheet and row_unit.upper() in integer_units and isinstance(vv, float):
+                        if is_summary_sheet and row_unit.upper() in integer_units and isinstance(vv, float) and c not in non_qty_cols:
                             frac = abs(vv - round(vv))
-                            # Only flag on final/total columns (rightmost numeric cells in row)
-                            if frac > 0.005 and vv > 1.0 and c == max(cc for cc, _, nv in cells if isinstance(nv, (int, float))):
+                            qty_num_cols = [cc for cc, _, nv in cells if isinstance(nv, (int, float)) and not isinstance(nv, bool) and cc not in non_qty_cols]
+                            # Only flag on final/total quantity columns (rightmost non-price/non-rate numeric cell)
+                            if frac > 0.005 and vv > 1.0 and qty_num_cols and c == max(qty_num_cols):
                                 issues.append(AuditIssue(
                                     issue_id=self._next_id(),
                                     severity="검토필요", source="EXCEL", category="정수단위소수표기",
@@ -979,7 +1305,7 @@ class ExcelAuditor:
                         ))
 
                 # 8. Deep Audit — CHECK 6: Vertical SUM() adjacent orphan cell omission (SUM범위누락)
-                _sub_lbl_re = re.compile(r"(?:^|\|)\s*(?:소\s*계|합\s*계|총\s*계|계|total|sub\s*total|구\s*분|규\s*격|단\s*위|공\s*종|비\s*고)\s*(?:$|\|)", re.I)
+                _sub_lbl_re = re.compile(r"(?:^|\|)\s*(?:소\s*계|합\s*계|총\s*계|총\s*합\s*계|계|total|sub\s*total|grand\s*total|구\s*분|규\s*격|단\s*위|공\s*종|비\s*고)\s*(?:$|\|)", re.I)
                 for col_idx, s_ranges in col_sum_ranges.items():
                     col_l = get_column_letter(col_idx)
                     covered_rows: Set[int] = set()
@@ -1120,11 +1446,11 @@ class ExcelAuditor:
                 rule_ref="시트 가시성 정합성",
             ))
 
-        # Deduplicate nearly identical issues (e.g., same sheet+location+category)
+        # Deduplicate nearly identical issues (keyed by full file_path when available to prevent subfolder collisions)
         deduped: List[AuditIssue] = []
         seen_keys = set()
         for it in issues:
-            k = (it.file_name, it.sheet_or_drawing, it.location, it.category)
+            k = (it.file_path or it.file_name, it.sheet_or_drawing, it.location, it.category)
             if k not in seen_keys:
                 seen_keys.add(k)
                 deduped.append(it)

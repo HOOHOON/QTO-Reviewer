@@ -7,14 +7,26 @@ import openpyxl
 from .models import ScopeConfig
 
 
+def _folder_matches_exclude(part: str, kw_low: str) -> bool:
+    if not kw_low:
+        return False
+    # ASCII keywords like 'old', 'backup': require non-letter boundary so 'Folder'/'Scaffold'/'Hold' are not skipped
+    if kw_low.isascii():
+        return bool(re.search(rf"(?<![a-z]){re.escape(kw_low)}(?![a-z])", part))
+    # Korean '이전': skip archive folders ('이전', '이전버전', '00_이전') without skipping relocation trades ('지장물이전', '관로이전')
+    if kw_low == "이전":
+        return bool(re.search(r"(?:^|[_\-\s\d])이전(?:[_\-\s]|버전|자료|본|백업|파일|$)", part))
+    return kw_low in part
+
+
 def _should_skip_path(rel_path: str, filename: str, cfg: ScopeConfig) -> Optional[str]:
-    low_rel = rel_path.lower()
     low_fn = filename.lower()
     if low_fn.startswith("~$") or low_fn.startswith("."):
         return "임시파일"
     parts = [p.lower() for p in rel_path.split(os.sep)[:-1]]
     for kw in cfg.exclude_folder_keywords:
-        if any(kw.lower() in p for p in parts):
+        kw_low = kw.lower()
+        if any(_folder_matches_exclude(p, kw_low) for p in parts):
             return f"제외폴더({kw})"
     for kw in cfg.exclude_file_keywords:
         if kw.lower() in low_fn:
@@ -26,8 +38,9 @@ def _select_latest_revisions(file_paths: List[str]) -> Tuple[List[str], List[Tup
     """
     If a folder has multiple versions of the same file (e.g., _rev26, _rev27, _V1, _V2),
     keep only the highest revision by default while reporting older versions as skipped.
+    Requires a separator before rev/v/ver so domain names like '154kV1.xlsx' or 'CCTV1.dwg' are never stripped.
     """
-    rev_re = re.compile(r"(?:[_\-\s]?(?:rev|v|ver)\.?\s*(\d+))(?=\.[^.]+$)", re.IGNORECASE)
+    rev_re = re.compile(r"(?:[_\-\s\.](?:rev|v|ver)\.?\s*(\d+))(?=\.[^.]+$)", re.IGNORECASE)
     groups: Dict[Tuple[str, str], List[Tuple[int, str]]] = {}
     ungrouped: List[str] = []
 
@@ -42,13 +55,23 @@ def _select_latest_revisions(file_paths: List[str]) -> Tuple[List[str], List[Tup
         else:
             ungrouped.append(fp)
 
-    selected = list(ungrouped)
+    # Fold unversioned base files into matching revision groups (as rev 0) so base + _rev1 aren't double-counted
+    final_ungrouped: List[str] = []
+    for fp in ungrouped:
+        key = (os.path.dirname(fp).lower(), os.path.basename(fp).lower())
+        if key in groups:
+            groups[key].append((0, fp))
+        else:
+            final_ungrouped.append(fp)
+
+    selected = list(final_ungrouped)
     skipped_old: List[Tuple[str, str]] = []
     for key, items in groups.items():
-        items.sort(key=lambda x: (x[0], os.path.getmtime(x[1])), reverse=True)
+        items.sort(key=lambda x: (x[0], os.path.getmtime(x[1]) if os.path.exists(x[1]) else 0.0), reverse=True)
         selected.append(items[0][1])
         for rev_num, old_fp in items[1:]:
-            skipped_old.append((old_fp, f"구버전(rev/v{rev_num})"))
+            label = "원본(구버전)" if rev_num == 0 else f"구버전(rev/v{rev_num})"
+            skipped_old.append((old_fp, label))
 
     selected.sort()
     return selected, skipped_old
@@ -102,7 +125,10 @@ def convert_xls_to_xlsx_cache(xls_files: List[str], cache_dir: str) -> Dict[str,
     os.makedirs(cache_dir, exist_ok=True)
 
     for src in xls_files:
-        stat = os.stat(src)
+        try:
+            stat = os.stat(src)
+        except OSError:
+            continue
         sig = hashlib.md5(f"{src}|{stat.st_size}|{stat.st_mtime}".encode("utf-8")).hexdigest()[:12]
         dst = os.path.join(cache_dir, f"{os.path.splitext(os.path.basename(src))[0]}_{sig}.xlsx")
         if os.path.exists(dst):
@@ -117,26 +143,49 @@ def convert_xls_to_xlsx_cache(xls_files: List[str], cache_dir: str) -> Dict[str,
         import pythoncom
         import win32com.client
         pythoncom.CoInitialize()
-        excel = win32com.client.DispatchEx("Excel.Application")
-        excel.Visible = False
-        excel.DisplayAlerts = False
-        excel.AskToUpdateLinks = False
+        excel = None
         try:
+            excel = win32com.client.DispatchEx("Excel.Application")
+            excel.Visible = False
+            excel.DisplayAlerts = False
+            excel.AskToUpdateLinks = False
+            try:
+                # 3 = msoAutomationSecurityForceDisable (prevent .xls macros from executing/blocking)
+                excel.AutomationSecurity = 3
+            except Exception:
+                pass
             for src, dst in to_convert:
+                wb = None
                 try:
                     wb = excel.Workbooks.Open(os.path.abspath(src), UpdateLinks=0, ReadOnly=True)
                     # 51 = xlOpenXMLWorkbook (.xlsx)
                     wb.SaveAs(os.path.abspath(dst), FileFormat=51)
-                    wb.Close(SaveChanges=False)
                     if os.path.exists(dst):
                         result[src] = dst
+                        # Clean stale older cache conversions for the same .xls filename stem
+                        stem = os.path.splitext(os.path.basename(src))[0]
+                        stale_pat = re.compile(rf"^{re.escape(stem)}_[0-9a-f]{{12}}\.xlsx$", re.IGNORECASE)
+                        dst_base = os.path.basename(dst).lower()
+                        for old_fn in os.listdir(cache_dir):
+                            if old_fn.lower() != dst_base and stale_pat.match(old_fn):
+                                try:
+                                    os.remove(os.path.join(cache_dir, old_fn))
+                                except OSError:
+                                    pass
                 except Exception:
                     continue
+                finally:
+                    if wb is not None:
+                        try:
+                            wb.Close(SaveChanges=False)
+                        except Exception:
+                            pass
         finally:
-            try:
-                excel.Quit()
-            except Exception:
-                pass
+            if excel is not None:
+                try:
+                    excel.Quit()
+                except Exception:
+                    pass
             pythoncom.CoUninitialize()
     except Exception:
         pass

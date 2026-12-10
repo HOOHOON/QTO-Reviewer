@@ -5,6 +5,7 @@ sheet visibility, Print_Area, and external link targets in ONE pass (~30-60x fas
 Exposes an openpyxl-compatible read-only interface so ExcelAuditor works seamlessly.
 """
 import os
+import posixpath
 import re
 import zipfile
 from dataclasses import dataclass, field
@@ -13,7 +14,13 @@ from lxml import etree
 from openpyxl.utils import column_index_from_string, get_column_letter
 
 CELL_COORD_RE = re.compile(r"^([A-Z]+)(\d+)$")
-REF_SHIFT_RE = re.compile(r"(?<![A-Za-z0-9_!])(\$?)([A-Z]{1,3})(\$?)(\d+)(?!\()")
+_ARRAY_REF_RE = re.compile(r"^([A-Z]+)(\d+):([A-Z]+)(\d+)$")
+_FORMULA_TOKEN_RE = re.compile(
+    r'"(?:""|[^"])*"'
+    r"|'(?:''|[^'])*'!"
+    r"|(?:\[[^\]]+\])?[A-Za-z0-9가-힣_\.]+!"
+    r"|(?<![A-Za-z0-9_])(\$?)([A-Z]{1,3})(\$?)(\d+)(?![A-Za-z0-9_(!])"
+)
 
 
 @dataclass
@@ -78,8 +85,12 @@ def _shift_formula(formula: str, d_row: int, d_col: int) -> str:
         return formula
 
     def _repl(m):
-        c_abs, col_s, r_abs, row_s = m.group(1), m.group(2), m.group(3), m.group(4)
-        # Skip sheet-like tokens or invalid cols > XFD (16384)
+        col_s = m.group(2)
+        if col_s is None:
+            # Matched string literal or sheet name prefix — preserve verbatim
+            return m.group(0)
+        c_abs, r_abs, row_s = m.group(1), m.group(3), m.group(4)
+        # Skip invalid cols > XFD (16384) or row 0
         try:
             c_idx = column_index_from_string(col_s)
             if c_idx > 16384:
@@ -87,17 +98,46 @@ def _shift_formula(formula: str, d_row: int, d_col: int) -> str:
         except Exception:
             return m.group(0)
         r_idx = int(row_s)
+        if r_idx < 1:
+            return m.group(0)
         if not c_abs:
-            c_idx = max(1, c_idx + d_col)
+            c_idx = max(1, min(16384, c_idx + d_col))
         if not r_abs:
-            r_idx = max(1, r_idx + d_row)
+            r_idx = max(1, min(1048576, r_idx + d_row))
         return f"{c_abs}{get_column_letter(c_idx)}{r_abs}{r_idx}"
 
-    # Avoid shifting inside quoted strings
-    parts = formula.split('"')
-    for i in range(0, len(parts), 2):
-        parts[i] = REF_SHIFT_RE.sub(_repl, parts[i])
-    return '"'.join(parts)
+    return _FORMULA_TOKEN_RE.sub(_repl, formula)
+
+
+def _extract_non_phonetic_text(parent) -> str:
+    """Collect <t> text under <si>/<is>, excluding <rPh> phonetic guide runs."""
+    parts: List[str] = []
+    for child in parent:
+        ctag = _strip_ns(child.tag)
+        if ctag == "t":
+            parts.append(child.text or "")
+        elif ctag == "r":
+            for sub in child:
+                if _strip_ns(sub.tag) == "t":
+                    parts.append(sub.text or "")
+    return "".join(parts)
+
+
+def _normalize_zip_target(base_dir: str, tgt: str) -> str:
+    t = (tgt or "").replace("\\", "/").strip()
+    if not t:
+        return ""
+    if t.startswith("/"):
+        return posixpath.normpath(t.lstrip("/"))
+    return posixpath.normpath(posixpath.join(base_dir, t))
+
+
+def _clear_elem_and_prev(elem) -> None:
+    elem.clear()
+    parent = elem.getparent()
+    if parent is not None:
+        while elem.getprevious() is not None:
+            del parent[0]
 
 
 def _strip_ns(tag: str) -> str:
@@ -111,29 +151,46 @@ def load_fast_workbook_pair(xlsx_path: str) -> Tuple[FastWorkbook, FastWorkbook]
     Parse an .xlsx/.xlsm archive once with lxml and return (wb_formula, wb_value).
     """
     with zipfile.ZipFile(xlsx_path, "r") as zf:
-        names_set = set(zf.namelist())
+        names_list = zf.namelist()
+        lower_to_name: Dict[str, str] = {n.lower(): n for n in names_list}
 
-        # 1. Shared strings
-        shared_strings: List[str] = []
-        if "xl/sharedStrings.xml" in names_set:
-            with zf.open("xl/sharedStrings.xml") as fp:
-                for _, elem in etree.iterparse(fp, events=("end",), tag="{*}si"):
-                    texts = [t.text or "" for t in elem.iter("{*}t")]
-                    shared_strings.append("".join(texts))
-                    elem.clear()
+        def _find_member(path: str) -> Optional[str]:
+            if not path:
+                return None
+            return lower_to_name.get(path.replace("\\", "/").lstrip("/").lower())
 
-        # 2. Workbook relationships (rId -> target path)
+        # 1. Workbook relationships (rId -> normalized target path, plus sharedStrings target)
         wb_rels: Dict[str, str] = {}
-        if "xl/_rels/workbook.xml.rels" in names_set:
-            root_rels = etree.fromstring(zf.read("xl/_rels/workbook.xml.rels"))
+        ss_member: Optional[str] = None
+        wb_rels_member = _find_member("xl/_rels/workbook.xml.rels")
+        if wb_rels_member:
+            root_rels = etree.fromstring(zf.read(wb_rels_member))
             for rel in root_rels:
                 rid = rel.attrib.get("Id", "")
                 tgt = rel.attrib.get("Target", "")
-                wb_rels[rid] = tgt
+                rtype = rel.attrib.get("Type", "")
+                norm_tgt = _normalize_zip_target("xl", tgt)
+                wb_rels[rid] = norm_tgt
+                if rtype.endswith("/sharedStrings") and not ss_member:
+                    ss_member = _find_member(norm_tgt)
+
+        if not ss_member:
+            ss_member = _find_member("xl/sharedStrings.xml")
+
+        # 2. Shared strings (excluding <rPh> phonetic guide text)
+        shared_strings: List[str] = []
+        if ss_member:
+            with zf.open(ss_member) as fp:
+                for _, elem in etree.iterparse(fp, events=("end",), tag="{*}si"):
+                    shared_strings.append(_extract_non_phonetic_text(elem))
+                    _clear_elem_and_prev(elem)
 
         # 3. Workbook metadata: sheets, Print_Area, externalReferences
-        wb_root = etree.fromstring(zf.read("xl/workbook.xml"))
-        sheet_infos: List[Tuple[str, str, str]] = []  # (name, state, target_xml_path)
+        wb_xml_member = _find_member("xl/workbook.xml")
+        if not wb_xml_member:
+            raise ValueError("Missing xl/workbook.xml")
+        wb_root = etree.fromstring(zf.read(wb_xml_member))
+        sheet_infos: List[Tuple[str, str, Optional[str]]] = []  # (name, state, actual_zip_member)
         for sh in wb_root.iter("{*}sheet"):
             sname = sh.attrib.get("name", "")
             state = sh.attrib.get("state", "visible")
@@ -143,11 +200,7 @@ def load_fast_workbook_pair(xlsx_path: str) -> Tuple[FastWorkbook, FastWorkbook]
                     rid = v
                     break
             tgt = wb_rels.get(rid, "")
-            if tgt.startswith("/"):
-                tgt = tgt.lstrip("/")
-            elif tgt and not tgt.startswith("xl/"):
-                tgt = "xl/" + tgt
-            sheet_infos.append((sname, state, tgt))
+            sheet_infos.append((sname, state, _find_member(tgt)))
 
         # Print_Area defined names keyed by localSheetId
         print_areas_by_idx: Dict[int, str] = {}
@@ -155,7 +208,10 @@ def load_fast_workbook_pair(xlsx_path: str) -> Tuple[FastWorkbook, FastWorkbook]
             if dn.attrib.get("name") == "_xlnm.Print_Area" and "localSheetId" in dn.attrib:
                 try:
                     lsid = int(dn.attrib["localSheetId"])
-                    print_areas_by_idx[lsid] = (dn.text or "").strip()
+                    pa_txt = (dn.text or "").strip()
+                    if pa_txt:
+                        prev_pa = print_areas_by_idx.get(lsid, "")
+                        print_areas_by_idx[lsid] = f"{prev_pa},{pa_txt}" if prev_pa else pa_txt
                 except Exception:
                     pass
 
@@ -168,12 +224,13 @@ def load_fast_workbook_pair(xlsx_path: str) -> Tuple[FastWorkbook, FastWorkbook]
                     rid = v
                     break
             ext_xml = wb_rels.get(rid, "")
-            ext_base = os.path.basename(ext_xml)
-            ext_rel_path = f"xl/externalLinks/_rels/{ext_base}.rels"
+            ext_dir = posixpath.dirname(ext_xml) or "xl/externalLinks"
+            ext_base = posixpath.basename(ext_xml)
+            ext_rel_member = _find_member(f"{ext_dir}/_rels/{ext_base}.rels")
             target_str = ""
-            if ext_rel_path in names_set:
+            if ext_rel_member:
                 try:
-                    eroot = etree.fromstring(zf.read(ext_rel_path))
+                    eroot = etree.fromstring(zf.read(ext_rel_member))
                     for rnode in eroot:
                         t = rnode.attrib.get("Target", "")
                         if t:
@@ -188,26 +245,27 @@ def load_fast_workbook_pair(xlsx_path: str) -> Tuple[FastWorkbook, FastWorkbook]
         sheets_v: Dict[str, FastWorksheet] = {}
         sheetnames: List[str] = []
 
-        for s_idx, (sname, state, xml_path) in enumerate(sheet_infos):
+        for s_idx, (sname, state, xml_member) in enumerate(sheet_infos):
             sheetnames.append(sname)
             pa = print_areas_by_idx.get(s_idx, "")
             ws_f = FastWorksheet(sname, state, pa)
             ws_v = FastWorksheet(sname, state, pa)
 
-            # Skip heavy parsing of hidden sheets' cells ONLY? No! Visible sheets may reference hidden sheets!
-            # lxml streaming is so fast (~0.02s/sheet) we can parse all sheets cleanly.
-            if xml_path not in names_set:
+            if not xml_member:
                 sheets_f[sname] = ws_f
                 sheets_v[sname] = ws_v
                 continue
 
             # Track shared formulas: si -> (master_r, master_c, master_formula_without_eq)
             shared_masters: Dict[str, Tuple[int, int, str]] = {}
+            # Track CSE array formulas: (r1, c1, r2, c2, formula_with_eq)
+            array_formulas: List[Tuple[int, int, int, int, str]] = []
             max_r = 1
             max_c = 1
+            prev_r = 0
 
-            with zf.open(xml_path) as fp:
-                for _, elem in etree.iterparse(fp, events=("end",)):
+            with zf.open(xml_member) as fp:
+                for _, elem in etree.iterparse(fp, events=("end",), tag=("{*}col", "{*}row")):
                     tag = _strip_ns(elem.tag)
 
                     if tag == "col":
@@ -219,21 +277,22 @@ def load_fast_workbook_pair(xlsx_path: str) -> Tuple[FastWorkbook, FastWorkbook]
                             dim = _FastColDim(min=cmin, max=cmax, hidden=True, outline_level=ol)
                             ws_f.column_dimensions[key] = dim
                             ws_v.column_dimensions[key] = dim
-                        elem.clear()
+                        _clear_elem_and_prev(elem)
 
                     elif tag == "row":
                         r_str = elem.attrib.get("r")
                         if r_str:
                             r_num = int(r_str)
-                            if r_num > max_r:
-                                max_r = r_num
-                            if elem.attrib.get("hidden") in ("1", "true", "True"):
-                                ol = int(elem.attrib.get("outlineLevel", "0"))
-                                rdim = _FastRowDim(hidden=True, outline_level=ol)
-                                ws_f.row_dimensions[r_num] = rdim
-                                ws_v.row_dimensions[r_num] = rdim
                         else:
-                            r_num = max_r
+                            r_num = prev_r + 1
+                        prev_r = r_num
+                        if r_num > max_r:
+                            max_r = r_num
+                        if elem.attrib.get("hidden") in ("1", "true", "True"):
+                            ol = int(elem.attrib.get("outlineLevel", "0"))
+                            rdim = _FastRowDim(hidden=True, outline_level=ol)
+                            ws_f.row_dimensions[r_num] = rdim
+                            ws_v.row_dimensions[r_num] = rdim
 
                         # Process children <c> cells of this row
                         col_cursor = 0
@@ -271,12 +330,22 @@ def load_fast_workbook_pair(xlsx_path: str) -> Tuple[FastWorkbook, FastWorkbook]
                                         elif si in shared_masters:
                                             mr, mc, mform = shared_masters[si]
                                             f_text = "=" + _shift_formula(mform, row_idx - mr, col_idx - mc)
+                                    elif ft == "array" and txt:
+                                        f_text = "=" + txt
+                                        aref = sub.attrib.get("ref", "")
+                                        ma = _ARRAY_REF_RE.match(aref)
+                                        if ma:
+                                            ac1 = column_index_from_string(ma.group(1))
+                                            ar1 = int(ma.group(2))
+                                            ac2 = column_index_from_string(ma.group(3))
+                                            ar2 = int(ma.group(4))
+                                            array_formulas.append((min(ar1, ar2), min(ac1, ac2), max(ar1, ar2), max(ac1, ac2), f_text))
                                     elif txt:
                                         f_text = "=" + txt
                                 elif stag == "v":
                                     v_raw = sub.text
                                 elif stag == "is":
-                                    is_text = "".join(t.text or "" for t in sub.iter("{*}t"))
+                                    is_text = _extract_non_phonetic_text(sub)
 
                             # Decode cached value
                             val: Any = None
@@ -306,7 +375,18 @@ def load_fast_workbook_pair(xlsx_path: str) -> Tuple[FastWorkbook, FastWorkbook]
                                 ws_f._cells[(row_idx, col_idx)] = _FastCell(f_text if f_text is not None else val)
                                 ws_v._cells[(row_idx, col_idx)] = _FastCell(val)
 
-                        elem.clear()
+                        _clear_elem_and_prev(elem)
+
+            # Propagate CSE array formulas to slave cells within each ref range so they are not treated as hardcoded
+            for ar1, ac1, ar2, ac2, af in array_formulas:
+                if (ar2 - ar1 + 1) * (ac2 - ac1 + 1) > 10000:
+                    continue
+                for rr in range(ar1, ar2 + 1):
+                    for cc in range(ac1, ac2 + 1):
+                        if (rr, cc) in ws_v._cells:
+                            cur_f = ws_f._cells.get((rr, cc))
+                            if cur_f is None or not (isinstance(cur_f.value, str) and cur_f.value.startswith("=")):
+                                ws_f._cells[(rr, cc)] = _FastCell(af)
 
             ws_f.max_row = ws_v.max_row = max_r
             ws_f.max_column = ws_v.max_column = max_c

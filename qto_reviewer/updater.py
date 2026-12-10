@@ -68,17 +68,36 @@ def get_current_version() -> str:
     return "2.1.0"
 
 
-def parse_semver(ver: str) -> Tuple[int, ...]:
-    nums = re.findall(r"\d+", str(ver or ""))
-    return tuple(int(x) for x in nums[:4]) if nums else (0,)
+def parse_semver(ver: str) -> Tuple[Tuple[int, ...], int, str]:
+    """
+    Parse SemVer into (core_tuple, is_release_flag, prerelease_str).
+    Ensures stable releases ALWAYS rank newer than prereleases of the same core version
+    (e.g., 2.7.2 > 2.7.2-rc1 > 2.7.2-beta.1 > 2.7.2-alpha.1).
+    """
+    s = str(ver or "").strip().lstrip("vV")
+    s = s.split("+", 1)[0]  # strip build metadata
+    if "-" in s:
+        core_part, pre_part = s.split("-", 1)
+        is_stable = 0
+    else:
+        core_part, pre_part = s, ""
+        is_stable = 1
+    nums = re.findall(r"\d+", core_part)
+    core = tuple(int(x) for x in nums[:4]) if nums else (0,)
+    return (core, is_stable, pre_part.lower())
 
 
 def is_newer_version(latest: str, current: str) -> bool:
-    a, b = parse_semver(latest), parse_semver(current)
-    max_len = max(len(a), len(b))
-    a_pad = a + (0,) * (max_len - len(a))
-    b_pad = b + (0,) * (max_len - len(b))
-    return a_pad > b_pad
+    a_core, a_stable, a_pre = parse_semver(latest)
+    b_core, b_stable, b_pre = parse_semver(current)
+    max_len = max(len(a_core), len(b_core))
+    a_pad = a_core + (0,) * (max_len - len(a_core))
+    b_pad = b_core + (0,) * (max_len - len(b_core))
+    if a_pad != b_pad:
+        return a_pad > b_pad
+    if a_stable != b_stable:
+        return a_stable > b_stable
+    return a_pre > b_pre
 
 
 def _read_installed_commit() -> str:
@@ -142,14 +161,17 @@ def save_update_config(data: Dict[str, Any]) -> Dict[str, Any]:
     pub = {k: cur.get(k) for k in pub_keys}
     for k in pub_keys:
         if k in data:
-            pub[k] = data[k] if isinstance(data[k], bool) else str(data[k]).strip()
+            v = data[k]
+            pub[k] = v if isinstance(v, bool) else ("" if v is None else str(v).strip())
     with open(CONFIG_FILE, "w", encoding="utf-8") as fp:
         json.dump(pub, fp, ensure_ascii=False, indent=2)
 
-    if "token" in data and not str(data["token"]).startswith("****"):
-        os.makedirs(os.path.dirname(LOCAL_SECRET_FILE), exist_ok=True)
-        with open(LOCAL_SECRET_FILE, "w", encoding="utf-8") as fp:
-            json.dump({"token": str(data["token"]).strip()}, fp, ensure_ascii=False, indent=2)
+    if "token" in data:
+        tok_str = "" if data["token"] is None else str(data["token"]).strip()
+        if not tok_str.startswith("****"):
+            os.makedirs(os.path.dirname(LOCAL_SECRET_FILE), exist_ok=True)
+            with open(LOCAL_SECRET_FILE, "w", encoding="utf-8") as fp:
+                json.dump({"token": tok_str}, fp, ensure_ascii=False, indent=2)
     return load_update_config()
 
 
@@ -340,12 +362,91 @@ def check_for_updates(timeout: int = 4) -> Dict[str, Any]:
         return base
 
 
+_MAX_UPDATE_ZIP_BYTES = 250 * 1024 * 1024  # 250 MB safety cap
+
+
+def _is_allowed_update_url(url: str, cfg: Dict[str, Any]) -> Tuple[bool, bool]:
+    """
+    Validate that update download_url comes strictly from configured github_repo or manifest_url.
+    Returns (is_allowed, allow_auth_token).
+    """
+    u = (url or "").strip()
+    if not u:
+        return (False, False)
+    gh_repo = _normalize_github_repo(cfg.get("github_repo") or "")
+    manifest_url = (cfg.get("manifest_url") or "").strip()
+
+    if u.lower().startswith(("http://", "https://")):
+        import urllib.parse
+
+        parsed = urllib.parse.urlparse(u)
+        host = (parsed.hostname or "").lower()
+        path_low = (parsed.path or "").lower()
+        if gh_repo:
+            repo_low = gh_repo.lower()
+            if parsed.scheme == "https" and (
+                (host == "github.com" and path_low.startswith(f"/{repo_low}/"))
+                or (host == "api.github.com" and path_low.startswith(f"/repos/{repo_low}/"))
+                or (host == "codeload.github.com" and path_low.startswith(f"/{repo_low}/"))
+                or host == "objects.githubusercontent.com"
+            ):
+                send_tok = host in ("github.com", "api.github.com", "codeload.github.com")
+                return (True, send_tok)
+        if manifest_url and manifest_url.lower().startswith(("http://", "https://")):
+            mp = urllib.parse.urlparse(manifest_url)
+            if host == (mp.hostname or "").lower() and parsed.scheme == mp.scheme:
+                return (True, True)
+        return (False, False)
+
+    # Local / NAS path is allowed ONLY when manifest_url itself is configured (e.g. internal NAS / isolated test)
+    if manifest_url:
+        try:
+            if manifest_url.lower().startswith(("http://", "https://")):
+                return (False, False)
+            with open(manifest_url, "r", encoding="utf-8") as fp:
+                mdata = json.load(fp)
+            if str(mdata.get("download_url") or "").strip() == u:
+                return (True, False)
+        except Exception:
+            pass
+    return (False, False)
+
+
+def _safe_extract_update_zip(raw_zip: bytes, tmpdir: str) -> None:
+    """Extract update ZIP safely while blocking Zip-Slip and zip bombs."""
+    base_abs = os.path.abspath(tmpdir)
+    total_uncomp = 0
+    with zipfile.ZipFile(io.BytesIO(raw_zip)) as zf:
+        infos = zf.infolist()
+        if len(infos) > 5000:
+            raise RuntimeError("업데이트 압축 파일 항목 수가 비정상적으로 많습니다.")
+        for info in infos:
+            if info.is_dir():
+                continue
+            total_uncomp += info.file_size
+            if total_uncomp > 500 * 1024 * 1024:
+                raise RuntimeError("업데이트 압축 해제 용량이 허용 한도를 초과했습니다.")
+            norm = os.path.normpath(info.filename).lstrip("\\/")
+            if not norm or norm.startswith("..") or os.path.isabs(norm) or (os.name == "nt" and ":" in norm):
+                continue
+            dst = os.path.abspath(os.path.join(base_abs, norm))
+            try:
+                if os.path.commonpath([base_abs, dst]) != base_abs:
+                    continue
+            except ValueError:
+                continue
+            os.makedirs(os.path.dirname(dst), exist_ok=True)
+            with zf.open(info, "r") as src_f, open(dst, "wb") as out_f:
+                shutil.copyfileobj(src_f, out_f, length=256 * 1024)
+
+
 def apply_release_zip_update(download_url: Optional[str] = None, commit_sha: str = "") -> Dict[str, Any]:
     """
-    Download latest release/branch ZIP (HTTP/HTTPS or shared NAS path) and safely overwrite ONLY
-    whitelisted application code files. Preserves .qto_cache/, output/, update_config.json,
-    and any user-created custom rule packs!
+    Download latest release/branch ZIP (from configured repo/manifest ONLY) and safely overwrite ONLY
+    whitelisted application code files with backup/rollback. Preserves .qto_cache/, output/,
+    update_config.json, and any user-created custom rule packs!
     """
+    global _STARTUP_RESULT
     info = check_for_updates(timeout=10) if not download_url else {}
     url = (download_url or info.get("download_url") or "").strip()
     sha = commit_sha or info.get("commit_sha", "")
@@ -353,7 +454,10 @@ def apply_release_zip_update(download_url: Optional[str] = None, commit_sha: str
         raise RuntimeError("자동 업데이트 ZIP 다운로드 주소를 찾지 못했습니다.")
 
     cfg = load_update_config()
-    token = (cfg.get("token") or "").strip()
+    allowed, allow_tok = _is_allowed_update_url(url, cfg)
+    if not allowed:
+        raise RuntimeError("허용되지 않은 업데이트 주소입니다. 설정된 공식 저장소에서만 업데이트할 수 있습니다.")
+    token = (cfg.get("token") or "").strip() if allow_tok else ""
 
     if url.lower().startswith(("http://", "https://")):
         headers = {"User-Agent": "QTO-Reviewer-Updater/2.3"}
@@ -361,50 +465,111 @@ def apply_release_zip_update(download_url: Optional[str] = None, commit_sha: str
             headers["Authorization"] = f"Bearer {token}"
         req = urllib.request.Request(url, headers=headers)
         with urllib.request.urlopen(req, timeout=60) as resp:
-            raw_zip = resp.read()
+            chunks = []
+            read_total = 0
+            while True:
+                buf = resp.read(256 * 1024)
+                if not buf:
+                    break
+                read_total += len(buf)
+                if read_total > _MAX_UPDATE_ZIP_BYTES:
+                    raise RuntimeError("업데이트 파일 크기가 허용 한도를 초과했습니다.")
+                chunks.append(buf)
+            raw_zip = b"".join(chunks)
     else:
+        if os.path.getsize(url) > _MAX_UPDATE_ZIP_BYTES:
+            raise RuntimeError("업데이트 파일 크기가 허용 한도를 초과했습니다.")
         with open(url, "rb") as fp:
             raw_zip = fp.read()
 
     updated_files: List[str] = []
     with tempfile.TemporaryDirectory(prefix="qto_upd_") as tmpdir:
-        with zipfile.ZipFile(io.BytesIO(raw_zip)) as zf:
-            zf.extractall(tmpdir)
+        extract_dir = os.path.join(tmpdir, "extract")
+        backup_dir = os.path.join(tmpdir, "backup")
+        os.makedirs(extract_dir, exist_ok=True)
+        os.makedirs(backup_dir, exist_ok=True)
+
+        _safe_extract_update_zip(raw_zip, extract_dir)
         # Handle GitHub zipball/branch-archive single root folder
-        src_root = tmpdir
-        entries = [e for e in os.listdir(tmpdir) if not e.startswith("__MACOSX")]
-        if len(entries) == 1 and os.path.isdir(os.path.join(tmpdir, entries[0])):
-            cand = os.path.join(tmpdir, entries[0])
+        src_root = extract_dir
+        entries = [e for e in os.listdir(extract_dir) if not e.startswith("__MACOSX")]
+        if len(entries) == 1 and os.path.isdir(os.path.join(extract_dir, entries[0])):
+            cand = os.path.join(extract_dir, entries[0])
             if os.path.exists(os.path.join(cand, "qto_reviewer")):
                 src_root = cand
 
-        for fn in SAFE_UPDATE_FILES:
-            sp = os.path.join(src_root, fn)
-            if os.path.isfile(sp):
-                try:
-                    shutil.copy2(sp, os.path.join(WORKSPACE_ROOT, fn))
-                    updated_files.append(fn)
-                except PermissionError:
-                    pass
-
+        # Build deterministic copy plan: SAFE_UPDATE_DIRS first, then SAFE_UPDATE_FILES, with VERSION strictly LAST!
+        copy_plan: List[Tuple[str, str, str, bool]] = []  # (src, dst, rel_label, ignore_perm_err)
         for dname in SAFE_UPDATE_DIRS:
             sd = os.path.join(src_root, dname)
             if not os.path.isdir(sd):
                 continue
             for root, _, files in os.walk(sd):
                 rel = os.path.relpath(root, src_root)
-                dst_dir = os.path.join(WORKSPACE_ROOT, rel)
-                os.makedirs(dst_dir, exist_ok=True)
                 for fn in files:
                     sp = os.path.join(root, fn)
-                    dp = os.path.join(dst_dir, fn)
+                    dp = os.path.join(WORKSPACE_ROOT, rel, fn)
+                    copy_plan.append((sp, dp, os.path.join(rel, fn), False))
+
+        version_item: Optional[Tuple[str, str, str, bool]] = None
+        for fn in SAFE_UPDATE_FILES:
+            sp = os.path.join(src_root, fn)
+            if os.path.isfile(sp):
+                dp = os.path.join(WORKSPACE_ROOT, fn)
+                item = (sp, dp, fn, fn.lower().endswith(".exe"))
+                if fn == "VERSION":
+                    version_item = item
+                else:
+                    copy_plan.append(item)
+        if version_item is not None:
+            copy_plan.append(version_item)
+
+        backed_up: List[Tuple[str, str, bool]] = []  # (dst, backup_path, existed_before)
+        try:
+            for sp, dp, rel_lbl, ignore_perm in copy_plan:
+                os.makedirs(os.path.dirname(dp), exist_ok=True)
+                existed = os.path.isfile(dp)
+                bp = os.path.join(backup_dir, rel_lbl)
+                if existed:
+                    os.makedirs(os.path.dirname(bp), exist_ok=True)
+                    shutil.copy2(dp, bp)
+                try:
                     shutil.copy2(sp, dp)
-                    updated_files.append(os.path.join(rel, fn))
+                    backed_up.append((dp, bp, existed))
+                    updated_files.append(rel_lbl)
+                except PermissionError:
+                    if ignore_perm:
+                        continue
+                    raise
+        except Exception:
+            # Roll back modified files on partial failure
+            for dp, bp, existed in reversed(backed_up):
+                try:
+                    if existed and os.path.isfile(bp):
+                        shutil.copy2(bp, dp)
+                    elif not existed and os.path.isfile(dp):
+                        os.remove(dp)
+                except Exception:
+                    pass
+            raise
 
     if sha:
         _write_installed_commit(sha)
+    else:
+        # Clear stale branch commit SHA after tag-based release update so next launch doesn't loop!
+        try:
+            if os.path.exists(INSTALLED_COMMIT_FILE):
+                os.remove(INSTALLED_COMMIT_FILE)
+        except OSError:
+            pass
 
     new_ver = get_current_version()
+    if isinstance(_STARTUP_RESULT, dict):
+        _STARTUP_RESULT["update_available"] = False
+        _STARTUP_RESULT["updated"] = True
+        _STARTUP_RESULT["current_version"] = new_ver
+        _STARTUP_RESULT["latest_version"] = new_ver
+
     return {
         "ok": True,
         "new_version": new_ver,
@@ -439,6 +604,7 @@ def run_startup_auto_update_once(timeout: int = 4, force: bool = False) -> Dict[
             "message": "",
             "error": "",
         }
+        _STARTUP_EVENT.set()
         return dict(_STARTUP_RESULT)
 
     info = check_for_updates(timeout=timeout)

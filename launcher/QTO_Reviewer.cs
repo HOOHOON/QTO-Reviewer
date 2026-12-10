@@ -91,6 +91,49 @@ namespace QtoReviewerLauncher
             LaunchApp(pythonExe, baseDir, runScript, args);
         }
 
+        private static string QuoteWinArg(string a)
+        {
+            if (string.IsNullOrEmpty(a)) return "\"\"";
+            // Properly escape quotes and trailing backslashes for Windows CommandLineToArgvW
+            var sb = new System.Text.StringBuilder("\"");
+            int bs = 0;
+            foreach (char ch in a)
+            {
+                if (ch == '\\')
+                {
+                    bs++;
+                }
+                else if (ch == '"')
+                {
+                    sb.Append('\\', bs * 2 + 1);
+                    sb.Append('"');
+                    bs = 0;
+                }
+                else
+                {
+                    if (bs > 0) sb.Append('\\', bs);
+                    bs = 0;
+                    sb.Append(ch);
+                }
+            }
+            if (bs > 0) sb.Append('\\', bs * 2);
+            sb.Append('"');
+            return sb.ToString();
+        }
+
+        private static int ParsePyVersionKey(string s)
+        {
+            if (string.IsNullOrEmpty(s)) return 0;
+            // Extract numeric major/minor from strings like 'Python312', 'pythoncore-3.14-64', '3.12'
+            var m = System.Text.RegularExpressions.Regex.Match(s, @"3\.(\d{1,2})");
+            if (m.Success)
+                return 300 + int.Parse(m.Groups[1].Value);
+            var m2 = System.Text.RegularExpressions.Regex.Match(s, @"Python3(\d{1,2})", System.Text.RegularExpressions.RegexOptions.IgnoreCase);
+            if (m2.Success)
+                return 300 + int.Parse(m2.Groups[1].Value);
+            return 0;
+        }
+
         private static void LaunchApp(string pythonExe, string baseDir, string runScript, string[] args)
         {
             string pyDir = Path.GetDirectoryName(pythonExe) ?? "";
@@ -103,7 +146,7 @@ namespace QtoReviewerLauncher
                 var escaped = new List<string>();
                 foreach (string a in args)
                 {
-                    escaped.Add("\"" + a.Replace("\"", "\\\"") + "\"");
+                    escaped.Add(QuoteWinArg(a));
                 }
                 extraArgs = " " + string.Join(" ", escaped.ToArray());
             }
@@ -111,7 +154,7 @@ namespace QtoReviewerLauncher
             var psi = new ProcessStartInfo
             {
                 FileName = runner,
-                Arguments = "\"" + runScript + "\"" + extraArgs,
+                Arguments = QuoteWinArg(runScript) + extraArgs,
                 WorkingDirectory = baseDir,
                 UseShellExecute = false,
                 CreateNoWindow = true,
@@ -188,8 +231,11 @@ namespace QtoReviewerLauncher
             {
                 if (!Directory.Exists(parentDir)) return;
                 string[] dirs = Directory.GetDirectories(parentDir, pattern);
-                Array.Sort(dirs, StringComparer.OrdinalIgnoreCase);
-                Array.Reverse(dirs); // Prefer newer Python versions first
+                Array.Sort(dirs, (a, b) =>
+                {
+                    int cmp = ParsePyVersionKey(Path.GetFileName(b)).CompareTo(ParsePyVersionKey(Path.GetFileName(a)));
+                    return cmp != 0 ? cmp : StringComparer.OrdinalIgnoreCase.Compare(b, a);
+                });
                 foreach (string d in dirs)
                 {
                     addCand(Path.Combine(d, "python.exe"));
@@ -206,8 +252,11 @@ namespace QtoReviewerLauncher
                 {
                     if (core == null) return;
                     string[] vers = core.GetSubKeyNames();
-                    Array.Sort(vers, StringComparer.OrdinalIgnoreCase);
-                    Array.Reverse(vers);
+                    Array.Sort(vers, (a, b) =>
+                    {
+                        int cmp = ParsePyVersionKey(b).CompareTo(ParsePyVersionKey(a));
+                        return cmp != 0 ? cmp : StringComparer.OrdinalIgnoreCase.Compare(b, a);
+                    });
                     foreach (string v in vers)
                     {
                         using (RegistryKey ip = core.OpenSubKey(v + @"\InstallPath"))
@@ -240,8 +289,15 @@ namespace QtoReviewerLauncher
                 using (var p = Process.Start(psi))
                 {
                     if (p == null) return false;
-                    string outStr = p.StandardOutput.ReadToEnd() + p.StandardError.ReadToEnd();
+                    var outBuf = new System.Text.StringBuilder();
+                    p.OutputDataReceived += (s, e) => { if (e.Data != null) lock (outBuf) outBuf.AppendLine(e.Data); };
+                    p.ErrorDataReceived += (s, e) => { if (e.Data != null) lock (outBuf) outBuf.AppendLine(e.Data); };
+                    p.BeginOutputReadLine();
+                    p.BeginErrorReadLine();
                     if (!p.WaitForExit(5000)) { try { p.Kill(); } catch { } return false; }
+                    p.WaitForExit();
+                    string outStr;
+                    lock (outBuf) outStr = outBuf.ToString();
                     return p.ExitCode == 0 && outStr.IndexOf("Python 3.", StringComparison.OrdinalIgnoreCase) >= 0;
                 }
             }

@@ -77,8 +77,10 @@ jobs:
           }
           Get-ChildItem -Path $rtDir -Recurse -Directory -Filter "__pycache__" | Remove-Item -Recurse -Force
 
-          # Smoke-test bundled portable runtime before packaging!
+          # Smoke-test bundled portable runtime & run unit tests before packaging!
           & (Join-Path $rtDir "python.exe") -c "import openpyxl, lxml, ezdxf, fitz, webview, win32com.client, qto_reviewer.web_app; print('PORTABLE_RUNTIME_OK')"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          & (Join-Path $rtDir "python.exe") tests\test_unit_rules.py
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
           # Package single user-facing ZIP (QTO_Reviewer_vX.Y.Z.zip) with root folder 'QTO_Reviewer/'

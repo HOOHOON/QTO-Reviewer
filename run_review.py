@@ -3,7 +3,7 @@ r"""
 
 사용법:
   1) 진짜 윈도우 독립 앱 창으로 실행 (기본 — 커맨드 창·크롬 탭 없음):
-     pythonw run_review.py   (또는 실행하기.bat 더블클릭)
+     QTO_Reviewer.exe 더블클릭 (또는 pythonw run_review.py)
 
   2) 사내 팀 실시간 협업 서버모드 실행 (팀원에게 http://<내IP>:8765/?run=번호 링크 공유):
      python run_review.py --host 0.0.0.0 --port 8765 --browser
@@ -14,6 +14,7 @@ r"""
 import argparse
 import importlib.util
 import os
+import re
 import subprocess
 import sys
 import traceback
@@ -29,6 +30,13 @@ def _is_windowless() -> bool:
 def _setup_windowless_logging() -> None:
     """When launched via pythonw.exe (no console window), redirect stdout/stderr to .qto_cache/app.log."""
     if not _is_windowless():
+        # Ensure Korean Windows cp949 console never crashes with UnicodeEncodeError on emoji/symbols
+        for stream in (sys.stdout, sys.stderr):
+            try:
+                if stream is not None and hasattr(stream, "reconfigure"):
+                    stream.reconfigure(encoding="utf-8", errors="replace")
+            except Exception:
+                pass
         return
     try:
         os.makedirs(os.path.dirname(LOG_PATH), exist_ok=True)
@@ -117,15 +125,16 @@ def main():
                 progress_cb=lambda m: print(m, flush=True),
             )
             out_dir = os.path.join(BASE_DIR, "output")
-            out_xlsx = os.path.join(out_dir, f"수정지시서_{rep.project_name}.xlsx")
+            safe_proj = re.sub(r'[<>:"/\\|?*\x00-\x1f]+', "_", rep.project_name or "project").strip(" .") or "project"
+            out_xlsx = os.path.join(out_dir, f"수정지시서_{safe_proj}.xlsx")
             export_revision_order_excel(rep, out_xlsx)
             print(f"\n[수정지시서 저장] {out_xlsx}")
             if args.html:
-                out_html = os.path.join(out_dir, f"공유리포트_{rep.project_name}.html")
+                out_html = os.path.join(out_dir, f"공유리포트_{safe_proj}.html")
                 export_standalone_html_report(rep, out_html)
                 print(f"[공유리포트 저장] {out_html}")
             if args.annotate:
-                ann_dir = os.path.join(out_dir, f"검토표시본_{rep.project_name}")
+                ann_dir = os.path.join(out_dir, f"검토표시본_{safe_proj}")
                 files = export_annotated_excels_com(rep, ann_dir, only_accepted=True)
                 print(f"[검토표시본 생성 ({len(files)}개)] {ann_dir}")
         else:

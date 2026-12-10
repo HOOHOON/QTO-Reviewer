@@ -58,8 +58,11 @@ CATEGORY_DOMAIN_MAP = {
     "연계공종누락확인": "반올림·참고",
 }
 
+import threading
+
+_IGNORE_LOCK = threading.Lock()
 _VERSION_TOKEN_RE = re.compile(
-    r"(?:[\s_\-\.\(\[]*(?:v\d+(?:\.\d+)?|rev\.?\s*\d+|r\d+|수정\d*|최종\d*|검토\d*|보완\d*|final|fix\d*|20\d{6}|\d{6})[\)\]]*)+$",
+    r"(?:[\s_\-\.\(\[]+(?:v\d+(?:\.\d+)?|rev\.?\s*\d+|r\d+|수정\d*|최종\d*|검토\d*|보완\d*|final|fix\d*|20\d{6}|\d{6})[\)\]]*)+$",
     re.IGNORECASE,
 )
 _BRACKET_VER_RE = re.compile(
@@ -67,6 +70,7 @@ _BRACKET_VER_RE = re.compile(
     re.IGNORECASE,
 )
 _SPEC_RE = re.compile(r"\b(?:[HD]\d{2}|SHD\d{2}|SD\d{3}|25-\d{2}-\d{2,3}|H-\d+x\d+(?:x\d+x\d+)?|LS-\d+x\d+x\d+|#[A-Z0-9/!]+)\b", re.IGNORECASE)
+_KNOWN_FILE_EXTS = {".xlsx", ".xls", ".xlsm", ".dwg", ".dxf", ".zip", ".json", ".pdf", ".csv"}
 
 
 def get_issue_domain(category: str, severity: str = "") -> str:
@@ -87,10 +91,15 @@ def is_core_issue(issue: Any) -> bool:
     return cat not in DETAIL_ONLY_CATEGORIES
 
 
-def normalize_filename_for_match(name: str) -> str:
+def normalize_filename_for_match(name: str, strip_ext: bool = True) -> str:
     """Normalize a file name so v1/v2/_수정/date-tagged revisions match the same source file."""
     base = os.path.basename(str(name or "").strip())
-    stem, _ = os.path.splitext(base)
+    if strip_ext:
+        stem, ext = os.path.splitext(base)
+        if ext.lower() not in _KNOWN_FILE_EXTS and len(ext) > 6:
+            stem = base
+    else:
+        stem = base
     s = _BRACKET_VER_RE.sub("", stem)
     # Strip trailing version/date/revision suffixes iteratively
     for _ in range(3):
@@ -103,7 +112,13 @@ def normalize_filename_for_match(name: str) -> str:
 
 
 def normalize_project_key(project_name: str) -> str:
-    return normalize_filename_for_match(project_name or "")
+    """Normalize project/folder names WITHOUT stripping dots like '01.교량공'."""
+    raw = str(project_name or "").strip()
+    if not raw:
+        return ""
+    stem, ext = os.path.splitext(raw)
+    base = stem if ext.lower() in _KNOWN_FILE_EXTS else raw
+    return normalize_filename_for_match(base, strip_ext=False)
 
 
 def normalize_text_key(text: str) -> str:
@@ -179,7 +194,7 @@ def summarize_issue_groups(issues: List[AuditIssue]) -> List[Dict[str, Any]]:
             g["locations"].append(loc_txt)
         st = it.status or "검토중"
         g["status_counts"][st] = g["status_counts"].get(st, 0) + 1
-        if isinstance(it.diff_value, (int, float)):
+        if isinstance(it.diff_value, (int, float)) and not isinstance(it.diff_value, bool):
             g["diff_sum"] += float(it.diff_value)
             g["has_num_diff"] = True
             if it.unit:
@@ -188,7 +203,15 @@ def summarize_issue_groups(issues: List[AuditIssue]) -> List[Dict[str, Any]]:
     out = []
     for g in groups.values():
         g["units"] = sorted(g["units"])
-        g["diff_sum"] = round(g["diff_sum"], 3) if g["has_num_diff"] else ""
+        norm_units = {
+            u.strip().lower().replace("㎥", "m3").replace("m³", "m3").replace("㎡", "m2").replace("m²", "m2").replace("tonf", "ton").replace("톤", "ton")
+            for u in g["units"] if u.strip()
+        }
+        # Never sum incompatible physical units (e.g. m3 + ton + EA) into a single scalar
+        if g["has_num_diff"] and len(norm_units) <= 1:
+            g["diff_sum"] = round(g["diff_sum"], 3)
+        else:
+            g["diff_sum"] = ""
         out.append(g)
     out.sort(key=lambda x: (sev_rank.get(x["severity"], 9), -x["count"], x["label"]))
     return out
@@ -339,15 +362,18 @@ def compare_reports(
             it.meta.pop("prev_value", None)
             counts["신규"] += 1
 
-    # Unmatched baseline issues -> Resolved!
+    # Unmatched baseline issues -> Resolved (skip previously dismissed '제외' items!)
     resolved_issues: List[Dict[str, Any]] = []
     base_requested_total = 0
     base_requested_resolved = 0
     for bi, b in enumerate(base_issues):
-        is_req = str(b.get("status") or "") == "수정요청"
+        b_status = str(b.get("status") or "검토중")
+        is_req = b_status == "수정요청"
         if is_req:
             base_requested_total += 1
         if not base_used.get(bi):
+            if b_status == "제외":
+                continue
             counts["해결됨"] += 1
             if is_req:
                 base_requested_resolved += 1
@@ -363,24 +389,33 @@ def compare_reports(
                 "current_value": b.get("current_value", ""),
                 "expected_value": b.get("expected_value", ""),
                 "unit": b.get("unit", ""),
-                "prev_status": b.get("status", "검토중"),
+                "prev_status": b_status,
                 "assignee": b.get("assignee", ""),
                 "comment": b.get("comment", ""),
             })
 
-    # Quantity totals comparison
+    # Quantity totals comparison (supports current QuantityAnalyzer keys + legacy 'earthwork_m3')
     qty_deltas: List[Dict[str, Any]] = []
     b_tots = (baseline_dict.get("quantity_analysis") or {}).get("totals") or {}
     c_tots = (current.quantity_analysis or {}).get("totals") or {}
     qty_specs = [
-        ("concrete_m3", "콘크리트", "㎥"),
-        ("rebar_ton", "철근", "ton"),
-        ("formwork_m2", "거푸집", "㎡"),
-        ("earthwork_m3", "토공", "㎥"),
+        ("concrete_m3", None, "콘크리트", "㎥"),
+        ("rebar_ton", None, "철근", "ton"),
+        ("formwork_m2", None, "거푸집", "㎡"),
+        ("excavation_m3", "earthwork_m3", "토공(터파기)", "㎥"),
+        ("backfill_m3", None, "되메우기", "㎥"),
+        ("spoil_m3", None, "잔토처리", "㎥"),
+        ("steel_ton", None, "강재", "ton"),
     ]
-    for key, label, unit in qty_specs:
-        bv = float(b_tots.get(key) or 0.0)
-        cv = float(c_tots.get(key) or 0.0)
+    for key, legacy_key, label, unit in qty_specs:
+        bv_raw = b_tots.get(key)
+        if bv_raw is None and legacy_key:
+            bv_raw = b_tots.get(legacy_key)
+        cv_raw = c_tots.get(key)
+        if cv_raw is None and legacy_key:
+            cv_raw = c_tots.get(legacy_key)
+        bv = float(bv_raw or 0.0)
+        cv = float(cv_raw or 0.0)
         if bv > 0 or cv > 0:
             delta = round(cv - bv, 2)
             pct = round((delta / bv) * 100.0, 1) if bv > 0 else None
@@ -395,7 +430,7 @@ def compare_reports(
             })
 
     base_active_total = sum(1 for b in base_issues if str(b.get("status") or "검토중") != "제외")
-    resolved_rate = round((counts["해결됨"] / max(1, len(base_issues))) * 100.0, 1) if base_issues else 0.0
+    resolved_rate = round((counts["해결됨"] / max(1, base_active_total)) * 100.0, 1) if base_active_total > 0 else 0.0
     req_resolved_rate = (
         round((base_requested_resolved / base_requested_total) * 100.0, 1)
         if base_requested_total > 0 else None
@@ -446,23 +481,31 @@ def load_ignore_patterns(cache_root: str) -> List[Dict[str, Any]]:
     path = _ignore_store_path(cache_root)
     if not os.path.exists(path):
         return []
-    try:
-        with open(path, "r", encoding="utf-8") as fp:
-            data = json.load(fp)
-            if isinstance(data, list):
-                return data
-            if isinstance(data, dict) and isinstance(data.get("patterns"), list):
-                return data["patterns"]
-    except Exception:
-        pass
+    with _IGNORE_LOCK:
+        try:
+            with open(path, "r", encoding="utf-8") as fp:
+                data = json.load(fp)
+                if isinstance(data, list):
+                    return data
+                if isinstance(data, dict) and isinstance(data.get("patterns"), list):
+                    return data["patterns"]
+        except Exception:
+            pass
     return []
 
 
-def save_ignore_patterns(cache_root: str, patterns: List[Dict[str, Any]]) -> None:
+def _write_ignore_patterns_locked(cache_root: str, patterns: List[Dict[str, Any]]) -> None:
     os.makedirs(cache_root, exist_ok=True)
     path = _ignore_store_path(cache_root)
-    with open(path, "w", encoding="utf-8") as fp:
+    tmp_path = f"{path}.tmp_{os.getpid()}_{threading.get_ident()}"
+    with open(tmp_path, "w", encoding="utf-8") as fp:
         json.dump({"patterns": patterns}, fp, ensure_ascii=False, indent=2)
+    os.replace(tmp_path, path)
+
+
+def save_ignore_patterns(cache_root: str, patterns: List[Dict[str, Any]]) -> None:
+    with _IGNORE_LOCK:
+        _write_ignore_patterns_locked(cache_root, patterns)
 
 
 def add_ignore_pattern(
@@ -474,9 +517,10 @@ def add_ignore_pattern(
     created_by: str = "",
 ) -> Dict[str, Any]:
     """Save an ignore (false-positive) pattern derived from an issue so future reviews auto-dismiss it."""
-    patterns = load_ignore_patterns(cache_root)
-    proj_key = "" if scope == "global" else normalize_project_key(project_name)
     cat = str(issue_dict.get("category") or "").strip()
+    if not cat:
+        raise ValueError("예외 패턴을 등록할 오류 유형(category)이 비어 있습니다.")
+    proj_key = "" if scope == "global" else normalize_project_key(project_name)
     norm_file = normalize_filename_for_match(issue_dict.get("file_name", ""))
     norm_sheet = normalize_text_key(issue_dict.get("sheet_or_drawing", ""))
     norm_item = normalize_text_key(issue_dict.get("item_name", ""))
@@ -488,55 +532,89 @@ def add_ignore_pattern(
         norm_sheet = ""
         disp_file = ""
         disp_sheet = ""
+    if not (norm_item or norm_file or norm_sheet):
+        raise ValueError("예외 패턴 식별 조건(항목명·파일·시트)이 부족해 등록할 수 없습니다.")
 
-    # Deduplicate existing identical rule
-    for p in patterns:
-        if (
-            p.get("project_key", "") == proj_key
-            and p.get("category", "") == cat
-            and p.get("norm_file", "") == norm_file
-            and p.get("norm_sheet", "") == norm_sheet
-            and p.get("norm_item", "") == norm_item
-        ):
-            if reason:
-                p["reason"] = reason
-            save_ignore_patterns(cache_root, patterns)
-            return p
+    with _IGNORE_LOCK:
+        path = _ignore_store_path(cache_root)
+        patterns: List[Dict[str, Any]] = []
+        if os.path.exists(path):
+            try:
+                with open(path, "r", encoding="utf-8") as fp:
+                    data = json.load(fp)
+                    if isinstance(data, list):
+                        patterns = data
+                    elif isinstance(data, dict) and isinstance(data.get("patterns"), list):
+                        patterns = data["patterns"]
+            except Exception:
+                patterns = []
 
-    rule = {
-        "id": f"IGN-{uuid.uuid4().hex[:8].upper()}",
-        "scope": "global" if scope == "global" else "project",
-        "project_name": "" if scope == "global" else (project_name or ""),
-        "project_key": proj_key,
-        "category": cat,
-        "file_name": disp_file,
-        "norm_file": norm_file,
-        "sheet_or_drawing": disp_sheet,
-        "norm_sheet": norm_sheet,
-        "item_name": str(issue_dict.get("item_name") or ""),
-        "norm_item": norm_item,
-        "reason": reason.strip() or "사용자 반복 예외 등록",
-        "created_by": created_by.strip(),
-        "created_at": time.strftime("%Y-%m-%d %H:%M"),
-    }
-    patterns.insert(0, rule)
-    save_ignore_patterns(cache_root, patterns)
-    return rule
+        # Deduplicate existing identical rule
+        for p in patterns:
+            if (
+                p.get("project_key", "") == proj_key
+                and p.get("category", "") == cat
+                and p.get("norm_file", "") == norm_file
+                and p.get("norm_sheet", "") == norm_sheet
+                and p.get("norm_item", "") == norm_item
+            ):
+                if reason:
+                    p["reason"] = reason
+                _write_ignore_patterns_locked(cache_root, patterns)
+                return p
+
+        rule = {
+            "id": f"IGN-{uuid.uuid4().hex[:8].upper()}",
+            "scope": "global" if scope == "global" else "project",
+            "project_name": "" if scope == "global" else (project_name or ""),
+            "project_key": proj_key,
+            "category": cat,
+            "file_name": disp_file,
+            "norm_file": norm_file,
+            "sheet_or_drawing": disp_sheet,
+            "norm_sheet": norm_sheet,
+            "item_name": str(issue_dict.get("item_name") or ""),
+            "norm_item": norm_item,
+            "reason": reason.strip() or "사용자 반복 예외 등록",
+            "created_by": created_by.strip(),
+            "created_at": time.strftime("%Y-%m-%d %H:%M"),
+        }
+        patterns.insert(0, rule)
+        _write_ignore_patterns_locked(cache_root, patterns)
+        return rule
 
 
 def delete_ignore_pattern(cache_root: str, pattern_id: str) -> bool:
-    patterns = load_ignore_patterns(cache_root)
-    new_list = [p for p in patterns if p.get("id") != pattern_id]
-    if len(new_list) == len(patterns):
-        return False
-    save_ignore_patterns(cache_root, new_list)
-    return True
+    with _IGNORE_LOCK:
+        path = _ignore_store_path(cache_root)
+        patterns: List[Dict[str, Any]] = []
+        if os.path.exists(path):
+            try:
+                with open(path, "r", encoding="utf-8") as fp:
+                    data = json.load(fp)
+                    if isinstance(data, list):
+                        patterns = data
+                    elif isinstance(data, dict) and isinstance(data.get("patterns"), list):
+                        patterns = data["patterns"]
+            except Exception:
+                return False
+        new_list = [p for p in patterns if p.get("id") != pattern_id]
+        if len(new_list) == len(patterns):
+            return False
+        _write_ignore_patterns_locked(cache_root, new_list)
+        return True
 
 
 def match_ignore_pattern(issue: Any, pat: Dict[str, Any], project_name: str = "") -> bool:
-    """Return True if an issue matches a saved ignore pattern."""
+    """Return True if an issue matches a saved ignore pattern (rejects empty wildcard patterns)."""
+    if not isinstance(pat, dict) or not pat.get("category"):
+        return False
+    if not (pat.get("norm_item") or pat.get("norm_file") or pat.get("norm_sheet")):
+        return False
+    if pat.get("scope") == "project" and not pat.get("project_key"):
+        return False
     d = issue.to_dict() if isinstance(issue, AuditIssue) else dict(issue)
-    if pat.get("category") and str(d.get("category") or "").strip() != pat["category"]:
+    if str(d.get("category") or "").strip() != pat["category"]:
         return False
     if pat.get("project_key"):
         if normalize_project_key(project_name) != pat["project_key"]:

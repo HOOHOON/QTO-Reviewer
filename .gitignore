@@ -23,6 +23,7 @@ __pycache__/
 venv/
 dist/
 build/
+_dist_stage/
 *.spec
 QTO_Reviewer.exe
 runtime/
@@ -34,13 +35,14 @@ runtime/
 
 # 로컬 사용자 설정 (API 키·토큰 유출 방지)
 ai_settings.json
+update_secret.json
 update_token.txt
 
 # 내부 전용 작업 스크립트·체크포인트 (공개 저장소 제외)
 AGENTS.md
 split_log.txt
 split_pdf.py
-docs/CHECKPOINT_현재상태_및_고도화로드맵.md
+docs/CHECKPOINT_*.md
 tests/audit_all_5_*.py
 tests/export_5project_master.py
 tests/run_blind_tests.py

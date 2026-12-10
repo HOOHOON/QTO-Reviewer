@@ -127,13 +127,29 @@ def load_ai_settings(path: str = DEFAULT_SETTINGS_PATH) -> Dict[str, Any]:
 
 def save_ai_settings(settings: Dict[str, Any], path: str = DEFAULT_SETTINGS_PATH) -> Dict[str, Any]:
     os.makedirs(os.path.dirname(os.path.abspath(path)), exist_ok=True)
-    merged = load_ai_settings(path)
+    # Load ONLY persisted file settings (NEVER persist server os.environ secrets to plaintext disk!)
+    merged: Dict[str, Any] = {
+        "provider": "disabled",
+        "api_key": "",
+        "model": "",
+        "base_url": "",
+    }
+    if os.path.exists(path):
+        try:
+            with open(path, "r", encoding="utf-8") as fp:
+                data = json.load(fp)
+            if isinstance(data, dict):
+                merged.update(data)
+        except Exception:
+            pass
     for k in ("provider", "api_key", "model", "base_url"):
         if k in settings:
+            val_raw = settings[k]
+            val_str = "" if val_raw is None else str(val_raw).strip()
             # Never erase existing API key if UI sends masked placeholder
-            if k == "api_key" and str(settings[k]).startswith("****"):
+            if k == "api_key" and val_str.startswith("****"):
                 continue
-            merged[k] = str(settings[k]).strip()
+            merged[k] = val_str
     prov = (merged.get("provider") or "disabled").lower()
     if prov != "disabled":
         # Preserve blank model = "자동 최신 모델 선택"; only guard stale cross-provider model names
@@ -142,7 +158,7 @@ def save_ai_settings(settings: Dict[str, Any], path: str = DEFAULT_SETTINGS_PATH
             merged["model"] = resolve_model(prov, cur_m)
     with open(path, "w", encoding="utf-8") as fp:
         json.dump(merged, fp, ensure_ascii=False, indent=2)
-    return merged
+    return load_ai_settings(path)
 
 
 def mask_ai_settings(settings: Dict[str, Any]) -> Dict[str, Any]:
@@ -201,9 +217,9 @@ class AIClient:
                     return []
                 url = (
                     f"{base_url or 'https://generativelanguage.googleapis.com'}"
-                    f"/v1beta/models?key={api_key}&pageSize=100"
+                    f"/v1beta/models?pageSize=100"
                 )
-                req = urllib.request.Request(url, method="GET")
+                req = urllib.request.Request(url, headers={"x-goog-api-key": api_key}, method="GET")
                 with urllib.request.urlopen(req, timeout=timeout) as resp:
                     data = json.loads(resp.read().decode("utf-8"))
                 skip_kw = (
@@ -285,7 +301,7 @@ class AIClient:
                 raise RuntimeError("Google Gemini API Key가 비어 있습니다. 설정에서 API Key를 입력해 주세요.")
             url = (
                 f"{base_url or 'https://generativelanguage.googleapis.com'}"
-                f"/v1beta/models/{model}:generateContent?key={api_key}"
+                f"/v1beta/models/{model}:generateContent"
             )
             payload = {
                 "system_instruction": {"parts": [{"text": system_prompt}]},
@@ -297,7 +313,7 @@ class AIClient:
             req = urllib.request.Request(
                 url,
                 data=json.dumps(payload).encode("utf-8"),
-                headers={"Content-Type": "application/json"},
+                headers={"Content-Type": "application/json", "x-goog-api-key": api_key},
                 method="POST",
             )
             with urllib.request.urlopen(req, timeout=timeout) as resp:
@@ -305,21 +321,29 @@ class AIClient:
             cands = data.get("candidates") or []
             if not cands:
                 raise RuntimeError("Gemini 응답이 비어 있습니다.")
-            parts = cands[0].get("content", {}).get("parts", []) or []
-            return "".join(p.get("text", "") for p in parts if not p.get("thought")).strip()
+            content_obj = cands[0].get("content") or {}
+            parts = content_obj.get("parts") or []
+            out_txt = "".join(p.get("text", "") for p in parts if isinstance(p, dict) and not p.get("thought")).strip()
+            if not out_txt:
+                fin = cands[0].get("finishReason") or "EMPTY"
+                raise RuntimeError(f"Gemini 응답 텍스트가 비어 있습니다 (사유: {fin}).")
+            return out_txt
 
         if prov == "openai":
             if not api_key and not base_url:
                 raise RuntimeError("OpenAI API Key가 비어 있습니다. 설정에서 API Key를 입력해 주세요.")
             url = f"{base_url or 'https://api.openai.com/v1'}/chat/completions"
+            low_m = (model or "").lower()
+            is_reasoning = low_m.startswith(("o1", "o3", "o4", "gpt-5"))
             payload = {
                 "model": model,
-                "temperature": 0.2,
                 "messages": [
-                    {"role": "system", "content": system_prompt},
+                    {"role": "developer" if is_reasoning else "system", "content": system_prompt},
                     {"role": "user", "content": user_prompt},
                 ],
             }
+            if not is_reasoning:
+                payload["temperature"] = 0.2
             headers = {"Content-Type": "application/json"}
             if api_key:
                 headers["Authorization"] = f"Bearer {api_key}"
@@ -328,7 +352,15 @@ class AIClient:
             )
             with urllib.request.urlopen(req, timeout=timeout) as resp:
                 data = json.loads(resp.read().decode("utf-8"))
-            return data["choices"][0]["message"]["content"].strip()
+            choices = data.get("choices") or []
+            if not choices or not isinstance(choices[0], dict):
+                raise RuntimeError("OpenAI 응답이 비어 있습니다.")
+            msg_obj = choices[0].get("message") or {}
+            content_str = msg_obj.get("content")
+            if not isinstance(content_str, str) or not content_str.strip():
+                refusal = msg_obj.get("refusal") or ""
+                raise RuntimeError(f"OpenAI 응답 텍스트가 비어 있습니다.{(' (' + str(refusal)[:80] + ')') if refusal else ''}")
+            return content_str.strip()
 
         if prov == "ollama":
             url = f"{base_url or 'http://127.0.0.1:11434'}/api/generate"
@@ -384,6 +416,7 @@ class AIClient:
                     models_to_try.append(item["id"])
 
         primary_http_err: Optional[urllib.error.HTTPError] = None
+        primary_timed_out = False
         last_http_err: Optional[urllib.error.HTTPError] = None
         idx = 0
 
@@ -419,10 +452,28 @@ class AIClient:
                         break
                     raise RuntimeError(f"AI 서버 응답 오류 (HTTP {he.code})") from he
                 except urllib.error.URLError as ue:
+                    # urllib wraps TCP/SSL connect timeouts inside URLError(reason=TimeoutError)
+                    if isinstance(getattr(ue, "reason", None), TimeoutError) or "timed out" in str(ue.reason).lower():
+                        if idx == 0:
+                            primary_timed_out = True
+                        if attempt + 1 < max_tries:
+                            time.sleep(1.0)
+                            continue
+                        if allow_fallback and not tried_live_discovery:
+                            tried_live_discovery = True
+                            live_list = self.list_available_models(timeout=10, force_refresh=True)
+                            for item in live_list:
+                                if item["id"] not in models_to_try and len(models_to_try) < 4:
+                                    models_to_try.append(item["id"])
+                        if allow_fallback and idx + 1 < len(models_to_try):
+                            break
+                        raise RuntimeError("AI 서버 응답 시간이 초과되었습니다. 잠시 후 다시 시도해 주세요.") from ue
                     if prov == "ollama":
                         raise RuntimeError("로컬 Ollama 서버에 연결할 수 없습니다. Ollama가 실행 중인지 확인해 주세요.") from ue
                     raise RuntimeError("네트워크 연결을 확인해 주세요 (사내 방화벽 또는 오프라인 상태일 수 있습니다).") from ue
                 except TimeoutError as te:
+                    if idx == 0:
+                        primary_timed_out = True
                     if attempt + 1 < max_tries:
                         time.sleep(1.0)
                         continue
@@ -437,7 +488,9 @@ class AIClient:
                     raise RuntimeError("AI 서버 응답 시간이 초과되었습니다. 잠시 후 다시 시도해 주세요.") from te
             idx += 1
 
-        # Always report the error for the model the user actually requested (primary_model), NEVER a hidden fallback name!
+        # Always report the error accurately for primary_model without misattributing a fallback's 404
+        if primary_timed_out and primary_http_err is None:
+            raise RuntimeError(f"선택한 모델({primary_model})의 응답 시간이 초과되었습니다. 잠시 후 다시 시도해 주세요.")
         err_to_report = primary_http_err or last_http_err
         if err_to_report is not None:
             code = err_to_report.code
@@ -516,11 +569,16 @@ class AIClient:
             parts = s.split("```")
             for p in parts:
                 p_strip = p.strip()
-                if p_strip.startswith("json"):
+                if p_strip.lower().startswith("json"):
                     p_strip = p_strip[4:].strip()
                 if p_strip.startswith("{"):
                     s = p_strip
                     break
+        if not s.startswith("{"):
+            i0 = s.find("{")
+            i1 = s.rfind("}")
+            if i0 != -1 and i1 > i0:
+                s = s[i0 : i1 + 1]
         return json.loads(s)
 
     def deep_engineering_review(
@@ -596,8 +654,26 @@ class AIClient:
             "자동검출_물량이상치": quantity_analysis.get("anomalies", [])[:15],
             "세부오류통계": issue_summary,
         }
+        # Priority-aware payload compaction: NEVER slice raw JSON mid-token or drop CAD notes / anomalies / issue stats!
+        payload_json = json.dumps(payload, ensure_ascii=False, separators=(",", ":"))
+        for bom_cap in (12, 6, 3, 0):
+            if len(payload_json) <= 14000:
+                break
+            for entry in payload["공종별물량_및_세부품목"]:
+                if bom_cap == 0:
+                    entry.pop("세부품목리스트", None)
+                elif "세부품목리스트" in entry:
+                    entry["세부품목리스트"] = entry["세부품목리스트"][:bom_cap]
+            payload_json = json.dumps(payload, ensure_ascii=False, separators=(",", ":"))
+        if len(payload_json) > 14000 and isinstance(payload.get("CAD도면주기_설계기준"), dict):
+            cn = dict(payload["CAD도면주기_설계기준"])
+            if isinstance(cn.get("sample_notes"), list):
+                cn["sample_notes"] = cn["sample_notes"][:8]
+            payload["CAD도면주기_설계기준"] = cn
+            payload_json = json.dumps(payload, ensure_ascii=False, separators=(",", ":"))
+
         usr_p = (
             "다음 수량산출서 공종별 세부 품목(BOM)과 CAD 도면 주기, 오류 통계를 바탕으로 시니어 감리 심층 진단을 작성하세요:\n"
-            + json.dumps(payload, ensure_ascii=False, separators=(",", ":"))[:14000]
+            + payload_json
         )
         return self.generate_text(sys_p, usr_p, timeout=75)

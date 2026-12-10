@@ -1,3 +1,4 @@
+import html
 import io
 import json
 import os
@@ -16,10 +17,11 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Any, Dict, List, Optional, Tuple
 
 from .ai_client import AIClient, load_ai_settings, mask_ai_settings, resolve_model, save_ai_settings
+from .boq_auditor import classify_boq_and_qto_files
 from .cad_engine import find_oda_converter
 from .cad_geometry import extract_dxf_geometry_summary, render_dxf_region_svg
 from .cross_auditor import list_available_rule_packs
-from .excel_preview import extract_excel_preview
+from .excel_preview import clear_preview_cache, extract_excel_preview
 from .exporter import (
     export_annotated_excels_com,
     export_revision_order_excel,
@@ -28,7 +30,13 @@ from .exporter import (
 )
 from .models import AuditIssue, RebarRowSummary, ReviewReport, ScopeConfig
 from .rule_builder import delete_custom_rule_pack, save_custom_rule_pack
-from .runner import load_report_sqlite, run_project_review, update_report_sqlite
+from .runner import (
+    _ensure_runs_table,
+    load_report_sqlite,
+    run_boq_qto_review,
+    run_project_review,
+    update_report_sqlite,
+)
 from .updater import (
     apply_release_zip_update,
     get_current_version,
@@ -38,6 +46,7 @@ from .updater import (
 )
 from .workflow_tools import (
     add_ignore_pattern,
+    apply_ignore_patterns_to_report,
     clear_diff_from_report,
     compare_reports,
     delete_ignore_pattern,
@@ -263,6 +272,61 @@ def _pick_zip_native() -> str:
     return (cp.stdout or "").strip()
 
 
+def _pick_excel_files_native(title: str = "엑셀 파일 선택") -> List[str]:
+    """Pick one or more local Excel files (.xlsx/.xlsm/.xls) natively on Windows."""
+    if _ACTIVE_WEBVIEW_WINDOW is not None:
+        try:
+            import webview
+
+            dialog_type = getattr(getattr(webview, "FileDialog", None), "OPEN", getattr(webview, "OPEN_DIALOG", 10))
+            picked = _ACTIVE_WEBVIEW_WINDOW.create_file_dialog(
+                dialog_type, allow_multiple=True, file_types=("Excel 파일 (*.xlsx;*.xlsm;*.xls)",)
+            )
+            if isinstance(picked, (list, tuple)):
+                return [str(p) for p in picked if p]
+            if isinstance(picked, str) and picked:
+                return [picked]
+            return []
+        except Exception:
+            pass
+
+    try:
+        import tkinter as tk
+        from tkinter import filedialog
+
+        root = tk.Tk()
+        root.withdraw()
+        root.attributes("-topmost", True)
+        picked = filedialog.askopenfilenames(
+            title=title,
+            filetypes=[("Excel 파일", "*.xlsx *.xlsm *.xls"), ("모든 파일", "*.*")],
+        )
+        root.destroy()
+        return list(picked) if picked else []
+    except Exception:
+        pass
+
+    safe_t = re.sub(r"[\x00-\x1f'\"`$]", "", title or "엑셀 파일 선택")
+    ps_script = (
+        "Add-Type -AssemblyName System.Windows.Forms; "
+        "$d = New-Object System.Windows.Forms.OpenFileDialog; "
+        f"$d.Title = '{safe_t}'; "
+        "$d.Multiselect = $true; "
+        "$d.Filter = 'Excel 파일 (*.xlsx;*.xlsm;*.xls)|*.xlsx;*.xlsm;*.xls|모든 파일 (*.*)|*.*'; "
+        "if ($d.ShowDialog() -eq 'OK') { [Console]::OutputEncoding=[System.Text.Encoding]::UTF8; $d.FileNames | ForEach-Object { Write-Output $_ } }"
+    )
+    cp = subprocess.run(
+        ["powershell", "-NoProfile", "-STA", "-Command", ps_script],
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="ignore",
+        creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+        timeout=120,
+    )
+    return [ln.strip() for ln in (cp.stdout or "").splitlines() if ln.strip()]
+
+
 def _pick_save_qto_native(default_filename: str) -> str:
     """Open native Windows Save File dialog for saving a .qto.json review snapshot."""
     if _ACTIVE_WEBVIEW_WINDOW is not None:
@@ -301,7 +365,7 @@ def _pick_save_qto_native(default_filename: str) -> str:
     except Exception:
         pass
 
-    safe_def = default_filename.replace("'", "")
+    safe_def = re.sub(r"[\x00-\x1f'\"`\$\u2018\u2019\u201a\u201b\u201c\u201d]", "", default_filename or "")
     ps_script = (
         "Add-Type -AssemblyName System.Windows.Forms; "
         "$d = New-Object System.Windows.Forms.SaveFileDialog; "
@@ -331,14 +395,30 @@ def _check_excel_com_available() -> bool:
 
 
 def _get_local_lan_ip() -> str:
+    s = None
     try:
         s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
         s.connect(("8.8.8.8", 80))
-        ip = s.getsockname()[0]
-        s.close()
-        return ip
+        return s.getsockname()[0]
     except Exception:
+        try:
+            ip = socket.gethostbyname(socket.gethostname())
+            if ip and not ip.startswith("127."):
+                return ip
+        except Exception:
+            pass
         return "127.0.0.1"
+    finally:
+        if s is not None:
+            try:
+                s.close()
+            except Exception:
+                pass
+
+
+def _safe_file_stem(name: str, fallback: str = "project") -> str:
+    s = re.sub(r'[<>:"/\\|?*\x00-\x1f]+', "_", str(name or "")).strip(" .")
+    return s[:80] or fallback
 
 
 def _cleanup_old_sessions(max_age_sec: int = 86400) -> None:
@@ -347,6 +427,12 @@ def _cleanup_old_sessions(max_age_sec: int = 86400) -> None:
         stale = [sid for sid, rec in _SESSIONS.items() if now - rec.get("updated", 0) > max_age_sec]
         for sid in stale:
             _SESSIONS.pop(sid, None)
+        stale_prog = [
+            sid for sid, rec in _PROGRESS.items()
+            if (not rec.get("running")) and (now - rec.get("updated", 0) > max_age_sec)
+        ]
+        for sid in stale_prog:
+            _PROGRESS.pop(sid, None)
         stale_tok = [tok for tok, rec in _DOWNLOAD_TOKENS.items() if now - rec.get("created", 0) > 3600]
         for tok in stale_tok:
             _DOWNLOAD_TOKENS.pop(tok, None)
@@ -369,6 +455,7 @@ def _report_from_dict(d: Dict[str, Any]) -> ReviewReport:
         project_dir=d.get("project_dir", ""),
         project_name=d.get("project_name", ""),
         rule_packs=d.get("rule_packs", []),
+        review_mode=d.get("review_mode", "qto_cad") or "qto_cad",
         audited_excel_files=d.get("audited_excel_files", []),
         audited_cad_files=d.get("audited_cad_files", []),
         skipped_files=d.get("skipped_files", []),
@@ -377,6 +464,7 @@ def _report_from_dict(d: Dict[str, Any]) -> ReviewReport:
         cad_material_tables=tables,
         ratio_checks=d.get("ratio_checks", []),
         quantity_analysis=d.get("quantity_analysis", {}),
+        boq_analysis=d.get("boq_analysis", {}),
     )
 
 
@@ -482,6 +570,7 @@ def _safe_extract_zip_file(zip_src: Any, dest_dir: str, progress_cb: Optional[An
       - Multi-root folder preservation (e.g. 도면/ + 수량/ at root of ZIP)
     """
     os.makedirs(dest_dir, exist_ok=True)
+    dest_abs = os.path.abspath(dest_dir)
     with zipfile.ZipFile(zip_src) as zf:
         infos = [i for i in zf.infolist() if not i.is_dir()]
         total = max(len(infos), 1)
@@ -493,9 +582,20 @@ def _safe_extract_zip_file(zip_src: Any, dest_dir: str, progress_cb: Optional[An
                 except Exception:
                     pass
             norm = os.path.normpath(raw_name).lstrip("\\/")
-            if not norm or norm.startswith("..") or os.path.isabs(norm) or "__MACOSX" in norm.split(os.sep):
+            if (
+                not norm
+                or norm.startswith("..")
+                or os.path.isabs(norm)
+                or (os.name == "nt" and ":" in norm)
+                or "__MACOSX" in norm.split(os.sep)
+            ):
                 continue
-            target_path = os.path.join(dest_dir, norm)
+            target_path = os.path.abspath(os.path.join(dest_abs, norm))
+            try:
+                if os.path.commonpath([dest_abs, target_path]) != dest_abs:
+                    continue
+            except ValueError:
+                continue
             try:
                 os.makedirs(_win_long_path(os.path.dirname(target_path)), exist_ok=True)
                 with zf.open(info) as src, open(_win_long_path(target_path), "wb") as dst:
@@ -519,33 +619,43 @@ def _resolve_excel_paths_for_issue(rep: ReviewReport, it: AuditIssue) -> Tuple[O
     Handles .xlsx/.xlsm directly and legacy .xls via cached converted .xlsx.
     """
     orig = None
-    if it.file_path and os.path.isfile(it.file_path):
+    if it.file_path and os.path.isfile(_win_long_path(it.file_path)):
         orig = it.file_path
     else:
         for p in rep.audited_excel_files:
-            if os.path.basename(p) == it.file_name and os.path.isfile(p):
+            if os.path.basename(p) == it.file_name and os.path.isfile(_win_long_path(p)):
                 orig = p
                 break
         if orig is None and rep.project_dir and os.path.isdir(rep.project_dir):
             cand = os.path.join(rep.project_dir, it.file_name)
-            if os.path.isfile(cand):
+            if os.path.isfile(_win_long_path(cand)):
                 orig = cand
 
     readable = orig
     if orig and orig.lower().endswith(".xls"):
+        xls_map_path = (rep.stats or {}).get("xls_map_by_path", {})
         xls_map = (rep.stats or {}).get("xls_map", {})
-        mapped = xls_map.get(os.path.basename(orig))
-        if mapped and os.path.isfile(mapped):
+        mapped = xls_map_path.get(orig) or xls_map.get(os.path.basename(orig))
+        if mapped and os.path.isfile(_win_long_path(mapped)):
             readable = mapped
         else:
-            # Look inside .qto_cache/xls_converted by filename prefix
+            # Match exact <stem>_<12hex>.xlsx inside .qto_cache/xls_converted to prevent prefix collisions
             xls_cache = os.path.join(CACHE_ROOT, "xls_converted")
             stem = os.path.splitext(os.path.basename(orig))[0]
+            pat = re.compile(rf"^{re.escape(stem)}_[0-9a-f]{{12}}\.xlsx$", re.IGNORECASE)
             if os.path.isdir(xls_cache):
+                cands = []
                 for fn in os.listdir(xls_cache):
-                    if fn.startswith(stem + "_") and fn.lower().endswith(".xlsx"):
-                        readable = os.path.join(xls_cache, fn)
-                        break
+                    if pat.match(fn):
+                        fp = os.path.join(xls_cache, fn)
+                        try:
+                            mt = os.path.getmtime(fp)
+                        except OSError:
+                            mt = 0.0
+                        cands.append((mt, fp))
+                if cands:
+                    cands.sort(key=lambda x: x[0], reverse=True)
+                    readable = cands[0][1]
     return readable, orig
 
 
@@ -861,6 +971,44 @@ HTML_PAGE = r"""<!DOCTYPE html>
   .ai-md-tbl { width: 100%; border-collapse: collapse; margin: 7px 0; font-size: 12px; }
   .ai-md-tbl th { background: #f1f5f9; color: #334155; font-weight: 700; padding: 6px 8px; border: 1px solid #cbd5e1; text-align: left; }
   .ai-md-tbl td { padding: 6px 8px; border: 1px solid #e2e8f0; vertical-align: top; }
+  .f1-hint-pill { display: inline-flex; align-items: center; gap: 5px; background: rgba(255,255,255,0.14); border: 1px solid rgba(255,255,255,0.28); color: #f8fafc; font-size: 11px; font-weight: 600; padding: 3px 9px; border-radius: 99px; cursor: pointer; white-space: nowrap; transition: background 0.15s; }
+  .f1-hint-pill:hover { background: rgba(255,255,255,0.25); }
+  .f1-hint-pill kbd, .f1-float-cue kbd, .f1-modal-kbd { display: inline-block; background: #fff; color: #1e3a8a; border: 1px solid #cbd5e1; border-bottom-width: 2px; border-radius: 4px; padding: 0px 5px; font-size: 10.5px; font-weight: 800; font-family: Consolas, monospace; line-height: 1.4; }
+  .f1-float-cue { position: fixed; right: 16px; bottom: 14px; z-index: 950; display: none; align-items: center; gap: 6px; background: rgba(15, 23, 42, 0.92); color: #f8fafc; padding: 6px 12px; border-radius: 99px; font-size: 11.5px; font-weight: 600; box-shadow: 0 6px 18px rgba(15,23,42,0.26); pointer-events: none; border: 1px solid rgba(148,163,184,0.35); }
+  .f1-float-cue.show { display: inline-flex; }
+  .f1-help-card { background: #fff; border-radius: 12px; width: 520px; max-width: 94vw; box-shadow: 0 20px 50px rgba(15,23,42,0.32); overflow: hidden; border: 1.5px solid #bfdbfe; }
+  .f1-help-hdr { background: linear-gradient(90deg, #1f4e78, #2563eb); color: #fff; padding: 12px 16px; display: flex; align-items: center; justify-content: space-between; gap: 10px; }
+  .f1-help-hdr h3 { margin: 0; font-size: 14.5px; color: #fff; display: flex; align-items: center; gap: 7px; }
+  .f1-help-body { padding: 15px 17px; font-size: 12.8px; line-height: 1.65; color: #1e293b; }
+  .f1-help-sec { background: #f8fafc; border: 1px solid #e2e8f0; border-radius: 8px; padding: 9px 12px; margin-top: 9px; font-size: 12.2px; }
+  .f1-help-sec b { color: #1e3a8a; display: block; margin-bottom: 3px; font-size: 12px; }
+  .f1-help-foot { padding: 10px 16px; background: #f8fafc; border-top: 1px solid #e2e8f0; display: flex; align-items: center; justify-content: space-between; gap: 8px; font-size: 11.5px; color: #64748b; }
+  .hist-row { display: flex; align-items: center; justify-content: space-between; gap: 8px; padding: 8px 10px; border: 1px solid var(--border); border-radius: 8px; background: #fafbfd; margin-bottom: 6px; font-size: 12px; }
+  .mode-gate-box { background: #fff; border-radius: 16px; width: 760px; max-width: 94vw; padding: 26px 28px; box-shadow: 0 24px 64px rgba(15,23,42,0.38); border: 1.5px solid #cbd5e1; }
+  .mode-gate-hdr { text-align: center; margin-bottom: 18px; }
+  .mode-gate-hdr h2 { margin: 0 0 6px; font-size: 19px; color: var(--primary); }
+  .mode-gate-hdr p { margin: 0; font-size: 12.5px; color: #475569; }
+  .mode-cards { display: grid; grid-template-columns: 1fr 1fr; gap: 16px; }
+  @media (max-width: 680px) { .mode-cards { grid-template-columns: 1fr; } }
+  .mode-card { border: 2px solid #cbd5e1; border-radius: 12px; padding: 18px 16px; background: #f8fafc; cursor: pointer; text-align: left; transition: all 0.16s; display: flex; flex-direction: column; gap: 8px; }
+  .mode-card:hover { border-color: #2563eb; background: #eff6ff; transform: translateY(-2px); box-shadow: 0 10px 24px rgba(37,99,235,0.14); }
+  .mode-card.boq-card:hover { border-color: #0f766e; background: #f0fdfa; box-shadow: 0 10px 24px rgba(15,118,110,0.14); }
+  .mode-card .mc-icon { font-size: 28px; line-height: 1; }
+  .mode-card .mc-title { font-size: 15.5px; font-weight: 800; color: #0f172a; }
+  .mode-card .mc-sub { font-size: 12px; color: #475569; line-height: 1.5; }
+  .mode-card ul { margin: 4px 0 6px 16px; padding: 0; font-size: 11.8px; color: #334155; line-height: 1.55; }
+  .mode-card .mc-cta { margin-top: auto; display: inline-block; padding: 7px 12px; border-radius: 7px; font-size: 12.5px; font-weight: 700; text-align: center; background: var(--primary); color: #fff; }
+  .mode-card.boq-card .mc-cta { background: #0f766e; }
+  .mode-pill-btn { display: inline-flex; align-items: center; gap: 5px; padding: 4px 10px; border-radius: 99px; font-size: 11.5px; font-weight: 700; background: rgba(255,255,255,0.18); border: 1px solid rgba(255,255,255,0.38); color: #fff; cursor: pointer; white-space: nowrap; }
+  .mode-pill-btn:hover { background: rgba(255,255,255,0.3); }
+  .boq-bar { background: #f0fdfa; border-bottom: 1px solid #99f6e4; }
+  .boq-field { display: inline-flex; align-items: center; gap: 5px; background: #fff; border: 1px solid #cbd5e1; border-radius: 7px; padding: 3px 6px; }
+  .boq-field input { border: none; outline: none; font-size: 12px; width: 175px; background: transparent; }
+  .boq-pill { display: inline-block; padding: 2px 7px; border-radius: 99px; font-size: 11px; font-weight: 700; white-space: nowrap; }
+  .bp-ok { background: #dcfce7; color: #166534; }
+  .bp-err { background: #fee2e2; color: #b91c1c; }
+  .bp-warn { background: #fef3c7; color: #92400e; }
+  .bp-muted { background: #e2e8f0; color: #475569; }
 </style>
 </head>
 <body>
@@ -874,19 +1022,23 @@ HTML_PAGE = r"""<!DOCTYPE html>
   </div>
 </div>
 
-<header>
+<header id="appHeader">
   <div>
-    <h1>수량산출서 자동검토 워크벤치 <span id="verTag" style="font-size:12px;opacity:.85;">v2.1</span></h1>
-    <div class="sub">엑셀·CAD 수량 자동검토 · 도면 오류위치 표시 · 수정지시서/공유리포트 자동 생성</div>
+    <h1><span id="hdrMainTitle">수량산출서 자동검토 워크벤치</span> <span id="verTag" style="font-size:12px;opacity:.85;">v2.1</span></h1>
+    <div class="sub" id="hdrSubTitle">엑셀·CAD 수량 자동검토 · 도면 오류위치 표시 · 수정지시서/공유리포트 자동 생성</div>
   </div>
   <div class="hdr-right">
-    <input class="user-input" id="reviewerName" placeholder="👤 내 이름(선택)" onchange="saveReviewerName()" title="팀 협업 시 수정자/담당자로 기록될 본인 이름 (혼자 쓸 땐 비워두셔도 됩니다)" />
+    <button type="button" class="mode-pill-btn" id="modeSwitchBtn" data-help="mode_switch" onclick="openModeGate()" title="수량↔도면 검토와 내역서↔수량 검토 모드를 완전히 분리하여 전환합니다 (F1: 상세 설명)">
+      <span id="modeBadgeTxt">📐 수량↔도면 모드</span> · ⇄ 전환
+    </button>
+    <input class="user-input" id="reviewerName" data-help="reviewer_name" placeholder="👤 내 이름(선택)" onchange="saveReviewerName()" title="팀 협업 시 수정자/담당자로 기록될 본인 이름 (마우스 올리고 F1 = 도움말)" />
     <span class="env-pill" id="envOda" style="display:none">CAD</span>
     <span class="env-pill" id="envExcel" style="display:none">Excel</span>
     <span class="env-pill" id="envAi" style="display:none">AI</span>
     <span class="env-pill" id="statusPill">준비 완료</span>
-    <button class="btn btn-ghost" onclick="openHelp()">❓ 사용법</button>
-    <button class="btn btn-ghost" onclick="openSettings('ai')">⚙️ 설정</button>
+    <span class="f1-hint-pill" data-help="f1_guide" onclick="showF1HelpForKey('f1_guide')" title="아무 버튼·탭에 마우스를 올리고 키보드 F1을 누르면 해당 기능 설명이 뜹니다">💡 올리고 <kbd>F1</kbd> 도움말</span>
+    <button class="btn btn-ghost" data-help="help_btn" onclick="openHelp()">❓ 사용법</button>
+    <button class="btn btn-ghost" data-help="settings_btn" onclick="openSettings('ai')">⚙️ 설정</button>
   </div>
 </header>
 
@@ -918,34 +1070,54 @@ HTML_PAGE = r"""<!DOCTYPE html>
   <div class="prog-track"><div class="prog-fill" id="progFill"></div></div>
 </div>
 
-<div class="toolbar">
+<div class="toolbar" id="qtoToolbar">
   <label id="presetWrap" style="display:none">빠른 선택:
     <select id="presetSelect" onchange="onPresetChange()"><option value="">-- 샘플/폴더 --</option></select>
   </label>
-  <label>폴더:
+  <label data-help="project_dir">폴더:
     <input type="text" id="projectDir" placeholder="프로젝트 폴더 경로 또는 [찾아보기]/[ZIP 검토]" />
   </label>
-  <button class="btn btn-outline" id="browseBtn" onclick="pickFolder()">📂 찾아보기</button>
-  <button class="btn btn-outline" id="zipBtn" onclick="onZipButtonClick()" title="도면·수량 폴더가 들어있는 ZIP 파일을 바로 선택해 검토합니다">📦 ZIP 검토</button>
+  <button class="btn btn-outline" id="browseBtn" data-help="browse_btn" onclick="pickFolder()">📂 찾아보기</button>
+  <button class="btn btn-outline" id="zipBtn" data-help="zip_btn" onclick="onZipButtonClick()" title="도면·수량 폴더가 들어있는 ZIP 파일을 바로 선택해 검토합니다 (F1: 상세 설명)">📦 ZIP 검토</button>
   <input type="file" id="zipUpload" accept=".zip" style="display:none" onchange="runZipUpload(this)" />
-  <div class="pack-group" id="packCheckboxes"></div>
-  <label><input type="checkbox" id="includeCad" checked /> CAD</label>
-  <label><input type="checkbox" id="printAreaOnly" checked /> 인쇄영역한정</label>
-  <button class="btn btn-primary" id="runBtn" onclick="runReview()">▶ 검토 실행</button>
+  <div class="pack-group" id="packCheckboxes" data-help="pack_group"></div>
+  <label data-help="include_cad"><input type="checkbox" id="includeCad" checked /> CAD</label>
+  <label data-help="print_area_only"><input type="checkbox" id="printAreaOnly" checked /> 인쇄영역한정</label>
+  <button class="btn btn-primary" id="runBtn" data-help="run_btn" onclick="runReview()">▶ 검토 실행</button>
+</div>
+
+<div class="toolbar boq-bar" id="boqToolbar" style="display:none;">
+  <div class="boq-field" data-help="boq_input">
+    <span style="font-size:11.5px;font-weight:700;color:#0f766e;">내역서:</span>
+    <input type="text" id="boqPathsInput" placeholder="내역서 엑셀 파일 또는 폴더" />
+    <button type="button" class="btn btn-outline" style="padding:3px 7px;font-size:11px;border-color:#0f766e;color:#0f766e;" onclick="pickBoqFiles('boq')">📄 파일</button>
+    <button type="button" class="btn btn-outline" style="padding:3px 7px;font-size:11px;border-color:#0f766e;color:#0f766e;" onclick="pickBoqFolder('boq')">📂 폴더</button>
+  </div>
+  <div class="boq-field" data-help="qto_input">
+    <span style="font-size:11.5px;font-weight:700;color:#1f4e78;">수량산출서:</span>
+    <input type="text" id="qtoPathsInput" placeholder="수량산출서 엑셀 파일 또는 폴더" />
+    <button type="button" class="btn btn-outline" style="padding:3px 7px;font-size:11px;" onclick="pickBoqFiles('qto')">📊 파일</button>
+    <button type="button" class="btn btn-outline" style="padding:3px 7px;font-size:11px;" onclick="pickBoqFolder('qto')">📂 폴더</button>
+  </div>
+  <button type="button" class="btn btn-outline" id="boqAutoBtn" data-help="boq_auto_dir" style="border-color:#0f766e;color:#0f766e;" onclick="pickBoqAutoFolder()">📁 통합폴더 자동분류</button>
+  <label data-help="print_area_only"><input type="checkbox" id="boqPrintAreaOnly" checked /> 인쇄영역한정</label>
+  <button type="button" class="btn btn-teal" id="runBoqBtn" data-help="run_boq_btn" onclick="runBoqReview()">▶ 내역↔수량 검토 실행</button>
 </div>
 
 <div class="kpi-bar">
-  <div class="kpi"><div class="k-lbl">엑셀 / CAD</div><div class="k-val"><span id="kExcel">0</span> / <span id="kCad">0</span></div></div>
-  <div class="kpi err clickable" id="kpiErrCard" onclick="toggleSevFilter('확정오류')" title="클릭: 확정오류만 필터링 (다시 클릭 시 전체)"><div class="k-lbl">🔴 확정오류</div><div class="k-val" id="kErr">0</div></div>
-  <div class="kpi warn clickable" id="kpiWarnCard" onclick="toggleSevFilter('검토필요')" title="클릭: 검토필요만 필터링 (다시 클릭 시 전체)"><div class="k-lbl">🟡 검토필요</div><div class="k-val" id="kWarn">0</div></div>
-  <div class="kpi ok"><div class="k-lbl">✅ 채택 / 반영완료</div><div class="k-val"><span id="kAcc">0</span> / <span id="kDone">0</span></div></div>
+  <div class="kpi" data-help="kpi_files"><div class="k-lbl" id="kFilesLabel">엑셀 / CAD</div><div class="k-val"><span id="kExcel">0</span> / <span id="kCad">0</span></div></div>
+  <div class="kpi err clickable" id="kpiErrCard" data-help="kpi_err" onclick="toggleSevFilter('확정오류')" title="클릭: 확정오류만 필터링 (F1: 상세 설명)"><div class="k-lbl">🔴 확정오류</div><div class="k-val" id="kErr">0</div></div>
+  <div class="kpi warn clickable" id="kpiWarnCard" data-help="kpi_warn" onclick="toggleSevFilter('검토필요')" title="클릭: 검토필요만 필터링 (F1: 상세 설명)"><div class="k-lbl">🟡 검토필요</div><div class="k-val" id="kWarn">0</div></div>
+  <div class="kpi ok" data-help="kpi_acc"><div class="k-lbl">✅ 채택 / 반영완료</div><div class="k-val"><span id="kAcc">0</span> / <span id="kDone">0</span></div></div>
+  <div class="kpi err" id="kpiCostCard" data-help="kpi_cost" style="display:none;"><div class="k-lbl">💰 예상 금액영향</div><div class="k-val" id="kCostImpact" style="font-size:13.5px;">0원</div></div>
   <div class="kpi-actions">
-    <select id="historySelect" onchange="loadHistory(this.value)" style="padding:5px 7px;border:1px solid var(--border);border-radius:6px;font-size:12px;">
+    <select id="historySelect" data-help="history_select" onchange="loadHistory(this.value)" style="padding:5px 7px;border:1px solid var(--border);border-radius:6px;font-size:12px;">
       <option value="">🕒 검토 이력</option>
     </select>
-    <button class="btn btn-green" onclick="exportOrder()">📥 수정지시서(.xlsx)<span id="orderScopeTag" style="font-size:10.5px;opacity:.9;"></span></button>
+    <button type="button" class="btn btn-outline" id="historyMgrBtn" data-help="history_mgr" onclick="openHistoryModal()" style="padding:5px 8px;font-size:12px;" title="이전 검토 이력 삭제 또는 현재 화면 초기화 (F1: 상세 설명)">🗑️ 이력 관리</button>
+    <button class="btn btn-green" data-help="export_order" onclick="exportOrder()">📥 수정지시서(.xlsx)<span id="orderScopeTag" style="font-size:10.5px;opacity:.9;"></span></button>
     <div class="export-wrap" id="exportWrap">
-      <button type="button" class="btn btn-teal" id="exportMenuBtn" onclick="toggleExportMenu(event)">📤 내보내기 ▾</button>
+      <button type="button" class="btn btn-teal" id="exportMenuBtn" data-help="export_menu" onclick="toggleExportMenu(event)">📤 내보내기 ▾</button>
       <div class="export-menu" id="exportMenu" onclick="event.stopPropagation()">
         <div class="export-menu-lbl">출력 대상 범위 (모든 내보내기 공통)</div>
         <select id="exportScope" onchange="onExportScopeChange()">
@@ -955,29 +1127,31 @@ HTML_PAGE = r"""<!DOCTYPE html>
           <option value="diff_active">🚨 재검토 미반영+신규만</option>
           <option value="all">📋 제외 포함 전체</option>
         </select>
-        <button class="btn btn-green" onclick="closeExportMenu();exportOrder()">📥 수정지시서 (.xlsx)</button>
-        <button class="btn btn-teal" onclick="closeExportMenu();exportHtmlReport()" title="팀원 PC에 설치 없이 더블클릭으로 열어보는 단일 HTML 리포트">🌐 공유 리포트 (.html)</button>
-        <button class="btn btn-outline" onclick="closeExportMenu();exportAnnotated()">📥 원본보존 검토표시본</button>
-        <button class="btn btn-outline" id="openOutBtn" onclick="closeExportMenu();openOutputFolder()">📂 결과폴더 열기</button>
+        <button class="btn btn-green" data-help="export_order" onclick="closeExportMenu();exportOrder()">📥 수정지시서 (.xlsx)</button>
+        <button class="btn btn-teal" data-help="export_html" onclick="closeExportMenu();exportHtmlReport()" title="팀원 PC에 설치 없이 더블클릭으로 열어보는 단일 HTML 리포트">🌐 공유 리포트 (.html)</button>
+        <button class="btn btn-outline" data-help="export_annotated" onclick="closeExportMenu();exportAnnotated()">📥 원본보존 검토표시본</button>
+        <button class="btn btn-outline" id="openOutBtn" data-help="open_out" onclick="closeExportMenu();openOutputFolder()">📂 결과폴더 열기</button>
       </div>
     </div>
   </div>
 </div>
 
 <div class="tabs">
-  <div class="tab active" id="tabIssues" onclick="switchTab('issues')">검토 이슈 목록 & 팀 검수</div>
-  <div class="tab" id="tabQty" onclick="switchTab('qty')">📊 공종별 물량·타당성 <span id="qtyWarnBadge"></span></div>
-  <div class="tab" id="tabCad" onclick="switchTab('cad')">CAD 재료표 KS 검산 (<span id="cadTblCnt">0</span>)</div>
+  <div class="tab active" id="tabIssues" data-help="tab_issues" onclick="switchTab('issues')">검토 이슈 목록 & 팀 검수</div>
+  <div class="tab" id="tabQty" data-help="tab_qty" onclick="switchTab('qty')">📊 공종별 물량·타당성 <span id="qtyWarnBadge"></span></div>
+  <div class="tab" id="tabCad" data-help="tab_cad" onclick="switchTab('cad')">CAD 재료표 KS 검산 (<span id="cadTblCnt">0</span>)</div>
+  <div class="tab" id="tabBoqDiff" data-help="tab_boq_diff" style="display:none;" onclick="switchTab('boqDiff')">📊 내역서 ↔ 수량 대조표 (<span id="boqCompCnt">0</span>)</div>
+  <div class="tab" id="tabBoqCost" data-help="tab_boq_cost" style="display:none;" onclick="switchTab('boqCost')">💰 공사비 · 단가 요약</div>
   <div class="collab-bar">
-    <button class="btn btn-outline" style="padding:4px 9px;font-size:11.5px;border-color:#d97706;color:#b45309;" onclick="openDiffModal()" title="1차 검토 이력(또는 저장 파일)과 현재 수정본을 자동 비교해 해결됨/미반영/신규를 판정합니다">🔄 재검토 비교</button>
-    <button class="btn btn-primary" style="padding:4px 10px;font-size:11.5px;" onclick="exportQtoJson()" title="현재 검토 결과와 체크·상태·메모를 파일(.qto.json)로 저장해 나중에 다시 이어서 볼 수 있습니다">💾 검토 저장</button>
-    <label class="btn btn-outline" style="padding:4px 10px;font-size:11.5px;margin:0;cursor:pointer;" title="저장해 둔 검토 파일(.qto.json)을 불러오거나 팀원 검수 내용을 병합합니다">
+    <button class="btn btn-outline" data-help="diff_btn" style="padding:4px 9px;font-size:11.5px;border-color:#d97706;color:#b45309;" onclick="openDiffModal()" title="1차 검토 이력(또는 저장 파일)과 현재 수정본을 자동 비교해 해결됨/미반영/신규를 판정합니다 (F1: 상세 설명)">🔄 재검토 비교</button>
+    <button class="btn btn-primary" data-help="save_qto" style="padding:4px 10px;font-size:11.5px;" onclick="exportQtoJson()" title="현재 검토 결과와 체크·상태·메모를 파일(.qto.json)로 저장해 나중에 다시 이어서 볼 수 있습니다 (F1: 상세 설명)">💾 검토 저장</button>
+    <label class="btn btn-outline" data-help="load_merge" style="padding:4px 10px;font-size:11.5px;margin:0;cursor:pointer;" title="저장해 둔 검토 파일(.qto.json)을 불러오거나 팀원 검수 내용을 병합합니다 (F1: 상세 설명)">
       📂 불러오기 / 병합
       <input type="file" id="mergeJsonInput" accept=".json,.qto.json" style="display:none" onchange="mergeQtoJson(this)" />
     </label>
-    <button class="btn btn-outline" style="padding:4px 9px;font-size:11.5px;" onclick="copyCollabLink()" title="같은 사내망 팀원에게 공유할 실시간 협업 주소 복사">🔗 협업 링크</button>
-    <div class="sync-split" id="syncSplitWrap">
-      <button type="button" onclick="syncSharedRun()" title="팀원이 수정한 최신 상태·메모 즉시 불러오기">🔄 동기화</button>
+    <button class="btn btn-outline" data-help="collab_link" style="padding:4px 9px;font-size:11.5px;" onclick="copyCollabLink()" title="같은 사내망 팀원에게 공유할 실시간 협업 주소 복사 (F1: 상세 설명)">🔗 협업 링크</button>
+    <div class="sync-split" id="syncSplitWrap" data-help="sync_btn">
+      <button type="button" onclick="syncSharedRun()" title="팀원이 수정한 최신 상태·메모 즉시 불러오기 (F1: 상세 설명)">🔄 동기화</button>
       <button type="button" class="sync-auto-seg" id="autoSyncBtn" onclick="toggleAutoSync()" title="15초마다 팀원 변경사항 자동 동기화 켜기/끄기">⏱ 자동</button>
     </div>
   </div>
@@ -986,13 +1160,13 @@ HTML_PAGE = r"""<!DOCTYPE html>
 <div class="main">
   <div class="pane-left" id="paneLeft">
     <div class="mode-bar">
-      <div class="seg-group" id="viewModeGroup">
+      <div class="seg-group" id="viewModeGroup" data-help="view_mode">
         <button type="button" class="seg-btn active" data-mode="list" onclick="setViewMode('list')">📄 목록</button>
         <button type="button" class="seg-btn" data-mode="cause" onclick="setViewMode('cause')" title="같은 오류 원인끼리 묶어 보고 한 번에 처리합니다">📦 동일 원인 묶기</button>
         <button type="button" class="seg-btn" data-mode="file" onclick="setViewMode('file')" title="파일별로 묶어 담당자 배정 및 일괄 처리합니다">📁 파일별 묶기</button>
       </div>
-      <button type="button" class="core-toggle" id="coreModeBtn" onclick="toggleCoreMode()" title="처음 검토할 때는 물량·금액에 바로 영향을 주는 핵심 항목만 집중해서 볼 수 있습니다">🎯 핵심만 보기</button>
-      <div class="mini-prog" title="반영완료 + 제외 처리 진행률">
+      <button type="button" class="core-toggle" id="coreModeBtn" data-help="core_mode" onclick="toggleCoreMode()" title="처음 검토할 때는 물량·금액에 바로 영향을 주는 핵심 항목만 집중해서 볼 수 있습니다 (F1: 상세 설명)">🎯 핵심만 보기</button>
+      <div class="mini-prog" data-help="mini_prog" title="반영완료 + 제외 처리 진행률">
         <span id="progReviewTxt">처리 0/0</span>
         <div class="mini-prog-track"><div class="mini-prog-fill" id="progReviewFill"></div></div>
       </div>
@@ -1000,23 +1174,24 @@ HTML_PAGE = r"""<!DOCTYPE html>
     <div class="filter-bar">
       <input type="hidden" id="fSev" value="" />
       <input type="hidden" id="fSt" value="" />
-      <select id="fDomain" onchange="renderIssueList()" title="업무 영역별 분류">
+      <select id="fDomain" data-help="domain_filter" onchange="renderIssueList()" title="업무 영역별 분류">
         <option value="">전체 업무</option>
         <option value="수식·집계">📐 수식·집계</option>
         <option value="규격·단위·중량">⚖️ 규격·단위·중량</option>
         <option value="도면↔엑셀">🗺️ 도면↔엑셀</option>
         <option value="물량·총괄표">📊 물량·총괄표</option>
+        <option value="내역·단가·금액">💰 내역·단가·금액</option>
         <option value="반올림·참고">📝 반올림·참고</option>
       </select>
-      <input type="text" id="fSearch" placeholder="파일·시트·유형·담당자·메모 검색..." oninput="renderIssueList()" style="flex:1" />
+      <input type="text" id="fSearch" data-help="search_box" placeholder="파일·시트·유형·담당자·메모 검색..." oninput="renderIssueList()" style="flex:1" />
     </div>
-    <div class="st-filter-row" id="stFilterRow">
+    <div class="st-filter-row" id="stFilterRow" data-help="status_filter">
       <button type="button" class="st-chip active" data-st="" onclick="setStatusFilter('')">전체 <span class="cnt" id="cntStAll">0</span></button>
       <button type="button" class="st-chip" data-st="검토중" onclick="setStatusFilter('검토중')">⏳ 검토중 <span class="cnt" id="cntStPending">0</span></button>
       <button type="button" class="st-chip" data-st="수정요청" onclick="setStatusFilter('수정요청')">🔴 수정요청 <span class="cnt" id="cntStReq">0</span></button>
       <button type="button" class="st-chip" data-st="반영완료" onclick="setStatusFilter('반영완료')">✅ 반영완료 <span class="cnt" id="cntStDone">0</span></button>
       <button type="button" class="st-chip" data-st="제외" onclick="setStatusFilter('제외')">❌ 제외 <span class="cnt" id="cntStExcl">0</span></button>
-      <button type="button" class="st-chip" id="mineFilterBtn" onclick="toggleMineFilter()" title="상단 [👤 내 이름]과 일치하는 내 담당 항목만 보기">👤 내 담당만 <span class="cnt" id="cntMine">0</span></button>
+      <button type="button" class="st-chip" id="mineFilterBtn" data-help="mine_filter" onclick="toggleMineFilter()" title="상단 [👤 내 이름]과 일치하는 내 담당 항목만 보기 (F1: 상세 설명)">👤 내 담당만 <span class="cnt" id="cntMine">0</span></button>
     </div>
     <div class="diff-banner" id="diffBanner"></div>
     <div class="list-wrap">
@@ -1068,6 +1243,9 @@ HTML_PAGE = r"""<!DOCTYPE html>
           <p>좌측 목록에서 항목을 클릭해 근거와 도면 위치를 확인하고, 불필요한 항목은 체크를 해제한 뒤 상단 <b>[📥 수정지시서(.xlsx)]</b> 또는 <b>[🌐 공유 리포트(.html)]</b>로 저장하세요.</p>
         </div>
       </div>
+      <div class="info-box blue" style="margin-top:6px;margin-bottom:8px;">
+        <b>💡 기능별 빠른 도움말:</b> 궁금한 버튼이나 탭 위에 <b>마우스 커서를 올린 상태에서 키보드 <kbd class="f1-modal-kbd">F1</kbd></b>을 누르면 그 기능의 설명이 바로 뜹니다.
+      </div>
       <div style="text-align:right;margin-top:8px;">
         <button class="btn btn-outline" onclick="openHelp()">📖 버튼별 상세 사용법 보기</button>
       </div>
@@ -1091,6 +1269,48 @@ HTML_PAGE = r"""<!DOCTYPE html>
 
   <div class="pane-full qty-pane" id="paneQty">
     <div class="empty">폴더를 선택하고 [▶ 검토 실행]을 완료하면 공종별 콘크리트·철근·거푸집·토공 물량과 이상치 진단이 표시됩니다.</div>
+  </div>
+
+  <div class="pane-full qty-pane" id="paneBoqDiff">
+    <div class="empty">내역서와 수량산출서를 선택하고 [▶ 내역↔수량 검토 실행]을 누르면 항목별 수량·금액 대조표가 표시됩니다.</div>
+  </div>
+
+  <div class="pane-full qty-pane" id="paneBoqCost">
+    <div class="empty">내역서↔수량 검토 완료 후 공종별 공사비 합계, 수량 오류 금액 영향, 동일 품목 단가 이원화 현황이 표시됩니다.</div>
+  </div>
+</div>
+
+<!-- Startup Mode Selection Gate Modal (Complete Separation: QTO<->CAD vs BOQ<->QTO) -->
+<div class="modal-bg" id="modeGateModal" style="z-index:200;">
+  <div class="mode-gate-box">
+    <div class="mode-gate-hdr">
+      <h2>🔍 어떤 검토 작업을 진행하시겠습니까?</h2>
+      <p>두 검토 모드는 화면·이력·분석 엔진·결과 파일이 <b>완전히 분리</b>되어 서로 섞이지 않습니다. (작업 중 상단 [⇄ 전환]으로 언제든 바꿀 수 있습니다.)</p>
+    </div>
+    <div class="mode-cards">
+      <button type="button" class="mode-card" onclick="selectAppMode('qto_cad')">
+        <div class="mc-icon">📐</div>
+        <div class="mc-title">수량산출서 ↔ CAD 도면 검토</div>
+        <div class="mc-sub">엑셀 수량산출서 자체 수식 오류와 CAD 도면 재료표(KS 단위중량·공법)를 교차 검토합니다.</div>
+        <ul>
+          <li>엑셀 수식 에러·숨김행 합산·SUM 누락·규격 모순</li>
+          <li>CAD 철근·형강 KS 단위중량 검산 및 도면 위치 표시</li>
+          <li>공종별 콘크리트·철근·거푸집·토공 물량 타당성 진단</li>
+        </ul>
+        <div class="mc-cta">📐 수량 ↔ 도면 검토 시작</div>
+      </button>
+      <button type="button" class="mode-card boq-card" onclick="selectAppMode('boq_qto')">
+        <div class="mc-icon">💰</div>
+        <div class="mc-title">내역서 ↔ 수량산출서 검토</div>
+        <div class="mc-sub">설계내역서(공사비·단가·일위대가)와 수량산출서의 물량 일치 여부 및 금액 영향을 정밀 검토합니다.</div>
+        <ul>
+          <li>내역 금액 산술 검산(수량×단가, 재·노·경 합계)·단가 누락</li>
+          <li>수량산출서 대비 물량 불일치·단위 오류·누락 및 <b>금액 영향(원)</b></li>
+          <li>동일 품목 단가 이원화 및 일위대가 단가 교차 대조</li>
+        </ul>
+        <div class="mc-cta">💰 내역서 ↔ 수량 검토 시작</div>
+      </button>
+    </div>
   </div>
 </div>
 
@@ -1131,6 +1351,44 @@ HTML_PAGE = r"""<!DOCTYPE html>
       <span class="xl-fxexpr" id="excelModalHost_expr">셀을 클릭하면 수식과 계산값이 표시됩니다.</span>
     </div>
     <div class="xl-grid-wrap" id="excelModalHost"></div>
+  </div>
+</div>
+
+<!-- Context-Sensitive F1 Feature Help Modal & Floating Hover Cue -->
+<div class="f1-float-cue" id="f1FloatCue">
+  <span>💡</span><kbd>F1</kbd><span id="f1FloatText">기능 도움말</span>
+</div>
+
+<div class="modal-bg" id="f1HelpModal" onclick="if(event.target===this) closeF1Help()">
+  <div class="f1-help-card">
+    <div class="f1-help-hdr">
+      <h3 id="f1HelpTitle">💡 기능 도움말</h3>
+      <button class="btn btn-ghost" style="padding:3px 9px;font-size:11.5px;" onclick="closeF1Help()">✕ 닫기</button>
+    </div>
+    <div class="f1-help-body" id="f1HelpBody"></div>
+    <div class="f1-help-foot">
+      <span>다른 버튼에도 마우스를 올리고 <kbd class="f1-modal-kbd">F1</kbd>을 눌러보세요.</span>
+      <button class="btn btn-outline" style="padding:4px 10px;font-size:11.5px;" onclick="closeF1Help();openHelp()">📖 전체 사용법</button>
+    </div>
+  </div>
+</div>
+
+<!-- Previous Review History Manager Modal -->
+<div class="modal-bg" id="historyModal" onclick="if(event.target===this) closeHistoryModal()">
+  <div class="modal" style="width:620px;">
+    <div class="modal-hdr">
+      <h3 style="margin:0;">🕒 이전 검토 이력 관리 · 삭제</h3>
+      <button class="btn btn-outline" style="padding:3px 9px;" onclick="closeHistoryModal()">닫기</button>
+    </div>
+    <div class="info-box blue">
+      원본 엑셀·CAD 파일과 내보낸 결과물(<code>output/</code>)은 건드리지 않고, 프로그램에 자동 저장된 <b>이전 검토 이력만 안전하게 정리</b>합니다.<br/>
+      새로 <b>[▶ 검토 실행]</b>을 누르면 이전 검토 화면과 메모리 캐시는 자동으로 완전히 초기화됩니다.
+    </div>
+    <div style="display:flex;gap:8px;flex-wrap:wrap;margin-bottom:12px;">
+      <button type="button" class="btn btn-outline" onclick="clearCurrentReviewScreen()">🧹 현재 화면 비우기</button>
+      <button type="button" class="btn-danger-sm" style="padding:6px 12px;font-size:12px;" onclick="clearAllHistoryRuns()">🗑️ 저장된 이전 이력 전체 삭제</button>
+    </div>
+    <div id="historyModalList" style="max-height:360px;overflow-y:auto;"></div>
   </div>
 </div>
 
@@ -1405,9 +1663,17 @@ let FAST_ADVANCE = localStorage.getItem('qto_fast_advance') === '1';
 let AUTO_SYNC_ON = false;
 let AUTO_SYNC_TIMER = null;
 let _TOAST_TIMER = null;
+let _RUN_GEN = 0;
+let _WELCOME_HTML = '';
+let APP_MODE = 'qto_cad';      // 'qto_cad' | 'boq_qto'
+let BOQ_SEL_PATHS = [];
+let QTO_SEL_PATHS = [];
+let BOQ_AUTO_DIR = '';
+let BOQ_DIFF_FILTER = '';
+let _XL_CUR_SIDE = '';         // '' (boq/default) | 'qto'
 
 const DETAIL_ONLY_CATS = new Set([
-  '정수단위소수표기', '중간반올림오차', '반올림수식불일치', 'CAD표단위혼용', '연계공종누락확인',
+  '정수단위소수표기', '중간반올림오차', '반올림수식불일치', 'CAD표단위혼용', '연계공종누락확인', '내역수량0항목',
 ]);
 const CAT_DOMAIN_MAP = {
   '수식에러': '수식·집계', '숨김행·열합산': '수식·집계', '숨김행참조': '수식·집계',
@@ -1419,6 +1685,10 @@ const CAT_DOMAIN_MAP = {
   '중량정수반올림오기': '규격·단위·중량', '단위혼용의심': '규격·단위·중량',
   'CAD→엑셀이기오류': '도면↔엑셀', '도면↔수량공법불일치': '도면↔엑셀', '지층심도불일치': '도면↔엑셀',
   '공종물량이상치': '물량·총괄표', '자재↔시공물량불일치': '물량·총괄표', '총괄표물량불일치': '물량·총괄표',
+  '내역수식에러': '내역·단가·금액', '내역숨김행합산': '내역·단가·금액', '내역금액산술오류': '내역·단가·금액',
+  '내역단가누락': '내역·단가·금액', '내역수량0항목': '내역·단가·금액', '내역↔수량불일치': '내역·단가·금액',
+  '내역↔수량단위불일치': '내역·단가·금액', '수량→내역누락': '내역·단가·금액', '내역근거미확인': '내역·단가·금액',
+  '동일품목단가불일치': '내역·단가·금액', '일위대가단가불일치': '내역·단가·금액',
   '정수단위소수표기': '반올림·참고', '중간반올림오차': '반올림·참고', '반올림수식불일치': '반올림·참고',
   'CAD표단위혼용': '반올림·참고', '연계공종누락확인': '반올림·참고',
 };
@@ -1450,7 +1720,15 @@ function apiFetch(url, opts = {}) {
 }
 
 function esc(s) {
-  return String(s ?? '').replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;').replace(/"/g,'&quot;');
+  return String(s ?? '')
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;')
+    .replace(/'/g, '&#39;')
+    .replace(/\\/g, '&#92;')
+    .replace(/\r/g, ' ')
+    .replace(/\n/g, ' ');
 }
 
 function getReviewerName() {
@@ -1465,13 +1743,133 @@ function saveReviewerName() {
 
 let PACKS_LIST = [];
 
+async function fetchModeHistory(mode = APP_MODE) {
+  const res = await apiFetch('/api/history?mode=' + encodeURIComponent(mode || 'qto_cad'));
+  const data = await res.json();
+  refreshHistoryDropdown(data.runs || []);
+  return data.runs || [];
+}
+
+function getBoqWelcomeHtml() {
+  return `<div class="welcome-card">
+    <div id="recentRunsBox" style="display:none;margin-bottom:14px;"></div>
+    <h2>💰 내역서 ↔ 수량산출서 검토 모드</h2>
+    <div class="info-box ok" style="margin-bottom:12px;">
+      <b>수량↔도면 모드와 완전히 분리된 전용 검토 화면입니다.</b><br/>
+      원본 내역서·수량산출서 엑셀 파일은 읽기 전용으로만 열람하며 절대 수정하지 않습니다.
+    </div>
+    <div class="step-card">
+      <div class="step-num">1</div>
+      <div class="step-body">
+        <b>내역서와 수량산출서 선택</b>
+        <p>상단 <b>[📄 파일 / 📂 폴더]</b>로 내역서와 수량산출서를 각각 선택하거나, 한 폴더에 같이 있다면 <b>[📁 통합폴더 자동분류]</b>를 누르세요.</p>
+      </div>
+    </div>
+    <div class="step-card">
+      <div class="step-num">2</div>
+      <div class="step-body">
+        <b>[▶ 내역↔수량 검토 실행] 클릭</b>
+        <p>금액 산술 검산(수량×단가·재/노/경 합계), 단가 누락, 수량산출서 대비 물량 불일치·단위 오류·누락, <b>예상 공사비 영향(원)</b>, 동일 품목 단가 이원화 및 일위대가 단가를 자동으로 대조합니다.</p>
+      </div>
+    </div>
+    <div class="step-card">
+      <div class="step-num">3</div>
+      <div class="step-body">
+        <b>대조표·공사비 요약 확인 & 수정지시서 저장</b>
+        <p><b>[📊 내역서 ↔ 수량 대조표]</b>와 <b>[💰 공사비·단가 요약]</b> 탭을 확인하고, <b>[📥 수정지시서(.xlsx)]</b>·<b>[🌐 공유 리포트(.html)]</b>로 내보내세요.</p>
+      </div>
+    </div>
+    <div class="info-box blue" style="margin-top:6px;">
+      <b>💡 기능별 빠른 도움말:</b> 궁금한 버튼이나 탭 위에 <b>마우스 커서를 올린 상태에서 키보드 <kbd class="f1-modal-kbd">F1</kbd></b>을 누르면 그 기능의 설명이 바로 뜹니다.
+    </div>
+  </div>`;
+}
+
+function applyAppModeUI(mode) {
+  APP_MODE = (mode === 'boq_qto') ? 'boq_qto' : 'qto_cad';
+  const isBoq = APP_MODE === 'boq_qto';
+
+  const hdr = document.getElementById('appHeader');
+  if (hdr) hdr.style.background = isBoq ? '#0f766e' : 'var(--primary)';
+  const hTitle = document.getElementById('hdrMainTitle');
+  if (hTitle) hTitle.textContent = isBoq ? '내역서 ↔ 수량산출서 자동검토 워크벤치' : '수량산출서 자동검토 워크벤치';
+  const hSub = document.getElementById('hdrSubTitle');
+  if (hSub) hSub.textContent = isBoq
+    ? '내역서 금액·단가 검산 · 수량산출서 대조 · 예상 공사비 영향(원) 자동 산출'
+    : '엑셀·CAD 수량 자동검토 · 도면 오류위치 표시 · 수정지시서/공유리포트 자동 생성';
+  const badge = document.getElementById('modeBadgeTxt');
+  if (badge) badge.textContent = isBoq ? '💰 내역서↔수량 모드' : '📐 수량↔도면 모드';
+
+  const qt = document.getElementById('qtoToolbar');
+  const bt = document.getElementById('boqToolbar');
+  if (qt) qt.style.display = isBoq ? 'none' : 'flex';
+  if (bt) bt.style.display = isBoq ? 'flex' : 'none';
+
+  const kLbl = document.getElementById('kFilesLabel');
+  if (kLbl) kLbl.textContent = isBoq ? '내역서 / 산출서' : '엑셀 / CAD';
+  const costCard = document.getElementById('kpiCostCard');
+  if (costCard) costCard.style.display = isBoq ? 'block' : 'none';
+
+  const showEl = (id, on) => { const el = document.getElementById(id); if (el) el.style.display = on ? '' : 'none'; };
+  showEl('tabQty', !isBoq);
+  showEl('tabCad', !isBoq);
+  showEl('tabBoqDiff', isBoq);
+  showEl('tabBoqCost', isBoq);
+
+  // Update progress bar step pill names per mode
+  const s1 = document.getElementById('pStep1');
+  const s2 = document.getElementById('pStep2');
+  const s3 = document.getElementById('pStep3');
+  const s4 = document.getElementById('pStep4');
+  if (isBoq) {
+    if (s1) s1.textContent = '① 파일 분류';
+    if (s2) s2.textContent = '② 내역·산출서 로드';
+    if (s3) s3.textContent = '③ 내역↔수량·단가 대조';
+    if (s4) s4.textContent = '④ 금액집계·저장';
+  } else {
+    if (s1) s1.textContent = '① 파일 탐색';
+    if (s2) s2.textContent = '② 엑셀 수량 검토';
+    if (s3) s3.textContent = '③ CAD 도면 분석';
+    if (s4) s4.textContent = '④ 교차 대조·저장';
+  }
+}
+
+function openModeGate() {
+  const m = document.getElementById('modeGateModal');
+  if (m) m.classList.add('open');
+}
+
+async function selectAppMode(mode, opts = {}) {
+  const m = document.getElementById('modeGateModal');
+  if (m) m.classList.remove('open');
+  const target = (mode === 'boq_qto') ? 'boq_qto' : 'qto_cad';
+  const changed = APP_MODE !== target;
+  applyAppModeUI(target);
+  if (!opts.keepReport) {
+    if (changed || REPORT) {
+      await apiFetch('/api/session_clear', { method: 'POST', headers: {'Content-Type': 'application/json'}, body: '{}' }).catch(() => {});
+    }
+    switchTab('issues');
+    const emptyPrompt = target === 'boq_qto'
+      ? '상단에서 내역서와 수량산출서를 선택하고 [▶ 내역↔수량 검토 실행]을 눌러주세요.'
+      : '폴더 선택([찾아보기]) 또는 [ZIP 검토] 후 [검토 실행]을 눌러주세요.';
+    resetWorkbenchForNewRun(emptyPrompt, true);
+  }
+  await fetchModeHistory(target);
+  if (!opts.silent) {
+    showToast(target === 'boq_qto' ? '💰 내역서 ↔ 수량산출서 검토 모드로 전환되었습니다.' : '📐 수량산출서 ↔ CAD 도면 검토 모드로 전환되었습니다.');
+  }
+}
+
 async function init() {
+  const _prInit = document.getElementById('paneRight');
+  if (_prInit && !_WELCOME_HTML) _WELCOME_HTML = _prInit.innerHTML;
   document.getElementById('reviewerName').value = localStorage.getItem('qto_reviewer_name') || '';
 
   const [preRes, healthRes, histRes] = await Promise.all([
     apiFetch('/api/presets'),
     apiFetch('/api/health'),
-    apiFetch('/api/history'),
+    apiFetch('/api/history?mode=qto_cad'),
   ]);
   const pre = await preRes.json();
   HEALTH = await healthRes.json();
@@ -1520,13 +1918,15 @@ async function init() {
   renderPackCheckboxes(PACKS_LIST);
   refreshHistoryDropdown(hist.runs || []);
 
-  // Auto-load shared collaboration run if URL has ?run=<id>
+  // Auto-load shared collaboration run if URL has ?run=<id>, otherwise show startup Mode Chooser!
   const urlParams = new URLSearchParams(window.location.search);
   const sharedRun = urlParams.get('run');
   if (sharedRun && /^\d+$/.test(sharedRun)) {
     await loadHistory(sharedRun);
     document.getElementById('statusPill').textContent = `협업 링크 #${sharedRun} 연결됨`;
     setAutoSync(true, true);
+  } else {
+    openModeGate();
   }
 
   // Show startup-once Git update check result (runs strictly 1 time on launch in background)
@@ -1569,7 +1969,14 @@ function refreshHistoryDropdown(runs) {
     opt.textContent = `#${r.id} [${r.date}] ${r.project_name} (${r.issue_count}건)`;
     hsel.appendChild(opt);
   });
+  if (ACTIVE_RUN_ID && HISTORY_RUNS.some(r => Number(r.id) === Number(ACTIVE_RUN_ID))) {
+    hsel.value = String(ACTIVE_RUN_ID);
+  }
   renderRecentRunsCard(HISTORY_RUNS);
+  const hModal = document.getElementById('historyModal');
+  if (hModal && hModal.classList.contains('open')) {
+    renderHistoryModalList();
+  }
 }
 
 function renderRecentRunsCard(runs) {
@@ -1583,8 +1990,9 @@ function renderRecentRunsCard(runs) {
   box.style.display = 'block';
   box.innerHTML = `
     <div style="border:1px solid #bfdbfe;background:#eff6ff;border-radius:10px;padding:11px 13px;">
-      <div style="display:flex;align-items:center;justify-content:space-between;margin-bottom:8px;">
+      <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;margin-bottom:8px;flex-wrap:wrap;">
         <b style="font-size:13.5px;color:#1e3a8a;">🕒 최근 검토 이어서 보기 <span style="font-weight:400;font-size:11.5px;color:#475569;">(자동 저장됨 · 클릭하면 다시 검토 없이 바로 열림)</span></b>
+        <button type="button" class="btn-danger-sm" onclick="clearAllHistoryRuns()" title="저장된 이전 검토 이력을 모두 삭제합니다">🗑️ 전체 삭제</button>
       </div>
       ${top5.map(r => `
         <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;background:#fff;border:1px solid #dbeafe;border-radius:7px;padding:6px 10px;margin-bottom:5px;font-size:12px;">
@@ -1601,15 +2009,198 @@ function renderRecentRunsCard(runs) {
     </div>`;
 }
 
+function resetWorkbenchForNewRun(statusMsg, restoreWelcome = false) {
+  _RUN_GEN++;
+  if (AUTO_SYNC_ON) setAutoSync(false, true);
+  closeExportMenu();
+  closeCadZoomModal();
+  closeExcelZoomModal();
+  closeDiffModal();
+  closeResolvedModal();
+
+  REPORT = null;
+  ACTIVE_RUN_ID = null;
+  SELECTED_ID = null;
+  FILTERED_ISSUES = [];
+  DIFF_STATE = null;
+  DIFF_FILTER = '';
+  EXPANDED_GROUPS = {};
+  MINE_ONLY = false;
+  SELECTED_CAD_IDX = null;
+  _XL_MODAL_ISSUE_ID = null;
+
+  Object.keys(_XL_PREVIEW_STATE).forEach(k => delete _XL_PREVIEW_STATE[k]);
+  Object.keys(_SVG_STATE).forEach(k => delete _SVG_STATE[k]);
+  Object.keys(_CAD_SVG_SEQ).forEach(k => { _CAD_SVG_SEQ[k] = (_CAD_SVG_SEQ[k] || 0) + 1; });
+  Object.keys(_XL_PREV_SEQ).forEach(k => { _XL_PREV_SEQ[k] = (_XL_PREV_SEQ[k] || 0) + 1; });
+  _CAD_GEOM_SEQ++;
+
+  const resetVal = (id, v = '') => { const el = document.getElementById(id); if (el) el.value = v; };
+  resetVal('fSev', '');
+  resetVal('fSt', '');
+  resetVal('fDomain', '');
+  resetVal('fSearch', '');
+  resetVal('historySelect', '');
+
+  const errC = document.getElementById('kpiErrCard');
+  const warnC = document.getElementById('kpiWarnCard');
+  if (errC) errC.classList.remove('active-filter');
+  if (warnC) warnC.classList.remove('active-filter');
+  const mBtn = document.getElementById('mineFilterBtn');
+  if (mBtn) mBtn.classList.remove('active');
+  document.querySelectorAll('#stFilterRow .st-chip[data-st]').forEach(btn => {
+    btn.classList.toggle('active', (btn.dataset.st || '') === '');
+  });
+
+  const diffBanner = document.getElementById('diffBanner');
+  if (diffBanner) {
+    diffBanner.classList.remove('show');
+    diffBanner.innerHTML = '';
+  }
+
+  // Strip ?run= query parameter if present so browser refresh never resurrects an old run
+  try {
+    const u = new URL(window.location.href);
+    if (u.searchParams.has('run')) {
+      u.searchParams.delete('run');
+      window.history.replaceState({}, '', u.toString());
+    }
+  } catch (e) {}
+
+  const setTxt = (id, v) => { const el = document.getElementById(id); if (el) el.textContent = v; };
+  ['kExcel', 'kCad', 'kErr', 'kWarn', 'kAcc', 'kDone', 'cadTblCnt',
+   'cntStAll', 'cntStPending', 'cntStReq', 'cntStDone', 'cntStExcl', 'cntMine'].forEach(id => setTxt(id, '0'));
+  setTxt('progReviewTxt', '처리 0/0');
+  const pFill = document.getElementById('progReviewFill');
+  if (pFill) pFill.style.width = '0%';
+  const qBadge = document.getElementById('qtyWarnBadge');
+  if (qBadge) qBadge.innerHTML = '';
+
+  const tbody = document.getElementById('issueTbody');
+  if (tbody) {
+    tbody.innerHTML = `<tr><td colspan="6" class="empty">${esc(statusMsg || '폴더 선택([찾아보기]) 또는 [ZIP 검토] 후 [검토 실행]을 눌러주세요.')}</td></tr>`;
+  }
+
+  const paneR = document.getElementById('paneRight');
+  if (paneR) {
+    if (restoreWelcome) {
+      paneR.innerHTML = APP_MODE === 'boq_qto' ? getBoqWelcomeHtml() : (_WELCOME_HTML || '');
+      renderRecentRunsCard(HISTORY_RUNS);
+    } else {
+      paneR.innerHTML = `<div class="empty">${esc(statusMsg || '새 검토를 실행 중입니다. 이전 검토 결과는 완전히 초기화되었습니다.')}</div>`;
+    }
+  }
+
+  const cadTbody = document.getElementById('cadTbody');
+  if (cadTbody) cadTbody.innerHTML = '';
+  const cadDrw = document.getElementById('cadPreviewDrawer');
+  if (cadDrw) {
+    cadDrw.classList.remove('open');
+    cadDrw.innerHTML = '';
+  }
+  const paneQty = document.getElementById('paneQty');
+  if (paneQty) {
+    paneQty.innerHTML = `<div class="empty">${esc(statusMsg || '폴더를 선택하고 [▶ 검토 실행]을 완료하면 공종별 물량과 이상치 진단이 표시됩니다.')}</div>`;
+  }
+  const paneBD = document.getElementById('paneBoqDiff');
+  if (paneBD) paneBD.innerHTML = `<div class="empty">${esc(statusMsg || '내역서와 수량산출서를 선택하고 [▶ 내역↔수량 검토 실행]을 누르면 대조표가 표시됩니다.')}</div>`;
+  const paneBC = document.getElementById('paneBoqCost');
+  if (paneBC) paneBC.innerHTML = `<div class="empty">${esc(statusMsg || '내역서↔수량 검토 완료 후 공사비·단가 요약이 표시됩니다.')}</div>`;
+  setTxt('boqCompCnt', '0');
+  setTxt('kCostImpact', '0원');
+}
+
+async function openHistoryModal() {
+  try {
+    await fetchModeHistory(APP_MODE);
+  } catch (e) {}
+  renderHistoryModalList();
+  document.getElementById('historyModal').classList.add('open');
+}
+
+function closeHistoryModal() {
+  const m = document.getElementById('historyModal');
+  if (m) m.classList.remove('open');
+}
+
+function renderHistoryModalList() {
+  const host = document.getElementById('historyModalList');
+  if (!host) return;
+  if (!HISTORY_RUNS || !HISTORY_RUNS.length) {
+    host.innerHTML = '<div class="empty" style="padding:24px;">저장된 이전 검토 이력이 없습니다.</div>';
+    return;
+  }
+  host.innerHTML = HISTORY_RUNS.map(r => {
+    const isCur = ACTIVE_RUN_ID && Number(ACTIVE_RUN_ID) === Number(r.id);
+    return `<div class="hist-row">
+      <div style="min-width:0;flex:1;">
+        <div><b>#${r.id} ${esc(r.project_name)}</b> ${isCur ? '<span class="badge b-ok">현재 열람중</span>' : ''}</div>
+        <div style="font-size:11px;color:#64748b;margin-top:2px;">${esc(r.date)} · 검출 이슈 ${r.issue_count}건</div>
+      </div>
+      <div style="display:flex;gap:5px;flex-shrink:0;">
+        <button type="button" class="btn btn-primary" style="padding:3px 9px;font-size:11.5px;" onclick="closeHistoryModal();loadHistory('${r.id}')">▶ 열기</button>
+        <button type="button" class="btn-danger-sm" onclick="deleteHistoryRun('${r.id}', '${esc(r.project_name)}')">🗑️ 삭제</button>
+      </div>
+    </div>`;
+  }).join('');
+}
+
+async function clearCurrentReviewScreen() {
+  try {
+    await apiFetch('/api/session_clear', { method: 'POST', headers: {'Content-Type': 'application/json'}, body: '{}' });
+  } catch (e) {}
+  closeHistoryModal();
+  switchTab('issues');
+  resetWorkbenchForNewRun('폴더 선택([찾아보기]) 또는 [ZIP 검토] 후 [검토 실행]을 눌러주세요.', true);
+  document.getElementById('statusPill').textContent = '화면 초기화됨';
+  showToast('🧹 현재 검토 화면이 깨끗하게 비워졌습니다.');
+}
+
+async function clearAllHistoryRuns() {
+  const modeLbl = APP_MODE === 'boq_qto' ? '내역서↔수량' : '수량↔도면';
+  if (!confirm(`현재 모드(${modeLbl})에 저장된 이전 검토 이력을 모두 삭제하고 현재 화면도 비울까요?\n\n※ 다른 모드의 이력, 원본 엑셀·CAD 파일, output 폴더 결과물은 삭제되지 않습니다.`)) return;
+  try {
+    const res = await apiFetch('/api/history_clear_all', {
+      method: 'POST', headers: {'Content-Type': 'application/json'},
+      body: JSON.stringify({ mode: APP_MODE }),
+    });
+    const data = await res.json();
+    if (!res.ok) return alert(data.error || '전체 삭제 실패');
+    await apiFetch('/api/session_clear', { method: 'POST', headers: {'Content-Type': 'application/json'}, body: '{}' }).catch(() => {});
+    HISTORY_RUNS = [];
+    resetWorkbenchForNewRun('이전 검토 이력이 모두 삭제되었습니다. 새로 검토를 실행하세요.', true);
+    refreshHistoryDropdown([]);
+    renderHistoryModalList();
+    switchTab('issues');
+    document.getElementById('statusPill').textContent = '이전 검토 이력 전체 삭제됨';
+    showToast(`🗑️ ${modeLbl} 이전 검토 이력 ${data.deleted || 0}건이 모두 삭제되었습니다.`);
+  } catch (e) {
+    alert('전체 삭제 오류: ' + e.message);
+  }
+}
+
 async function deleteHistoryRun(runId, pname) {
   if (!confirm(`'${pname}' 검토 이력을 삭제할까요?`)) return;
-  const res = await apiFetch('/api/history_delete', {
-    method: 'POST', headers: {'Content-Type': 'application/json'},
-    body: JSON.stringify({ run_id: Number(runId) }),
-  });
-  if (!res.ok) return alert('삭제 실패');
-  const hRes = await apiFetch('/api/history');
-  refreshHistoryDropdown((await hRes.json()).runs || []);
+  try {
+    const res = await apiFetch('/api/history_delete', {
+      method: 'POST', headers: {'Content-Type': 'application/json'},
+      body: JSON.stringify({ run_id: Number(runId) }),
+    });
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok) return alert(data.error || '삭제 실패');
+    const wasActive = ACTIVE_RUN_ID && Number(ACTIVE_RUN_ID) === Number(runId);
+    const nextRuns = await fetchModeHistory(APP_MODE);
+    if (wasActive) {
+      await apiFetch('/api/session_clear', { method: 'POST', headers: {'Content-Type': 'application/json'}, body: '{}' }).catch(() => {});
+      HISTORY_RUNS = nextRuns;
+      resetWorkbenchForNewRun('삭제한 검토 이력이 화면에서 비워졌습니다. 새로 검토를 실행하세요.', true);
+      switchTab('issues');
+    }
+    refreshHistoryDropdown(nextRuns);
+    showToast(`🗑️ '${pname}' 검토 이력이 삭제되었습니다.`);
+  } catch (e) {
+    alert('삭제 오류: ' + e.message);
+  }
 }
 
 async function openReleasePage() {
@@ -1711,6 +2302,7 @@ window.addEventListener('dragover', e => e.preventDefault());
 window.addEventListener('drop', e => e.preventDefault());
 
 let _PROG_POLL = null;
+let _PROG_GEN = 0;
 let _PROG_TIMER = null;
 let _PROG_HIDE = null;
 let _PROG_START = 0;
@@ -1752,7 +2344,9 @@ function startTopProgress(initialStage, initialDetail) {
   document.getElementById('progTime').textContent = '경과 0.0초';
   document.getElementById('progEta').textContent = '남은 시간 계산 중...';
 
+  let myProgGen = ++_PROG_GEN;
   _PROG_TIMER = setInterval(() => {
+    if (myProgGen !== _PROG_GEN) return;
     const sec = ((Date.now() - _PROG_START) / 1000).toFixed(1);
     document.getElementById('progTime').textContent = `경과 ${sec}초`;
   }, 200);
@@ -1761,7 +2355,8 @@ function startTopProgress(initialStage, initialDetail) {
     try {
       const r = await apiFetch('/api/progress');
       const p = await r.json();
-      if (p && (p.running || p.percent > 0)) {
+      if (myProgGen !== _PROG_GEN) return;
+      if (p && p.running) {
         updateStepPills(p.step || 1, false);
         if (p.stage) document.getElementById('progStage').textContent = p.stage;
         setTradeBadge(p.trade || '');
@@ -1777,6 +2372,7 @@ function startTopProgress(initialStage, initialDetail) {
 }
 
 function stopTopProgress() {
+  _PROG_GEN++;
   if (_PROG_POLL) { clearInterval(_PROG_POLL); _PROG_POLL = null; }
   if (_PROG_TIMER) { clearInterval(_PROG_TIMER); _PROG_TIMER = null; }
 }
@@ -1823,6 +2419,8 @@ async function runLocalZipPath(zipPath) {
   btn.disabled = true;
   if (zbtn) zbtn.disabled = true;
   const fname = zipPath.split(/[\\/]/).pop() || zipPath;
+  resetWorkbenchForNewRun(`새 ZIP 파일(${fname})을 처음부터 검토 중입니다... (이전 검토 결과 초기화됨)`);
+  const myRunGen = _RUN_GEN;
   startTopProgress('1/4 단계 · ZIP 압축 해제 중...', fname);
   document.getElementById('statusPill').textContent = `ZIP 분석 중... (${fname})`;
   try {
@@ -1837,10 +2435,10 @@ async function runLocalZipPath(zipPath) {
     });
     const data = await res.json();
     if (!res.ok) throw new Error(data.error || 'ZIP 검토 실패');
+    if (myRunGen !== _RUN_GEN) return;
     applyReport(data);
     finishTopProgress(true, '검토 완료!', `엑셀 ${data.audited_excel_files.length}개 · CAD ${data.audited_cad_files.length}개 · 이슈 ${data.issues.length}건`);
-    const hRes = await apiFetch('/api/history');
-    refreshHistoryDropdown((await hRes.json()).runs || []);
+    await fetchModeHistory(APP_MODE);
   } catch (e) {
     finishTopProgress(false, 'ZIP 검토 중 오류 발생', e.message);
     alert('오류: ' + e.message);
@@ -1858,6 +2456,8 @@ async function runZipUpload(inputEl) {
   const zbtn = document.getElementById('zipBtn');
   btn.disabled = true;
   if (zbtn) zbtn.disabled = true;
+  resetWorkbenchForNewRun(`새 ZIP 파일(${file.name})을 처음부터 검토 중입니다... (이전 검토 결과 초기화됨)`);
+  const myRunGen = _RUN_GEN;
   startTopProgress('1/4 단계 · ZIP 전송 및 압축 해제 중...', `${file.name} (${(file.size / 1048576).toFixed(1)}MB)`);
   document.getElementById('statusPill').textContent = `ZIP 분석 중... (${file.name})`;
   try {
@@ -1873,10 +2473,10 @@ async function runZipUpload(inputEl) {
     });
     const data = await res.json();
     if (!res.ok) throw new Error(data.error || 'ZIP 검토 실패');
+    if (myRunGen !== _RUN_GEN) return;
     applyReport(data);
     finishTopProgress(true, '검토 완료!', `엑셀 ${data.audited_excel_files.length}개 · CAD ${data.audited_cad_files.length}개 · 이슈 ${data.issues.length}건`);
-    const hRes = await apiFetch('/api/history');
-    refreshHistoryDropdown((await hRes.json()).runs || []);
+    await fetchModeHistory(APP_MODE);
   } catch (e) {
     finishTopProgress(false, 'ZIP 검토 중 오류 발생', e.message);
     alert('오류: ' + e.message);
@@ -1893,16 +2493,27 @@ let FILTERED_ISSUES = [];
 
 function switchTab(t) {
   CURRENT_TAB = t;
-  document.getElementById('tabIssues').classList.toggle('active', t === 'issues');
-  document.getElementById('tabQty').classList.toggle('active', t === 'qty');
-  document.getElementById('tabCad').classList.toggle('active', t === 'cad');
-  document.getElementById('paneLeft').style.display = t === 'issues' ? 'flex' : 'none';
-  document.getElementById('paneRight').style.display = t === 'issues' ? 'block' : 'none';
-  document.getElementById('paneQty').style.display = t === 'qty' ? 'flex' : 'none';
-  document.getElementById('paneCad').style.display = t === 'cad' ? 'flex' : 'none';
+  const setAct = (id, on) => { const el = document.getElementById(id); if (el) el.classList.toggle('active', on); };
+  setAct('tabIssues', t === 'issues');
+  setAct('tabQty', t === 'qty');
+  setAct('tabCad', t === 'cad');
+  setAct('tabBoqDiff', t === 'boqDiff');
+  setAct('tabBoqCost', t === 'boqCost');
+  const setDisp = (id, v) => { const el = document.getElementById(id); if (el) el.style.display = v; };
+  setDisp('paneLeft', t === 'issues' ? 'flex' : 'none');
+  setDisp('paneRight', t === 'issues' ? 'block' : 'none');
+  setDisp('paneQty', t === 'qty' ? 'flex' : 'none');
+  setDisp('paneCad', t === 'cad' ? 'flex' : 'none');
+  setDisp('paneBoqDiff', t === 'boqDiff' ? 'flex' : 'none');
+  setDisp('paneBoqCost', t === 'boqCost' ? 'flex' : 'none');
 }
 
 function applyReport(data, opts = {}) {
+  const repMode = (data && data.review_mode === 'boq_qto') ? 'boq_qto' : 'qto_cad';
+  if (repMode !== APP_MODE) {
+    applyAppModeUI(repMode);
+    fetchModeHistory(repMode).catch(() => {});
+  }
   const prevRunId = ACTIVE_RUN_ID;
   REPORT = data;
   ACTIVE_RUN_ID = (REPORT.stats && REPORT.stats.run_id) ? REPORT.stats.run_id : null;
@@ -1910,6 +2521,10 @@ function applyReport(data, opts = {}) {
   if (isNewRun) {
     EXPANDED_GROUPS = {};
     DIFF_FILTER = '';
+    BOQ_DIFF_FILTER = '';
+    SELECTED_CAD_IDX = null;
+    const cadDrw = document.getElementById('cadPreviewDrawer');
+    if (cadDrw) cadDrw.style.display = 'none';
     if (REPORT.stats && REPORT.stats.diff_summary) {
       DIFF_STATE = Object.assign({ resolved_issues: [] }, REPORT.stats.diff_summary);
     } else {
@@ -1930,8 +2545,13 @@ function applyReport(data, opts = {}) {
       : (REPORT.issues.length ? REPORT.issues[0].issue_id : null);
     renderIssueList();
   }
-  renderQtyDashboard();
-  renderCadTables();
+  if (APP_MODE === 'boq_qto') {
+    renderBoqDiffTab();
+    renderBoqCostTab();
+  } else {
+    renderQtyDashboard();
+    renderCadTables();
+  }
   if (!opts.skipDetail) renderDetail();
   if (!opts.silent) {
     const ignCnt = (REPORT.stats && REPORT.stats.auto_ignored_count) || 0;
@@ -1959,16 +2579,27 @@ function renderQtyDashboard() {
   }
 
   const anoms = qa.anomalies || [];
-  if (badge) {
-    badge.innerHTML = anoms.length
-      ? `<span class="qty-pill ${anoms.some(a => a.level === '이상치') ? 'err' : 'warn'}" style="margin-left:4px;">이상치·확인 ${anoms.length}</span>`
-      : `<span class="qty-pill ok" style="margin-left:4px;">적정</span>`;
-  }
-
   const tots = qa.totals || {};
   const effLen = Number(qa.user_length_m || qa.detected_length_m || 0) || 0;
   const scaleNote = qa.scale_note || '';
   const perM = (v, d = 2) => (effLen > 0 && v > 0) ? `${fmtNum(v / effLen, d)}` : null;
+
+  // Per-meter live outlier check when user enters length (computed before badge & total verdict!)
+  const liveAnoms = [...anoms];
+  if (effLen >= 5 && qa.user_length_m && qa.user_length_m !== qa.detected_length_m) {
+    if (tots.concrete_m3 / effLen > 180) {
+      liveAnoms.push({ trade: '프로젝트 전체', level: '이상치', category: '연장대비 이상치', metric: `콘크리트 ${fmtNum(tots.concrete_m3 / effLen, 1)} ㎥/m`, message: `입력 연장(${effLen}m) 대비 m당 콘크리트가 매우 큽니다 — 연장 단위 또는 중복 집계 여부를 확인하세요.` });
+    }
+    if (tots.rebar_ton / effLen > 35) {
+      liveAnoms.push({ trade: '프로젝트 전체', level: '이상치', category: '연장대비 이상치', metric: `철근 ${fmtNum(tots.rebar_ton / effLen, 2)} ton/m`, message: `입력 연장(${effLen}m) 대비 m당 철근량이 매우 큽니다 — 단위(kg↔ton) 또는 연장 입력값을 확인하세요.` });
+    }
+  }
+
+  if (badge) {
+    badge.innerHTML = liveAnoms.length
+      ? `<span class="qty-pill ${liveAnoms.some(a => a.level === '이상치') ? 'err' : 'warn'}" style="margin-left:4px;">이상치·확인 ${liveAnoms.length}</span>`
+      : `<span class="qty-pill ok" style="margin-left:4px;">적정</span>`;
+  }
 
   const kpiHtml = `
     <div class="qty-kpis">
@@ -1998,17 +2629,6 @@ function renderQtyDashboard() {
         <div class="qs">${tots.shotcrete_m3 > 0 ? `숏크리트 ${fmtNum(tots.shotcrete_m3,1)}㎥ · ` : ''}${tots.waterproof_m2 > 0 ? `방수 ${fmtNum(tots.waterproof_m2,1)}㎡` : ''}${tots.pavement_m2 > 0 ? ` · 포장 ${fmtNum(tots.pavement_m2,1)}㎡` : ''}${tots.cad_rebar_total_ton > 0 ? ` · CAD철근 ${fmtNum(tots.cad_rebar_total_ton,1)}t` : ''}</div>
       </div>
     </div>`;
-
-  // Per-meter live outlier check when user enters length
-  const liveAnoms = [...anoms];
-  if (effLen >= 5 && qa.user_length_m && qa.user_length_m !== qa.detected_length_m) {
-    if (tots.concrete_m3 / effLen > 180) {
-      liveAnoms.push({ trade: '프로젝트 전체', level: '이상치', category: '연장대비 이상치', metric: `콘크리트 ${fmtNum(tots.concrete_m3 / effLen, 1)} ㎥/m`, message: `입력 연장(${effLen}m) 대비 m당 콘크리트가 매우 큽니다 — 연장 단위 또는 중복 집계 여부를 확인하세요.` });
-    }
-    if (tots.rebar_ton / effLen > 35) {
-      liveAnoms.push({ trade: '프로젝트 전체', level: '이상치', category: '연장대비 이상치', metric: `철근 ${fmtNum(tots.rebar_ton / effLen, 2)} ton/m`, message: `입력 연장(${effLen}m) 대비 m당 철근량이 매우 큽니다 — 단위(kg↔ton) 또는 연장 입력값을 확인하세요.` });
-    }
-  }
 
   const anomHtml = liveAnoms.length
     ? `<div class="qty-anom-box">${liveAnoms.map(a => `
@@ -2079,15 +2699,15 @@ function renderQtyDashboard() {
 
   pane.innerHTML = `
     <div class="qty-toolbar">
-      <label>📏 프로젝트 연장 (m):
+      <label data-help="qty_len">📏 프로젝트 연장 (m):
         <input type="number" id="qtyLenInput" min="0" step="0.1" value="${effLen > 0 ? effLen : ''}" placeholder="예: 250" style="width:110px;" />
       </label>
-      <label>🏗️ 규모·단면 메모 (선택):
+      <label data-help="qty_len">🏗️ 규모·단면 메모 (선택):
         <input type="text" id="qtyScaleInput" value="${esc(scaleNote)}" placeholder="예: 2열 박스 4.0×3.5m / 수직구 Φ10m 3개소" style="width:260px;" />
       </label>
-      <button class="btn btn-primary" style="padding:5px 12px;font-size:12px;" onclick="applyUserLength()">📐 연장·규모 반영</button>
+      <button class="btn btn-primary" data-help="qty_len" style="padding:5px 12px;font-size:12px;" onclick="applyUserLength()">📐 연장·규모 반영</button>
       <span style="font-size:11.5px;color:#64748b;">${esc(qa.length_source || '')}</span>
-      <button class="btn btn-outline" id="btnAiDeep" style="margin-left:auto;padding:5px 12px;font-size:12px;border-color:#818cf8;color:#3730a3;font-weight:700;" onclick="runAiDeepReview()">🤖 AI 시니어 감리 심층 진단</button>
+      <button class="btn btn-outline" id="btnAiDeep" data-help="ai_deep" style="margin-left:auto;padding:5px 12px;font-size:12px;border-color:#818cf8;color:#3730a3;font-weight:700;" onclick="runAiDeepReview()">🤖 AI 시니어 감리 심층 진단</button>
     </div>
 
     ${kpiHtml}
@@ -2127,7 +2747,7 @@ function renderQtyDashboard() {
               <td>${tots.rebar_ratio_kg_m3 ?? '-'}</td>
               <td>${tots.formwork_ratio_m2_m3 ?? '-'}</td>
               <td style="text-align:left;font-size:11.5px;">${effLen > 0 ? `콘 ${fmtNum(tots.concrete_m3 / effLen, 2)}㎥/m · 철 ${fmtNum(tots.rebar_ton / effLen, 3)}t/m` : '-'}</td>
-              <td>${anoms.length ? `<span class="qty-pill warn">확인 ${anoms.length}건</span>` : '<span class="qty-pill ok">적정</span>'}</td>
+              <td>${liveAnoms.length ? `<span class="qty-pill warn">확인 ${liveAnoms.length}건</span>` : '<span class="qty-pill ok">적정</span>'}</td>
             </tr>
             ${masterRowsHtml}
           </tbody>
@@ -2259,7 +2879,9 @@ function copyAiReviewText() {
   if (!txt) return;
   const clean = txt.replace(/\*\*/g, '').replace(/^#{1,4}\s+/gm, '');
   if (navigator.clipboard && navigator.clipboard.writeText) {
-    navigator.clipboard.writeText(clean).then(() => alert('AI 심층 진단 소견이 클립보드에 복사되었습니다.'));
+    navigator.clipboard.writeText(clean)
+      .then(() => alert('AI 심층 진단 소견이 클립보드에 복사되었습니다.'))
+      .catch(() => prompt('아래 텍스트를 복사하세요:', clean));
   } else {
     prompt('아래 텍스트를 복사하세요:', clean);
   }
@@ -2290,6 +2912,9 @@ async function runAiDeepReview() {
   const rawLen = document.getElementById('qtyLenInput')?.value.trim();
   const scaleNote = document.getElementById('qtyScaleInput')?.value.trim() || '';
   const lenVal = rawLen ? parseFloat(rawLen) : null;
+  if (rawLen && (isNaN(lenVal) || lenVal <= 0)) {
+    return alert('프로젝트 연장은 0보다 큰 숫자(m)로 입력해 주세요.');
+  }
   if (btn) { btn.disabled = true; btn.textContent = '🤖 AI 심층 진단 분석 중...'; }
   try {
     const res = await apiFetch('/api/ai_deep_review', {
@@ -2316,7 +2941,11 @@ async function runReview() {
   const pdir = document.getElementById('projectDir').value.trim();
   if (!pdir) return alert('폴더 경로를 입력하거나 [찾아보기]/[ZIP 검토]를 이용하세요.');
   const btn = document.getElementById('runBtn');
+  const zbtn = document.getElementById('zipBtn');
   btn.disabled = true;
+  if (zbtn) zbtn.disabled = true;
+  resetWorkbenchForNewRun('선택한 폴더를 처음부터 다시 검토 중입니다... (이전 검토 결과 완전 초기화됨)');
+  const myRunGen = _RUN_GEN;
   startTopProgress('1/4 단계 · 검토 시작 중...', pdir);
   document.getElementById('statusPill').textContent = '검토 실행 중...';
   try {
@@ -2331,26 +2960,39 @@ async function runReview() {
     });
     const data = await res.json();
     if (!res.ok) throw new Error(data.error || '실행 실패');
+    if (myRunGen !== _RUN_GEN) return;
     applyReport(data);
     finishTopProgress(true, '검토 완료!', `엑셀 ${data.audited_excel_files.length}개 · CAD ${data.audited_cad_files.length}개 · 이슈 ${data.issues.length}건`);
-    const hRes = await apiFetch('/api/history');
-    refreshHistoryDropdown((await hRes.json()).runs || []);
+    await fetchModeHistory(APP_MODE);
   } catch (e) {
     finishTopProgress(false, '검토 중 오류 발생', e.message);
     alert('오류: ' + e.message);
     document.getElementById('statusPill').textContent = '오류 발생';
   } finally {
     btn.disabled = false;
+    if (zbtn) zbtn.disabled = false;
   }
 }
 
 async function loadHistory(runId) {
   if (!runId) return;
+  const myRunGen = ++_RUN_GEN;
   document.getElementById('statusPill').textContent = '이력 불러오는 중...';
-  const res = await apiFetch('/api/history_load?id=' + encodeURIComponent(runId));
-  const data = await res.json();
-  if (!res.ok) return alert(data.error || '불러오기 실패');
-  applyReport(data);
+  try {
+    const res = await apiFetch('/api/history_load?id=' + encodeURIComponent(runId));
+    const data = await res.json();
+    if (!res.ok) {
+      document.getElementById('statusPill').textContent = '이력 불러오기 실패';
+      return alert(data.error || '불러오기 실패');
+    }
+    if (myRunGen !== _RUN_GEN) return;
+    applyReport(data);
+    const hsel = document.getElementById('historySelect');
+    if (hsel) hsel.value = String(runId);
+  } catch (e) {
+    document.getElementById('statusPill').textContent = '이력 불러오기 오류';
+    alert('이력 불러오기 오류: ' + e.message);
+  }
 }
 
 async function syncSharedRun(silent = false) {
@@ -2358,9 +3000,12 @@ async function syncSharedRun(silent = false) {
     if (!silent) alert('먼저 검토를 실행하거나 이력을 불러오세요.');
     return;
   }
+  const myRunGen = _RUN_GEN;
+  const targetRid = ACTIVE_RUN_ID;
   try {
-    const res = await apiFetch('/api/history_load?id=' + encodeURIComponent(String(ACTIVE_RUN_ID)));
+    const res = await apiFetch('/api/history_load?id=' + encodeURIComponent(String(targetRid)));
     const data = await res.json();
+    if (myRunGen !== _RUN_GEN || ACTIVE_RUN_ID !== targetRid) return;
     if (!res.ok) {
       if (!silent) alert(data.error || '동기화 실패');
       return;
@@ -2479,8 +3124,21 @@ async function copyCollabLink() {
 function updateKPIs() {
   if (!REPORT) return;
   const issues = REPORT.issues || [];
-  document.getElementById('kExcel').textContent = REPORT.audited_excel_files.length;
-  document.getElementById('kCad').textContent = REPORT.audited_cad_files.length;
+  if (APP_MODE === 'boq_qto') {
+    const st = REPORT.stats || {};
+    document.getElementById('kExcel').textContent = st.boq_file_count ?? 0;
+    document.getElementById('kCad').textContent = st.qto_file_count ?? 0;
+    const ba = REPORT.boq_analysis || {};
+    const t = ba.totals || {};
+    const imp = Number(t.net_cost_impact_krw || 0);
+    const impEl = document.getElementById('kCostImpact');
+    if (impEl) impEl.textContent = (imp > 0 ? '+' : '') + imp.toLocaleString('ko-KR') + '원';
+    const cEl = document.getElementById('boqCompCnt');
+    if (cEl) cEl.textContent = (ba.comparisons || []).length;
+  } else {
+    document.getElementById('kExcel').textContent = REPORT.audited_excel_files.length;
+    document.getElementById('kCad').textContent = REPORT.audited_cad_files.length;
+  }
   document.getElementById('kErr').textContent = issues.filter(i => i.severity === '확정오류').length;
   document.getElementById('kWarn').textContent = issues.filter(i => i.severity === '검토필요').length;
   document.getElementById('kAcc').textContent = issues.filter(i => i.accepted).length;
@@ -2504,6 +3162,11 @@ function updateKPIs() {
   setCnt('cntStDone', visibleBase.filter(i => i.status === '반영완료').length);
   setCnt('cntStExcl', visibleBase.filter(i => i.status === '제외').length);
   const myName = (document.getElementById('reviewerName').value || '').trim().toLowerCase();
+  if (MINE_ONLY && !myName) {
+    MINE_ONLY = false;
+    const mBtn = document.getElementById('mineFilterBtn');
+    if (mBtn) mBtn.classList.remove('active');
+  }
   setCnt('cntMine', myName ? visibleBase.filter(i => (i.assignee || '').trim().toLowerCase() === myName).length : 0);
 
   // Progress bar (반영완료 + 제외 = 처리 완료)
@@ -2683,6 +3346,11 @@ function renderIssueList() {
   const fDom = document.getElementById('fDomain') ? document.getElementById('fDomain').value : '';
   const q = document.getElementById('fSearch').value.trim().toLowerCase();
   const myName = (document.getElementById('reviewerName').value || '').trim().toLowerCase();
+  if (MINE_ONLY && !myName) {
+    MINE_ONLY = false;
+    const mBtn = document.getElementById('mineFilterBtn');
+    if (mBtn) mBtn.classList.remove('active');
+  }
 
   const filtered = REPORT.issues.filter(i => {
     if (CORE_ONLY && !isCoreIssue(i)) return false;
@@ -2733,12 +3401,13 @@ function renderIssueList() {
   // Grouped Accordion View ('cause' or 'file')
   const groups = [];
   const gMap = {};
+  const _normGrpU = u => String(u || '').trim().toLowerCase().replace(/㎥|m³/g, 'm3').replace(/㎡|m²/g, 'm2').replace(/tonf|톤/g, 'ton');
   filtered.forEach(i => {
     const info = VIEW_MODE === 'file'
       ? { key: 'file::' + (i.file_name || '기타'), label: i.file_name || '기타 파일' }
       : getCauseGroupInfo(i);
     if (!gMap[info.key]) {
-      gMap[info.key] = { key: info.key, label: info.label, items: [], files: new Set(), topSev: i.severity, diffSum: 0, hasNum: false, unit: '' };
+      gMap[info.key] = { key: info.key, label: info.label, items: [], files: new Set(), topSev: i.severity, diffSum: 0, hasNum: false, unit: '', units: new Set() };
       groups.push(gMap[info.key]);
     }
     const g = gMap[info.key];
@@ -2748,11 +3417,16 @@ function renderIssueList() {
     if (i.diff_value !== '' && i.diff_value !== null && !isNaN(Number(i.diff_value))) {
       g.diffSum += Number(i.diff_value);
       g.hasNum = true;
-      if (!g.unit && i.unit) g.unit = i.unit;
+      if (i.unit) {
+        if (!g.unit) g.unit = i.unit;
+        g.units.add(_normGrpU(i.unit));
+      }
     }
   });
   groups.sort((a, b) => ((sevRank[a.topSev] ?? 9) - (sevRank[b.topSev] ?? 9)) || (b.items.length - a.items.length));
 
+  // Align FILTERED_ISSUES to exact visual group order so ArrowUp/ArrowDown & fast-advance follow screen order
+  FILTERED_ISSUES = [];
   const htmlParts = [];
   _GROUP_KEYS.length = 0;
   _GROUP_ID_MAP.length = 0;
@@ -2768,7 +3442,7 @@ function renderIssueList() {
     const fileCntBadge = (VIEW_MODE === 'cause' && g.files.size > 1)
       ? `<span style="font-size:10.5px;color:#475569;font-weight:600;">· 파일 ${g.files.size}개</span>`
       : '';
-    const diffTxt = g.hasNum && Math.abs(g.diffSum) > 1e-6
+    const diffTxt = g.hasNum && g.units.size <= 1 && Math.abs(g.diffSum) > 1e-6
       ? `<span style="font-size:11px;color:#b91c1c;font-weight:700;">(${g.diffSum > 0 ? '+' : ''}${fmtNum(g.diffSum, 2)} ${esc(g.unit)})</span>`
       : '';
     htmlParts.push(`
@@ -2795,7 +3469,10 @@ function renderIssueList() {
         </td>
       </tr>`);
     if (isOpen) {
-      g.items.forEach(it => htmlParts.push(renderIssueRowHtml(it)));
+      g.items.forEach(it => {
+        FILTERED_ISSUES.push(it);
+        htmlParts.push(renderIssueRowHtml(it));
+      });
     }
   });
   tbody.innerHTML = htmlParts.join('');
@@ -2840,27 +3517,39 @@ function syncDetailStatusUI(it) {
 }
 
 async function updateIssueField(id, patch, opts = {}) {
-  const it = REPORT.issues.find(x => x.issue_id === id);
-  if (!it) return;
+  const it = REPORT && REPORT.issues.find(x => x.issue_id === id);
+  if (!it) return false;
   patch.issue_id = id;
   patch.updated_by = getReviewerName();
-  const res = await apiFetch('/api/update_issue', {
-    method: 'POST', headers: {'Content-Type': 'application/json'},
-    body: JSON.stringify(patch)
-  });
-  const data = await res.json();
-  if (data.issue) {
-    Object.assign(it, data.issue);
-  } else {
-    Object.assign(it, patch);
+  try {
+    const res = await apiFetch('/api/update_issue', {
+      method: 'POST', headers: {'Content-Type': 'application/json'},
+      body: JSON.stringify(patch)
+    });
+    const data = await res.json();
+    if (!res.ok) {
+      document.getElementById('statusPill').textContent = '저장 실패';
+      alert(data.error || '검수 내용 저장에 실패했습니다. 페이지를 새로고침 후 다시 시도해 주세요.');
+      return false;
+    }
+    if (data.issue) {
+      Object.assign(it, data.issue);
+    } else {
+      Object.assign(it, patch);
+    }
+    updateKPIs();
+    renderIssueList();
+    if (SELECTED_ID === id) {
+      if (opts.lightweight) syncDetailStatusUI(it);
+      else renderDetail();
+    }
+    document.getElementById('statusPill').textContent = opts.msg || '검수 내용 저장됨';
+    return true;
+  } catch (e) {
+    document.getElementById('statusPill').textContent = '저장 오류';
+    alert('검수 내용 저장 중 네트워크 오류: ' + e.message);
+    return false;
   }
-  updateKPIs();
-  renderIssueList();
-  if (SELECTED_ID === id) {
-    if (opts.lightweight) syncDetailStatusUI(it);
-    else renderDetail();
-  }
-  document.getElementById('statusPill').textContent = opts.msg || '검수 내용 저장됨';
 }
 
 function toggleFastAdvance(checked) {
@@ -2920,7 +3609,7 @@ function toggleIssueAccepted(id, checked) {
 
 function saveDetailEdits(id) {
   const statusVal = document.getElementById('stSelect').value;
-  updateIssueField(id, {
+  return updateIssueField(id, {
     instruction: document.getElementById('instBox').value,
     status: statusVal,
     accepted: statusVal !== '제외',
@@ -2931,18 +3620,28 @@ function saveDetailEdits(id) {
 
 async function aiPolish(id) {
   document.getElementById('statusPill').textContent = 'AI 문구 다듬기 요청 중...';
-  const res = await apiFetch('/api/ai_polish', {
-    method: 'POST', headers: {'Content-Type': 'application/json'},
-    body: JSON.stringify({issue_id: id})
-  });
-  const data = await res.json();
-  if (!res.ok) {
-    document.getElementById('statusPill').textContent = 'AI 설정 필요';
-    if (confirm((data.error || 'AI 설정이 필요합니다.') + '\n\n지금 설정 창을 여시겠습니까?')) openSettings();
-    return;
+  try {
+    const res = await apiFetch('/api/ai_polish', {
+      method: 'POST', headers: {'Content-Type': 'application/json'},
+      body: JSON.stringify({issue_id: id})
+    });
+    const data = await res.json();
+    if (!res.ok) {
+      document.getElementById('statusPill').textContent = 'AI 설정 필요';
+      if (confirm((data.error || 'AI 설정이 필요합니다.') + '\n\n지금 설정 창을 여시겠습니까?')) openSettings();
+      return;
+    }
+    // Guard against overwriting a different issue if user switched selection while waiting
+    if (SELECTED_ID === id && document.getElementById('instBox')) {
+      document.getElementById('instBox').value = data.text;
+      document.getElementById('statusPill').textContent = 'AI 문구 제안 완료 (저장 버튼을 누르세요)';
+    } else {
+      showToast('AI 문구 다듬기가 완료되었으나 다른 항목으로 이동되어 적용을 건너뛰었습니다.');
+    }
+  } catch (e) {
+    document.getElementById('statusPill').textContent = 'AI 요청 오류';
+    alert('AI 요청 오류: ' + e.message);
   }
-  document.getElementById('instBox').value = data.text;
-  document.getElementById('statusPill').textContent = 'AI 문구 제안 완료 (저장 버튼을 누르세요)';
 }
 
 const _SVG_STATE = {};
@@ -2968,8 +3667,21 @@ window.addEventListener('mouseup', () => {
 });
 
 window.addEventListener('keydown', e => {
+  if (e.key === 'F1') {
+    e.preventDefault();
+    const helpModal = document.getElementById('f1HelpModal');
+    const hoveredKey = getHoveredHelpKey();
+    if (helpModal && helpModal.classList.contains('open') && (!hoveredKey || hoveredKey === _CURRENT_F1_KEY)) {
+      closeF1Help();
+    } else {
+      showF1HelpForKey(hoveredKey || getDefaultHelpKeyForContext());
+    }
+    return;
+  }
   if (e.key === 'Escape') {
     closeExportMenu();
+    closeF1Help();
+    closeHistoryModal();
     closeCadZoomModal();
     closeExcelZoomModal();
     closeDiffModal();
@@ -3082,10 +3794,14 @@ function resetSvgHost(hostId) {
   _applySvgTransform(hostId);
 }
 
+let _CAD_SVG_SEQ = {};
+let _CAD_GEOM_SEQ = 0;
+let _XL_PREV_SEQ = {};
+
 function openCadZoomModal(sourceHostId, titleText) {
   const st = _SVG_STATE[sourceHostId];
-  const raw = (st && st.rawSvg) ? st.rawSvg : (document.getElementById(sourceHostId)?.innerHTML || '');
-  if (!raw) return;
+  const raw = (st && st.rawSvg) ? st.rawSvg : '';
+  if (!raw || raw.indexOf('<svg') < 0) return;
   document.getElementById('cadModalTitle').textContent = '📍 ' + (titleText || 'CAD 도면 크게 보기');
   document.getElementById('cadZoomModal').classList.add('open');
   initSvgPanZoom('cadModalHost');
@@ -3101,30 +3817,51 @@ function closeCadZoomModal() {
 async function loadCadSvgInto(containerId, params) {
   const el = document.getElementById(containerId);
   if (!el) return;
+  const seq = (_CAD_SVG_SEQ[containerId] || 0) + 1;
+  _CAD_SVG_SEQ[containerId] = seq;
   initSvgPanZoom(containerId);
   el.innerHTML = '<div style="padding:18px;text-align:center;color:#94a3b8;font-size:12px;">CAD 도면 SVG 렌더링 중...</div>';
-  const res = await apiFetch('/api/cad_svg?' + new URLSearchParams(params).toString());
-  const svgTxt = await res.text();
-  el.innerHTML = svgTxt;
-  if (_SVG_STATE[containerId]) _SVG_STATE[containerId].rawSvg = svgTxt;
-  resetSvgHost(containerId);
+  try {
+    const res = await apiFetch('/api/cad_svg?' + new URLSearchParams(params).toString());
+    const svgTxt = await res.text();
+    if (_CAD_SVG_SEQ[containerId] !== seq) return;
+    const curEl = document.getElementById(containerId);
+    if (!curEl) return;
+    curEl.innerHTML = res.ok ? svgTxt : '<div style="padding:14px;color:#fca5a5;font-size:12px;">CAD 도면 미리보기를 불러올 수 없습니다.</div>';
+    if (res.ok && _SVG_STATE[containerId]) _SVG_STATE[containerId].rawSvg = svgTxt;
+    resetSvgHost(containerId);
+  } catch (e) {
+    if (_CAD_SVG_SEQ[containerId] !== seq) return;
+    const curEl = document.getElementById(containerId);
+    if (curEl) curEl.innerHTML = `<div style="padding:14px;color:#fca5a5;font-size:12px;">CAD 로드 오류: ${esc(e.message)}</div>`;
+  }
 }
 
 async function loadCadGeom(fileName) {
   const box = document.getElementById('cadGeomBox');
   if (!box) return;
+  const seq = ++_CAD_GEOM_SEQ;
   box.style.display = 'block';
   box.innerHTML = '도면 치수·면적·블록 분석 중...';
-  const res = await apiFetch('/api/cad_geometry?file=' + encodeURIComponent(fileName));
-  const g = await res.json();
-  if (!res.ok) { box.innerHTML = esc(g.error || '분석 불가'); return; }
-  const dims = (g.dimensions_top || []).slice(0, 12).map(d => `<span class="badge b-info" style="margin:2px">${esc(d.value)} (${d.count})</span>`).join(' ');
-  const areas = (g.area_annotations || []).slice(0, 8).map(a => `<span class="badge b-ok" style="margin:2px">${esc(a.text)}</span>`).join(' ');
-  const blks = (g.block_counts || []).slice(0, 10).map(b => `<span class="badge b-warn" style="margin:2px">${esc(b.block)} ×${b.count}</span>`).join(' ');
-  box.innerHTML = `
-    <div><b>📐 주요 치수(${esc(g.dimension_source || 'DIM')}):</b> ${dims || '없음'}</div>
-    <div style="margin-top:4px"><b>🗺 면적 표기:</b> ${areas || '없음'} | 닫힌 폴리라인: <b>${g.closed_poly_count || 0}</b>개</div>
-    <div style="margin-top:4px"><b>🧱 주요 블록 개수:</b> ${blks || '없음'}</div>`;
+  try {
+    const res = await apiFetch('/api/cad_geometry?file=' + encodeURIComponent(fileName));
+    const g = await res.json();
+    if (seq !== _CAD_GEOM_SEQ) return;
+    const curBox = document.getElementById('cadGeomBox');
+    if (!curBox) return;
+    if (!res.ok) { curBox.innerHTML = esc(g.error || '분석 불가'); return; }
+    const dims = (g.dimensions_top || []).slice(0, 12).map(d => `<span class="badge b-info" style="margin:2px">${esc(d.value)} (${d.count})</span>`).join(' ');
+    const areas = (g.area_annotations || []).slice(0, 8).map(a => `<span class="badge b-ok" style="margin:2px">${esc(a.text)}</span>`).join(' ');
+    const blks = (g.block_counts || []).slice(0, 10).map(b => `<span class="badge b-warn" style="margin:2px">${esc(b.block)} ×${b.count}</span>`).join(' ');
+    curBox.innerHTML = `
+      <div><b>📐 주요 치수(${esc(g.dimension_source || 'DIM')}):</b> ${dims || '없음'}</div>
+      <div style="margin-top:4px"><b>🗺 면적 표기:</b> ${areas || '없음'} | 닫힌 폴리라인: <b>${g.closed_poly_count || 0}</b>개</div>
+      <div style="margin-top:4px"><b>🧱 주요 블록 개수:</b> ${blks || '없음'}</div>`;
+  } catch (e) {
+    if (seq !== _CAD_GEOM_SEQ) return;
+    const curBox = document.getElementById('cadGeomBox');
+    if (curBox) curBox.innerHTML = `도면 분석 오류: ${esc(e.message)}`;
+  }
 }
 
 const _XL_PREVIEW_STATE = {};
@@ -3223,15 +3960,21 @@ function toggleExcelFormulaMode(hostId) {
   _renderExcelGridInto(hostId);
 }
 
-async function loadExcelPreviewInto(hostId, issueId, wide) {
+async function loadExcelPreviewInto(hostId, issueId, wide, side = '') {
   const host = document.getElementById(hostId);
   if (!host) return;
+  const seq = (_XL_PREV_SEQ[hostId] || 0) + 1;
+  _XL_PREV_SEQ[hostId] = seq;
   host.innerHTML = '<div style="padding:18px;text-align:center;color:#64748b;font-size:12px;">엑셀 시트 위치 불러오는 중...</div>';
   try {
-    const res = await apiFetch('/api/excel_preview?issue_id=' + encodeURIComponent(issueId) + '&wide=' + (wide ? '1' : '0'));
+    const qs = 'issue_id=' + encodeURIComponent(issueId) + '&wide=' + (wide ? '1' : '0') + (side ? '&side=' + encodeURIComponent(side) : '');
+    const res = await apiFetch('/api/excel_preview?' + qs);
     const data = await res.json();
+    if (_XL_PREV_SEQ[hostId] !== seq) return;
+    const curHost = document.getElementById(hostId);
+    if (!curHost) return;
     if (!res.ok) {
-      host.innerHTML = `<div style="padding:14px;color:#64748b;font-size:12px;">${esc(data.error || '엑셀 미리보기를 표시할 수 없습니다.')}</div>`;
+      curHost.innerHTML = `<div style="padding:14px;color:#64748b;font-size:12px;">${esc(data.error || '엑셀 미리보기를 표시할 수 없습니다.')}</div>`;
       return;
     }
     _XL_PREVIEW_STATE[hostId] = {
@@ -3240,11 +3983,23 @@ async function loadExcelPreviewInto(hostId, issueId, wide) {
       selectedAddr: data.focus_cell ? data.focus_cell.addr : null,
       scrolledOnce: false,
       issueId,
+      side: side || '',
     };
     _renderExcelGridInto(hostId);
   } catch (e) {
-    host.innerHTML = `<div style="padding:14px;color:#b91c1c;font-size:12px;">미리보기 로드 오류: ${esc(e.message)}</div>`;
+    if (_XL_PREV_SEQ[hostId] !== seq) return;
+    const curHost = document.getElementById(hostId);
+    if (curHost) curHost.innerHTML = `<div style="padding:14px;color:#b91c1c;font-size:12px;">미리보기 로드 오류: ${esc(e.message)}</div>`;
   }
+}
+
+function switchExcelPreviewSide(issueId, side) {
+  _XL_CUR_SIDE = side || '';
+  const bBoq = document.getElementById('xlSideBoqBtn');
+  const bQto = document.getElementById('xlSideQtoBtn');
+  if (bBoq) { bBoq.style.background = _XL_CUR_SIDE === '' ? '#1f4e78' : '#fff'; bBoq.style.color = _XL_CUR_SIDE === '' ? '#fff' : '#1e293b'; }
+  if (bQto) { bQto.style.background = _XL_CUR_SIDE === 'qto' ? '#0f766e' : '#fff'; bQto.style.color = _XL_CUR_SIDE === 'qto' ? '#fff' : '#1e293b'; }
+  loadExcelPreviewInto('issueExcelHost', issueId, false, _XL_CUR_SIDE);
 }
 
 function openExcelZoomModal(issueId, titleText) {
@@ -3255,19 +4010,20 @@ function openExcelZoomModal(issueId, titleText) {
   const openBtn = document.getElementById('excelModalOpenBtn');
   if (openBtn) openBtn.style.display = (HEALTH && HEALTH.is_local_client) ? 'inline-block' : 'none';
   document.getElementById('excelZoomModal').classList.add('open');
-  loadExcelPreviewInto('excelModalHost', issueId, true);
+  loadExcelPreviewInto('excelModalHost', issueId, true, _XL_CUR_SIDE);
 }
 
 function closeExcelZoomModal() {
   document.getElementById('excelZoomModal').classList.remove('open');
 }
 
-async function openIssueExcelFile(issueId) {
+async function openIssueExcelFile(issueId, side = '') {
   const iid = issueId || _XL_MODAL_ISSUE_ID || SELECTED_ID;
   if (!iid) return;
+  const effSide = side || _XL_CUR_SIDE || '';
   const res = await apiFetch('/api/open_external', {
     method: 'POST', headers: {'Content-Type': 'application/json'},
-    body: JSON.stringify({ open_issue_file: iid }),
+    body: JSON.stringify({ open_issue_file: iid, side: effSide }),
   });
   if (!res.ok) {
     const d = await res.json().catch(() => ({}));
@@ -3285,9 +4041,15 @@ function renderDetail() {
   if (!it) return;
   const hasCadMeta = it.meta && it.meta.dxf_path;
   const isCadRelated = hasCadMeta || it.source === 'CAD' || it.source === 'CAD-EXCEL';
-  const isExcelRelated = (it.source === 'EXCEL' || it.source === 'CAD-EXCEL' || /\.(xlsx|xlsm|xls)$/i.test(it.file_name || ''));
+  const isExcelRelated = (it.source === 'EXCEL' || it.source === 'CAD-EXCEL' || it.source === 'BOQ' || it.source === 'BOQ-QTO' || /\.(xlsx|xlsm|xls)$/i.test(it.file_name || ''));
   const curSt = it.status || '검토중';
   const dm = it.meta || {};
+  _XL_CUR_SIDE = '';
+  const hasDualQto = Boolean(dm.qto_file_path && dm.qto_file_path !== it.file_path);
+  const costImpKrw = Number(dm.cost_impact_krw || 0);
+  const costBannerHtml = costImpKrw
+    ? `<div class="info-box warn" style="margin:8px 0 0;padding:6px 10px;font-size:12.5px;">💰 <b>예상 공사비 영향:</b> <b style="color:#b91c1c;">${costImpKrw > 0 ? '+' : ''}${costImpKrw.toLocaleString('ko-KR')}원</b>${dm.qto_file_name ? ` · 대응 수량산출서: <b>${esc(dm.qto_file_name)}</b> (${esc(dm.qto_sheet || '')}!${esc(dm.qto_location || '')})` : ''}</div>`
+    : '';
   let diffDetailHtml = '';
   if (dm.diff_status) {
     const dCls = dm.diff_status === '미반영' ? 'warn' : (dm.diff_status === '신규' ? 'blue' : 'ok');
@@ -3303,23 +4065,24 @@ function renderDetail() {
       <div id="detailUpdatedMeta" style="font-size:11px;color:#64748b;">${it.updated_by ? `최근수정: ${esc(it.updated_by)} (${esc(it.updated_at)})` : ''}</div>
     </div>
     ${diffDetailHtml}
+    ${costBannerHtml}
     <div class="detail-quickbar">
       <input type="hidden" id="stSelect" value="${esc(curSt)}" />
       <div>
-        <div class="status-pills" id="detailStatusPills">
+        <div class="status-pills" id="detailStatusPills" data-help="detail_status">
           <button type="button" class="st-btn st-pending ${curSt==='검토중'?'active':''}" data-st="검토중" onclick="setIssueStatus('${esc(it.issue_id)}','검토중',false,true)">⏳ 검토중</button>
           <button type="button" class="st-btn st-req ${curSt==='수정요청'?'active':''}" data-st="수정요청" onclick="setIssueStatus('${esc(it.issue_id)}','수정요청',false,true)">🔴 수정요청</button>
           <button type="button" class="st-btn st-done ${curSt==='반영완료'?'active':''}" data-st="반영완료" onclick="setIssueStatus('${esc(it.issue_id)}','반영완료',false,true)">✅ 반영완료</button>
           <button type="button" class="st-btn st-excl ${curSt==='제외'?'active':''}" data-st="제외" onclick="setIssueStatus('${esc(it.issue_id)}','제외',false,true)">❌ 제외</button>
         </div>
-        <div class="kb-hint">단축키: ↑↓ 이동 · <b>1</b> 요청 · <b>2</b> 완료 · <b>3</b> 제외 · <b>0</b> 검토중</div>
+        <div class="kb-hint">단축키: ↑↓ 이동 · <b>1</b> 요청 · <b>2</b> 완료 · <b>3</b> 제외 · <b>0</b> 검토중 · <b>F1</b> 도움말</div>
       </div>
       <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;">
         <div style="display:flex;align-items:center;gap:4px;">
           <span style="font-size:11.5px;color:#64748b;font-weight:600;">담당:</span>
           <input id="assigneeBox" value="${esc(it.assignee || '')}" placeholder="담당자 이름" style="width:98px;padding:4px 7px;border:1px solid var(--border);border-radius:5px;font-size:12px;" onchange="saveDetailEdits('${esc(it.issue_id)}')" />
         </div>
-        <label class="fast-chk" title="체크하면 요청/완료/제외 클릭 시 자동으로 다음 미검토 항목으로 넘어갑니다">
+        <label class="fast-chk" data-help="fast_advance" title="체크하면 요청/완료/제외 클릭 시 자동으로 다음 미검토 항목으로 넘어갑니다">
           <input type="checkbox" ${FAST_ADVANCE ? 'checked' : ''} onchange="toggleFastAdvance(this.checked)" /> ⚡ 연속검수
         </label>
       </div>
@@ -3338,17 +4101,18 @@ function renderDetail() {
         <textarea id="instBox">${esc(it.instruction)}</textarea>
         <div style="margin-top:6px;display:flex;gap:6px;flex-wrap:wrap;">
           <button class="btn btn-primary" onclick="saveDetailEdits('${esc(it.issue_id)}')">💾 메모·지시문 저장</button>
-          <button class="btn btn-purple" onclick="aiPolish('${esc(it.issue_id)}')">✨ AI 문구 다듬기</button>
-          <button class="btn btn-outline" style="border-color:#64748b;color:#334155;" onclick="registerIgnorePattern('${esc(it.issue_id)}')" title="이 현장(또는 전체)에서 의도된 예외라면 저장해 두고 다음 재검토부터 자동으로 제외합니다">🙈 다음에도 제외</button>
-          ${isCadRelated ? `<button class="btn btn-outline" onclick="loadCadGeom('${esc(it.file_name)}')">📐 도면 치수·블록 요약</button>` : ''}
+          <button class="btn btn-purple" data-help="ai_polish" onclick="aiPolish('${esc(it.issue_id)}')">✨ AI 문구 다듬기</button>
+          <button class="btn btn-outline" data-help="ignore_btn" style="border-color:#64748b;color:#334155;" onclick="registerIgnorePattern('${esc(it.issue_id)}')" title="이 현장(또는 전체)에서 의도된 예외라면 저장해 두고 다음 재검토부터 자동으로 제외합니다">🙈 다음에도 제외</button>
+          ${isCadRelated ? `<button class="btn btn-outline" data-help="cad_geom" onclick="loadCadGeom('${esc(it.file_name)}')">📐 도면 치수·블록 요약</button>` : ''}
         </div>
         <div id="cadGeomBox" class="geom-box" style="display:none"></div>
       </div>
     </div>
-    ${isExcelRelated ? `<div class="xl-box">
+    ${isExcelRelated ? `<div class="xl-box" data-help="excel_preview">
       <div class="svg-ctrl">
         <b style="font-size:12px;color:#166534;">📊 엑셀 해당 위치 미리보기 <span style="font-weight:400;color:#64748b;">(문제 셀 빨간색 강조 · 셀 클릭 시 수식 표시)</span></b>
         <div class="svg-ctrl-btns">
+          ${hasDualQto ? `<button id="xlSideBoqBtn" style="background:#1f4e78;color:#fff;" onclick="switchExcelPreviewSide('${esc(it.issue_id)}','')">📄 내역서</button><button id="xlSideQtoBtn" onclick="switchExcelPreviewSide('${esc(it.issue_id)}','qto')">📊 산출서</button>` : ''}
           <button id="issueExcelHost_modeBtn" onclick="toggleExcelFormulaMode('issueExcelHost')">ƒx 수식 보기</button>
           <button onclick="openExcelZoomModal('${esc(it.issue_id)}', '${esc(it.file_name)} | ${esc(it.sheet_or_drawing)} ! ${esc(it.location)}')">🔍 크게 보기</button>
           ${HEALTH && HEALTH.is_local_client ? `<button onclick="openIssueExcelFile('${esc(it.issue_id)}')">📂 엑셀 열기</button>` : ''}
@@ -3361,7 +4125,7 @@ function renderDetail() {
       </div>
       <div class="xl-grid-wrap" id="issueExcelHost"></div>
     </div>` : ''}
-    ${hasCadMeta ? `<div class="svg-box">
+    ${hasCadMeta ? `<div class="svg-box" data-help="cad_svg">
       <div class="svg-ctrl">
         <b style="font-size:12px;color:#1f4e78;">📍 CAD 도면 미리보기 <span style="font-weight:400;color:#64748b;">(휠 확대/축소 · 드래그 이동)</span></b>
         <div class="svg-ctrl-btns">
@@ -3477,14 +4241,22 @@ async function exportOrder() {
   const scope = _getSelectedExportScope();
   if (!_validateExportScope(scope)) return;
   document.getElementById('statusPill').textContent = '수정지시서 생성 중...';
-  const res = await apiFetch('/api/export_order', {
-    method: 'POST', headers: {'Content-Type': 'application/json'},
-    body: JSON.stringify({ scope }),
-  });
-  const data = await res.json();
-  if (!res.ok) return alert(data.error);
-  triggerDownload(data.download_url, '수정지시서 저장 완료');
-  alert('수정지시서 저장 완료 (다운로드 시작):\n' + data.path);
+  try {
+    const res = await apiFetch('/api/export_order', {
+      method: 'POST', headers: {'Content-Type': 'application/json'},
+      body: JSON.stringify({ scope }),
+    });
+    const data = await res.json();
+    if (!res.ok) {
+      document.getElementById('statusPill').textContent = '수정지시서 생성 실패';
+      return alert(data.error || '수정지시서 생성 실패');
+    }
+    triggerDownload(data.download_url, '수정지시서 저장 완료');
+    alert('수정지시서 저장 완료 (다운로드 시작):\n' + data.path);
+  } catch (e) {
+    document.getElementById('statusPill').textContent = '수정지시서 생성 오류';
+    alert('수정지시서 생성 오류: ' + e.message);
+  }
 }
 
 async function exportHtmlReport() {
@@ -3492,14 +4264,22 @@ async function exportHtmlReport() {
   const scope = _getSelectedExportScope();
   if (!_validateExportScope(scope)) return;
   document.getElementById('statusPill').textContent = '단일 HTML 공유 리포트 생성 중... (CAD SVG 포함)';
-  const res = await apiFetch('/api/export_html', {
-    method: 'POST', headers: {'Content-Type': 'application/json'},
-    body: JSON.stringify({ scope }),
-  });
-  const data = await res.json();
-  if (!res.ok) return alert(data.error);
-  triggerDownload(data.download_url, '공유 리포트(.html) 생성 완료');
-  alert('공유용 단일 HTML 리포트 저장 완료!\n이 파일 1개만 팀원에게 보내면 설치 없이 바로 열람할 수 있습니다:\n' + data.path);
+  try {
+    const res = await apiFetch('/api/export_html', {
+      method: 'POST', headers: {'Content-Type': 'application/json'},
+      body: JSON.stringify({ scope }),
+    });
+    const data = await res.json();
+    if (!res.ok) {
+      document.getElementById('statusPill').textContent = '공유 리포트 생성 실패';
+      return alert(data.error || '공유 리포트 생성 실패');
+    }
+    triggerDownload(data.download_url, '공유 리포트(.html) 생성 완료');
+    alert('공유용 단일 HTML 리포트 저장 완료!\n이 파일 1개만 팀원에게 보내면 설치 없이 바로 열람할 수 있습니다:\n' + data.path);
+  } catch (e) {
+    document.getElementById('statusPill').textContent = '공유 리포트 생성 오류';
+    alert('공유 리포트 생성 오류: ' + e.message);
+  }
 }
 
 async function exportAnnotated() {
@@ -3507,17 +4287,26 @@ async function exportAnnotated() {
   const scope = _getSelectedExportScope();
   if (!_validateExportScope(scope)) return;
   document.getElementById('statusPill').textContent = '원본보존 검토표시본 생성 중 (Excel COM)...';
-  const res = await apiFetch('/api/export_annotated', {
-    method: 'POST', headers: {'Content-Type': 'application/json'},
-    body: JSON.stringify({ scope }),
-  });
-  const data = await res.json();
-  if (!res.ok) return alert(data.error);
-  if (data.download_url) {
-    triggerDownload(data.download_url, `검토표시본 ${data.files.length}개 생성 완료`);
-    alert(`원본보존 검토표시본 ${data.files.length}개 생성 완료!\n폴더: ` + data.out_dir);
-  } else {
-    alert('선택한 출력 범위에 해당하는 엑셀 이슈가 없습니다.');
+  try {
+    const res = await apiFetch('/api/export_annotated', {
+      method: 'POST', headers: {'Content-Type': 'application/json'},
+      body: JSON.stringify({ scope }),
+    });
+    const data = await res.json();
+    if (!res.ok) {
+      document.getElementById('statusPill').textContent = '검토표시본 생성 실패';
+      return alert(data.error || '검토표시본 생성 실패');
+    }
+    if (data.download_url) {
+      triggerDownload(data.download_url, `검토표시본 ${data.files.length}개 생성 완료`);
+      alert(`원본보존 검토표시본 ${data.files.length}개 생성 완료!\n폴더: ` + data.out_dir);
+    } else {
+      document.getElementById('statusPill').textContent = '생성 대상 없음';
+      alert('선택한 출력 범위에 해당하는 엑셀 이슈가 없습니다.');
+    }
+  } catch (e) {
+    document.getElementById('statusPill').textContent = '검토표시본 생성 오류';
+    alert('검토표시본 생성 오류: ' + e.message);
   }
 }
 
@@ -3562,22 +4351,30 @@ async function runDiffComparison() {
   }
 
   document.getElementById('statusPill').textContent = '1차 vs 2차 재검토 비교 중...';
-  const res = await apiFetch('/api/diff_report', {
-    method: 'POST', headers: {'Content-Type': 'application/json'},
-    body: JSON.stringify(payload),
-  });
-  const data = await res.json();
-  if (!res.ok) return alert(data.error || '비교 실패');
+  try {
+    const res = await apiFetch('/api/diff_report', {
+      method: 'POST', headers: {'Content-Type': 'application/json'},
+      body: JSON.stringify(payload),
+    });
+    const data = await res.json();
+    if (!res.ok) {
+      document.getElementById('statusPill').textContent = '재검토 비교 실패';
+      return alert(data.error || '비교 실패');
+    }
 
-  DIFF_STATE = data.diff;
-  DIFF_FILTER = '';
-  closeDiffModal();
-  applyReport(data.report, { silent: true });
-  renderDiffBanner();
-  const c = DIFF_STATE.counts || {};
-  const msg = `🔄 비교 완료! 해결 ${c['해결됨']||0}건 · 미반영 ${c['미반영']||0}건 · 신규 ${c['신규']||0}건`;
-  document.getElementById('statusPill').textContent = msg;
-  showToast(msg, 4000);
+    DIFF_STATE = data.diff;
+    DIFF_FILTER = '';
+    closeDiffModal();
+    applyReport(data.report, { silent: true });
+    renderDiffBanner();
+    const c = DIFF_STATE.counts || {};
+    const msg = `🔄 비교 완료! 해결 ${c['해결됨']||0}건 · 미반영 ${c['미반영']||0}건 · 신규 ${c['신규']||0}건`;
+    document.getElementById('statusPill').textContent = msg;
+    showToast(msg, 4000);
+  } catch (e) {
+    document.getElementById('statusPill').textContent = '재검토 비교 오류';
+    alert('재검토 비교 오류: ' + e.message);
+  }
 }
 
 function setDiffFilter(df) {
@@ -3758,24 +4555,35 @@ async function exportQtoJson() {
   if (SELECTED_ID && document.getElementById('stSelect') && document.getElementById('instBox')) {
     await saveDetailEdits(SELECTED_ID);
   }
-  if (HEALTH && HEALTH.is_local_client) {
-    document.getElementById('statusPill').textContent = '검토 저장 위치 선택 중...';
-    const res = await apiFetch('/api/save_review_file', {method: 'POST'});
-    const data = await res.json();
-    if (!res.ok) return alert(data.error || '저장 실패');
-    if (data.cancelled) {
-      document.getElementById('statusPill').textContent = '로컬 DB 자동 저장됨';
+  try {
+    if (HEALTH && HEALTH.is_local_client) {
+      document.getElementById('statusPill').textContent = '검토 저장 위치 선택 중...';
+      const res = await apiFetch('/api/save_review_file', {method: 'POST'});
+      const data = await res.json();
+      if (!res.ok) {
+        document.getElementById('statusPill').textContent = '저장 실패';
+        return alert(data.error || '저장 실패');
+      }
+      if (data.cancelled) {
+        document.getElementById('statusPill').textContent = '로컬 DB 자동 저장됨';
+        return;
+      }
+      document.getElementById('statusPill').textContent = '검토 파일 저장 완료';
+      alert('검토사항이 파일로 저장되었습니다!\n(언제든 [📂 불러오기 / 병합]으로 다시 열 수 있습니다)\n\n저장 위치: ' + data.path);
       return;
     }
-    document.getElementById('statusPill').textContent = '검토 파일 저장 완료';
-    alert('검토사항이 파일로 저장되었습니다!\n(언제든 [📂 불러오기 / 병합]으로 다시 열 수 있습니다)\n\n저장 위치: ' + data.path);
-    return;
+    const res = await apiFetch('/api/export_qto_json', {method: 'POST'});
+    const data = await res.json();
+    if (!res.ok) {
+      document.getElementById('statusPill').textContent = '저장 실패';
+      return alert(data.error || '저장 실패');
+    }
+    triggerDownload(data.download_url, '검토 파일(.qto.json) 저장 완료');
+    alert('검토사항 파일 저장 완료:\n' + data.path);
+  } catch (e) {
+    document.getElementById('statusPill').textContent = '저장 오류';
+    alert('검토 파일 저장 오류: ' + e.message);
   }
-  const res = await apiFetch('/api/export_qto_json', {method: 'POST'});
-  const data = await res.json();
-  if (!res.ok) return alert(data.error);
-  triggerDownload(data.download_url, '검토 파일(.qto.json) 저장 완료');
-  alert('검토사항 파일 저장 완료:\n' + data.path);
 }
 
 async function mergeQtoJson(inputEl) {
@@ -4041,6 +4849,10 @@ function onAiProviderChange(resetModel) {
   }
 
   if (resetModel) {
+    const keyEl = document.getElementById('aiKey');
+    if (keyEl && keyEl.value.trim().startsWith('****')) {
+      keyEl.value = '';
+    }
     populateAiModelDropdown(prov, '');
   }
 }
@@ -4225,6 +5037,711 @@ async function deletePackUI(packId, packName) {
   renderPackManagerList(PACKS_LIST);
 }
 
+/* ==================== BOQ <-> QTO Dedicated Mode (B-1) ==================== */
+function _formatPathListDisplay(paths) {
+  if (!paths || !paths.length) return '';
+  if (paths.length === 1) return paths[0];
+  const first = paths[0].split(/[\\/]/).pop() || paths[0];
+  return `${first} 외 ${paths.length - 1}개`;
+}
+
+async function pickBoqFiles(kind) {
+  const title = kind === 'boq' ? '내역서 엑셀 파일 선택 (복수 선택 가능)' : '수량산출서 엑셀 파일 선택 (복수 선택 가능)';
+  document.getElementById('statusPill').textContent = '파일 선택 창 대기 중...';
+  try {
+    const res = await apiFetch('/api/pick_excel_files', {
+      method: 'POST', headers: {'Content-Type': 'application/json'},
+      body: JSON.stringify({ title }),
+    });
+    const data = await res.json();
+    const paths = data.paths || [];
+    if (!paths.length) {
+      document.getElementById('statusPill').textContent = '취소됨';
+      return;
+    }
+    BOQ_AUTO_DIR = '';
+    if (kind === 'boq') {
+      BOQ_SEL_PATHS = paths;
+      document.getElementById('boqPathsInput').value = _formatPathListDisplay(paths);
+    } else {
+      QTO_SEL_PATHS = paths;
+      document.getElementById('qtoPathsInput').value = _formatPathListDisplay(paths);
+    }
+    document.getElementById('statusPill').textContent = `${kind === 'boq' ? '내역서' : '수량산출서'} ${paths.length}개 선택됨`;
+  } catch (e) {
+    alert('파일 선택 오류: ' + e.message);
+  }
+}
+
+async function pickBoqFolder(kind) {
+  document.getElementById('statusPill').textContent = '폴더 선택 창 대기 중...';
+  try {
+    const res = await apiFetch('/api/pick_folder', { method: 'POST' });
+    const data = await res.json();
+    if (!data.path) {
+      document.getElementById('statusPill').textContent = '취소됨';
+      return;
+    }
+    BOQ_AUTO_DIR = '';
+    if (kind === 'boq') {
+      BOQ_SEL_PATHS = [data.path];
+      document.getElementById('boqPathsInput').value = data.path;
+    } else {
+      QTO_SEL_PATHS = [data.path];
+      document.getElementById('qtoPathsInput').value = data.path;
+    }
+    document.getElementById('statusPill').textContent = `${kind === 'boq' ? '내역서' : '수량산출서'} 폴더 선택됨`;
+  } catch (e) {
+    alert('폴더 선택 오류: ' + e.message);
+  }
+}
+
+async function pickBoqAutoFolder() {
+  document.getElementById('statusPill').textContent = '통합 폴더 선택 대기 중...';
+  try {
+    const pRes = await apiFetch('/api/pick_folder', { method: 'POST' });
+    const pData = await pRes.json();
+    if (!pData.path) {
+      document.getElementById('statusPill').textContent = '취소됨';
+      return;
+    }
+    document.getElementById('statusPill').textContent = '내역서·수량산출서 자동 분류 중...';
+    const cRes = await apiFetch('/api/boq_classify', {
+      method: 'POST', headers: {'Content-Type': 'application/json'},
+      body: JSON.stringify({ folder: pData.path }),
+    });
+    const cData = await cRes.json();
+    if (!cRes.ok) return alert(cData.error || '자동 분류 실패');
+    BOQ_AUTO_DIR = pData.path;
+    BOQ_SEL_PATHS = cData.boq_files || [];
+    QTO_SEL_PATHS = cData.qto_files || [];
+    document.getElementById('boqPathsInput').value = _formatPathListDisplay(BOQ_SEL_PATHS);
+    document.getElementById('qtoPathsInput').value = _formatPathListDisplay(QTO_SEL_PATHS);
+    showToast(`📁 자동 분류 완료: 내역서 ${BOQ_SEL_PATHS.length}개 · 수량산출서 ${QTO_SEL_PATHS.length}개`);
+    document.getElementById('statusPill').textContent = `자동 분류됨 (내역 ${BOQ_SEL_PATHS.length} / 산출 ${QTO_SEL_PATHS.length})`;
+  } catch (e) {
+    alert('자동 분류 오류: ' + e.message);
+  }
+}
+
+async function runBoqReview() {
+  const bTxt = (document.getElementById('boqPathsInput')?.value || '').trim();
+  const qTxt = (document.getElementById('qtoPathsInput')?.value || '').trim();
+  const boqPaths = BOQ_SEL_PATHS.length ? BOQ_SEL_PATHS : (bTxt ? [bTxt] : []);
+  const qtoPaths = QTO_SEL_PATHS.length ? QTO_SEL_PATHS : (qTxt ? [qTxt] : []);
+  if (!boqPaths.length && !BOQ_AUTO_DIR) {
+    return alert('먼저 [📄 파일 / 📂 폴더]로 내역서를 선택하거나 [📁 통합폴더 자동분류]를 눌러주세요.');
+  }
+  const btn = document.getElementById('runBoqBtn');
+  if (btn) btn.disabled = true;
+  resetWorkbenchForNewRun('내역서와 수량산출서를 처음부터 대조·검산 중입니다... (이전 검토 결과 완전 초기화됨)');
+  const myRunGen = _RUN_GEN;
+  startTopProgress('1/4 단계 · 내역서↔수량 검토 시작 중...', _formatPathListDisplay(boqPaths) || BOQ_AUTO_DIR);
+  document.getElementById('statusPill').textContent = '내역서↔수량 검토 중...';
+  try {
+    const res = await apiFetch('/api/run_boq', {
+      method: 'POST', headers: {'Content-Type': 'application/json'},
+      body: JSON.stringify({
+        boq_paths: boqPaths,
+        qto_paths: qtoPaths,
+        auto_dir: boqPaths.length ? '' : BOQ_AUTO_DIR,
+        print_area_only: document.getElementById('boqPrintAreaOnly').checked,
+      }),
+    });
+    const data = await res.json();
+    if (!res.ok) throw new Error(data.error || '내역서 검토 실패');
+    if (myRunGen !== _RUN_GEN) return;
+    applyReport(data);
+    finishTopProgress(true, '내역서↔수량 검토 완료!', `내역 ${(data.stats||{}).boq_file_count||0}개 · 산출 ${(data.stats||{}).qto_file_count||0}개 · 이슈 ${data.issues.length}건`);
+    await fetchModeHistory('boq_qto');
+  } catch (e) {
+    finishTopProgress(false, '내역서 검토 중 오류 발생', e.message);
+    alert('오류: ' + e.message);
+    document.getElementById('statusPill').textContent = '오류 발생';
+  } finally {
+    if (btn) btn.disabled = false;
+  }
+}
+
+function setBoqDiffFilter(f) {
+  BOQ_DIFF_FILTER = f;
+  renderBoqDiffTab();
+}
+
+function renderBoqDiffTab() {
+  const pane = document.getElementById('paneBoqDiff');
+  if (!pane) return;
+  const ba = (REPORT && REPORT.boq_analysis) ? REPORT.boq_analysis : null;
+  if (!ba || !ba.comparisons) {
+    pane.innerHTML = '<div class="empty">내역서와 수량산출서를 선택하고 [▶ 내역↔수량 검토 실행]을 누르면 항목별 대조표가 표시됩니다.</div>';
+    return;
+  }
+  const comps = ba.comparisons || [];
+  const t = ba.totals || {};
+  const fk = v => (v === null || v === undefined || v === '') ? '-' : Number(v).toLocaleString('ko-KR');
+  const fq = v => (v === null || v === undefined || v === '') ? '-' : Number(v).toLocaleString('ko-KR', { maximumFractionDigits: 3 });
+
+  const filtered = comps.filter(c => {
+    if (!BOQ_DIFF_FILTER) return true;
+    if (BOQ_DIFF_FILTER === 'err') return ['수량불일치', '단위불일치'].includes(c.status);
+    if (BOQ_DIFF_FILTER === 'miss') return c.status === '내역누락';
+    if (BOQ_DIFF_FILTER === 'unv') return c.status === '근거미확인';
+    if (BOQ_DIFF_FILTER === 'ok') return ['일치', '일치(단위환산)'].includes(c.status);
+    return true;
+  });
+
+  const pillCls = st => {
+    if (['수량불일치', '단위불일치', '내역누락'].includes(st)) return 'bp-err';
+    if (st === '근거미확인') return 'bp-warn';
+    if (['일치', '일치(단위환산)'].includes(st)) return 'bp-ok';
+    return 'bp-muted';
+  };
+
+  pane.innerHTML = `
+    <div class="qty-toolbar" style="justify-content:space-between;">
+      <div style="display:flex;gap:6px;flex-wrap:wrap;align-items:center;">
+        <button type="button" class="st-chip ${BOQ_DIFF_FILTER===''?'active':''}" onclick="setBoqDiffFilter('')">전체 <span class="cnt">${comps.length}</span></button>
+        <button type="button" class="st-chip ${BOQ_DIFF_FILTER==='err'?'active':''}" onclick="setBoqDiffFilter('err')">🔴 불일치·단위오류 <span class="cnt">${(t.mismatch_count||0)+(t.unit_mismatch_count||0)}</span></button>
+        <button type="button" class="st-chip ${BOQ_DIFF_FILTER==='miss'?'active':''}" onclick="setBoqDiffFilter('miss')">🚨 내역누락 <span class="cnt">${t.boq_missing_count||0}</span></button>
+        <button type="button" class="st-chip ${BOQ_DIFF_FILTER==='unv'?'active':''}" onclick="setBoqDiffFilter('unv')">🟡 근거미확인 <span class="cnt">${t.unverified_count||0}</span></button>
+        <button type="button" class="st-chip ${BOQ_DIFF_FILTER==='ok'?'active':''}" onclick="setBoqDiffFilter('ok')">✅ 일치 <span class="cnt">${t.matched_ok_count||0}</span></button>
+      </div>
+      <span style="font-size:11.5px;color:#475569;">내역서: <b>${esc((ba.files&&ba.files.boq_files||[]).join(', '))}</b> · 산출서: <b>${esc((ba.files&&ba.files.qto_files||[]).join(', ')||'미선택')}</b></span>
+    </div>
+    <div class="qty-tbl-wrap">
+      <table class="qty-tbl">
+        <thead>
+          <tr>
+            <th>공종</th>
+            <th style="text-align:left;">품명 / 규격</th>
+            <th>단위</th>
+            <th>산출서 수량</th>
+            <th>내역서 수량</th>
+            <th>수량 차이</th>
+            <th>내역 단가(원)</th>
+            <th>금액 영향(원)</th>
+            <th>판정</th>
+          </tr>
+        </thead>
+        <tbody>
+          ${filtered.length ? filtered.map(c => `
+            <tr title="내역: ${esc(c.boq_ref)} / 산출: ${esc(c.qto_ref)}">
+              <td>${esc(c.trade)}</td>
+              <td style="text-align:left;"><b>${esc(c.item_name)}</b><div style="font-size:10.5px;color:#64748b;">내역: ${esc(c.boq_ref)} | 산출: ${esc(c.qto_ref)}</div></td>
+              <td style="text-align:center;">${esc(c.boq_unit !== '-' ? c.boq_unit : c.qto_unit)}</td>
+              <td>${fq(c.qto_qty)}</td>
+              <td>${fq(c.boq_qty)}</td>
+              <td style="font-weight:700;color:${c.diff_qty && Math.abs(c.diff_qty)>1e-6 ? '#b91c1c' : '#334155'};">${c.diff_qty !== null && c.diff_qty !== undefined ? (c.diff_qty > 0 ? '+' : '') + fq(c.diff_qty) : '-'}</td>
+              <td>${c.unit_price ? fk(c.unit_price) : '-'}</td>
+              <td style="font-weight:700;color:${c.cost_impact_krw ? '#b91c1c' : '#166534'};">${c.cost_impact_krw ? (c.cost_impact_krw > 0 ? '+' : '') + fk(c.cost_impact_krw) : '-'}</td>
+              <td><span class="boq-pill ${pillCls(c.status)}">${esc(c.status)}</span></td>
+            </tr>`).join('') : '<tr><td colspan="9" class="empty">해당 조건의 대조 항목이 없습니다.</td></tr>'}
+        </tbody>
+      </table>
+    </div>`;
+}
+
+function renderBoqCostTab() {
+  const pane = document.getElementById('paneBoqCost');
+  if (!pane) return;
+  const ba = (REPORT && REPORT.boq_analysis) ? REPORT.boq_analysis : null;
+  if (!ba) {
+    pane.innerHTML = '<div class="empty">내역서↔수량 검토 완료 후 공종별 공사비·단가 요약이 표시됩니다.</div>';
+    return;
+  }
+  const t = ba.totals || {};
+  const trs = ba.trade_summary || [];
+  const conflicts = ba.price_conflicts || [];
+  const fk = v => Number(v || 0).toLocaleString('ko-KR');
+
+  pane.innerHTML = `
+    <div class="qty-kpis">
+      <div class="qty-kpi">
+        <div class="ql">총 내역 합계금액</div>
+        <div class="qv">${fk(t.total_boq_amount)} <span style="font-size:12px;">원</span></div>
+        <div class="qs">검토 내역 항목 ${t.boq_item_count || 0}건</div>
+      </div>
+      <div class="qty-kpi">
+        <div class="ql">수량오류 순 금액영향</div>
+        <div class="qv" style="color:${t.net_cost_impact_krw ? '#b91c1c' : '#166534'};">${(t.net_cost_impact_krw || 0) > 0 ? '+' : ''}${fk(t.net_cost_impact_krw)} <span style="font-size:12px;">원</span></div>
+        <div class="qs">절대 변동합: ${fk(t.abs_cost_impact_krw)}원</div>
+      </div>
+      <div class="qty-kpi">
+        <div class="ql">내역 ↔ 수량 정합 현황</div>
+        <div class="qv">${t.matched_ok_count || 0} <span style="font-size:12px;color:#166534;">일치</span> / ${(t.mismatch_count || 0) + (t.unit_mismatch_count || 0)} <span style="font-size:12px;color:#b91c1c;">불일치</span></div>
+        <div class="qs">내역누락 ${t.boq_missing_count || 0}건 · 근거미확인 ${t.unverified_count || 0}건</div>
+      </div>
+      <div class="qty-kpi">
+        <div class="ql">동일 품목 단가 이원화</div>
+        <div class="qv" style="color:${conflicts.length ? '#9c6500' : '#166534'};">${conflicts.length}건</div>
+        <div class="qs">일위대가 참조 단가 ${t.unit_price_ref_count || 0}건 대조</div>
+      </div>
+    </div>
+
+    <div>
+      <div class="qty-sec-title"><span>💰 공종별 내역 금액 및 수량오류 금액 영향</span></div>
+      <div class="qty-tbl-wrap">
+        <table class="qty-tbl">
+          <thead>
+            <tr><th>공종</th><th>내역 항목 수</th><th>내역 합계금액 (원)</th><th>불일치 건수</th><th>예상 금액영향 (원)</th></tr>
+          </thead>
+          <tbody>
+            ${trs.map(x => `<tr>
+              <td><b>${esc(x.trade)}</b></td>
+              <td>${x.item_count}</td>
+              <td>${fk(x.boq_amount)}</td>
+              <td style="color:${x.mismatch_count ? '#b91c1c' : '#166534'};font-weight:700;">${x.mismatch_count}</td>
+              <td style="color:${x.cost_impact_krw ? '#b91c1c' : '#166534'};font-weight:700;">${x.cost_impact_krw > 0 ? '+' : ''}${fk(x.cost_impact_krw)}</td>
+            </tr>`).join('')}
+          </tbody>
+        </table>
+      </div>
+    </div>
+
+    <div>
+      <div class="qty-sec-title"><span>⚖️ 동일 품목·규격 단가 이원화(불일치) 현황</span></div>
+      ${conflicts.length ? `<div class="qty-tbl-wrap"><table class="qty-tbl">
+        <thead><tr><th style="text-align:left;">품명 / 규격</th><th>단위</th><th>적용 개소</th><th>최저 단가(원)</th><th>최고 단가(원)</th><th>단가 차이(원)</th><th style="text-align:left;">위치 비교</th></tr></thead>
+        <tbody>${conflicts.map(c => `<tr>
+          <td style="text-align:left;"><b>${esc(c.item_name)}</b></td>
+          <td style="text-align:center;">${esc(c.unit)}</td>
+          <td>${c.count}곳</td>
+          <td>${fk(c.min_price)}</td>
+          <td style="color:#b91c1c;font-weight:700;">${fk(c.max_price)}</td>
+          <td style="color:#b91c1c;font-weight:700;">+${fk(c.diff_price)}</td>
+          <td style="text-align:left;font-size:11px;color:#475569;">${esc(c.min_ref)} vs ${esc(c.max_ref)}</td>
+        </tr>`).join('')}</tbody>
+      </table></div>` : '<div class="qty-anom-card ok"><b>✅ 동일 품목·규격에 단가가 다르게 적용된 항목이 없습니다.</b></div>'}
+    </div>`;
+}
+
+/* ==================== Context-Sensitive Hover + F1 Feature Help ==================== */
+const F1_HELP_CATALOG = {
+  mode_switch: {
+    title: '⇄ 검토 모드 전환 (수량↔도면 / 내역서↔수량)',
+    summary: '두 가지 검토 모드를 완전히 분리해 전환합니다. 모드를 바꾸면 화면·이력·분석 엔진·결과 파일이 깔끔하게 분리되어 서로 섞이지 않습니다.',
+    how: '• [📐 수량↔도면 모드]: 엑셀 수량산출서 수식·규격·물량 분석 및 CAD 도면 KS 검산\n• [💰 내역서↔수량 모드]: 내역서 금액·단가 검산 및 수량산출서 대비 물량 불일치·공사비 영향(원) 산출',
+    tip: '모드 전환 시 이전 검토 화면과 세션은 자동으로 안전하게 초기화됩니다.'
+  },
+  boq_input: {
+    title: '📄 내역서 파일 / 폴더 선택',
+    summary: '검토할 설계내역서·공사내역서·일위대가·단가산출서 엑셀 파일(또는 내역서 폴더)을 지정합니다.',
+    how: '• [📄 파일]: 내역서 엑셀 1개 또는 여러 개를 직접 선택합니다.\n• [📂 폴더]: 내역서가 들어 있는 폴더 전체를 선택합니다.',
+    tip: '같은 엑셀 안에 일위대가·단가산출서 시트가 함께 들어 있으면 자동으로 단가 교차 검산까지 수행합니다.'
+  },
+  qto_input: {
+    title: '📊 수량산출서 파일 / 폴더 선택',
+    summary: '내역서와 수량을 대조할 수량산출서(집계표) 엑셀 파일 또는 폴더를 지정합니다.',
+    how: '• [📊 파일]: 수량산출서 엑셀 1개 이상을 직접 선택합니다.\n• [📂 폴더]: 수량산출서 폴더 전체를 선택합니다.',
+    tip: '수량산출서를 비워 두고 내역서만 선택해도 내역서 자체 금액 산술·단가 누락·단가 이원화 검산을 실행할 수 있습니다.'
+  },
+  boq_auto_dir: {
+    title: '📁 통합폴더 자동분류',
+    summary: '내역서와 수량산출서가 한 폴더 안에 섞여 있을 때 파일명과 시트 헤더(단가·금액 열)를 분석해 내역서와 수량산출서를 자동으로 분류해 줍니다.',
+    how: '폴더 1개만 선택하면 상단 내역서/수량산출서 칸이 자동으로 채워집니다. 확인 후 바로 [▶ 내역↔수량 검토 실행]을 누르세요.',
+    tip: '자동 분류 결과를 바꾸고 싶으면 옆 [📄 파일] 버튼으로 원하는 파일만 다시 지정할 수 있습니다.'
+  },
+  run_boq_btn: {
+    title: '▶ 내역↔수량 검토 실행',
+    summary: '선택한 내역서와 수량산출서를 처음부터 새로 대조해 금액 산술 오류, 단가 누락, 수량 불일치·단위 오류, 예상 공사비 영향(원), 단가 이원화를 일괄 검출합니다.',
+    how: '실행 즉시 이전 검토 결과와 캐시는 완전히 초기화되므로 수정된 엑셀로 바꾼 뒤 재실행해도 이전 오류가 남지 않습니다.',
+    tip: '검토 완료 후 [📊 내역서 ↔ 수량 대조표]와 [💰 공사비·단가 요약] 탭에서 전체 현황을 확인하세요.'
+  },
+  kpi_cost: {
+    title: '💰 예상 금액영향 (원)',
+    summary: '내역서와 수량산출서 간 수량 불일치·단위 오류로 인해 발생하는 공사비 순 변동 금액(차이수량 × 내역단가) 합계입니다.',
+    how: '양수(+)는 내역서가 산출서보다 과다 계상된 금액, 음수(-)는 과소 계상된 금액을 의미합니다.',
+    tip: '세부 공종별 내역은 [💰 공사비·단가 요약] 탭에서 확인할 수 있습니다.'
+  },
+  tab_boq_diff: {
+    title: '📊 내역서 ↔ 수량 대조표 탭',
+    summary: '내역서 항목과 수량산출서 항목을 1:1 매칭해 산출수량·내역수량·차이·내역단가·금액영향(원)·판정을 한 표로 보여줍니다.',
+    how: '상단 필터 칩([불일치·단위오류], [내역누락], [근거미확인], [일치])으로 원하는 항목만 빠르게 모아 볼 수 있습니다.',
+    tip: '수정지시서(.xlsx)와 공유 리포트(.html)에도 이 대조표가 그대로 포함됩니다.'
+  },
+  tab_boq_cost: {
+    title: '💰 공사비 · 단가 요약 탭',
+    summary: '공종별 내역 합계금액, 수량 오류로 인한 예상 금액영향, 그리고 동일 품목·규격에 단가가 다르게 적용된 이원화 목록을 한눈에 보여줍니다.',
+    how: '금액 영향이 큰 공종부터 우선 검토하고, 단가 이원화 표에서 최저/최고 적용 위치를 바로 비교하세요.',
+    tip: '원본 파일은 읽기 전용으로만 열람하며 절대 수정하지 않습니다.'
+  },
+  f1_guide: {
+    title: '💡 기능별 빠른 도움말 (마우스 올리고 F1)',
+    summary: '궁금한 버튼·입력창·탭·필터 위에 마우스 커서를 올려 둔 상태에서 키보드 F1 키를 누르면 그 기능의 상세 설명이 바로 열립니다.',
+    how: '1) 아무 버튼이나 영역 위에 마우스를 올리면 오른쪽 아래에 [💡 F1 · 기능명 설명 보기] 안내가 살짝 뜹니다.\n2) 그 상태에서 키보드 F1 키를 누르면 이 설명 창이 열립니다.\n3) 닫을 때는 F1 또는 ESC 키를 누르세요.',
+    tip: '전체 흐름과 자주 묻는 질문은 오른쪽 아래 [📖 전체 사용법] 또는 상단 [❓ 사용법]에서 보실 수 있습니다.'
+  },
+  reviewer_name: {
+    title: '👤 내 이름(선택)',
+    summary: '팀 협업 시 누가 상태를 바꾸고 메모를 남겼는지 기록하는 본인 이름 칸입니다.',
+    how: '이름을 한 번 입력해 두면 이 PC에 기억되며, 수정지시서와 [👤 내 담당만] 필터에 자동으로 연동됩니다.',
+    tip: '혼자 검토하실 때는 비워 두셔도 모든 기능이 정상 작동합니다.'
+  },
+  help_btn: {
+    title: '❓ 전체 사용법',
+    summary: '프로그램 3단계 시작 방법, 결과 파일 종류(수정지시서·공유리포트·검토표시본) 차이, 자주 묻는 질문을 한눈에 볼 수 있습니다.',
+    how: '처음이거나 버튼별 역할이 헷갈릴 때 눌러 보세요.',
+    tip: '특정 버튼 하나만 빠르게 알고 싶다면 그 버튼에 마우스를 올리고 F1을 누르는 편이 더 빠릅니다.'
+  },
+  settings_btn: {
+    title: '⚙️ 선택 설정 (AI · 맞춤 규칙 · 반복 예외 · 용량 정리)',
+    summary: 'AI 심층 진단 연결, 우리 팀 맞춤 누락 체크 규칙 추가, 반복 오탐 자동 제외 목록 관리, 임시 변환 캐시 정리를 수행합니다.',
+    how: '필요할 때만 열어서 설정하세요. 기본 엑셀·CAD·물량 검토는 설정을 전혀 건드리지 않아도 오프라인으로 100% 작동합니다.',
+    tip: '[🧹 용량 정리] 탭은 변환 캐시만 지우며 원본 파일·검토 이력·output 결과물은 건드리지 않습니다.'
+  },
+  project_dir: {
+    title: '📂 검토 폴더 경로',
+    summary: '검토할 프로젝트 폴더의 위치입니다. 하위 폴더에 있는 엑셀(.xlsx/.xlsm/.xls)과 CAD 도면(.dwg/.dxf)을 자동으로 모두 찾습니다.',
+    how: '오른쪽 [📂 찾아보기] 버튼으로 폴더를 고르거나 탐색기 주소를 직접 붙여넣은 뒤 [▶ 검토 실행]을 누르세요.',
+    tip: '리비전 파일(_v1, _v2, _rev2 등)이 같이 있으면 자동으로 최신 버전만 선별해 검토합니다.'
+  },
+  browse_btn: {
+    title: '📂 찾아보기 (폴더 선택)',
+    summary: '내 PC에서 수량산출서와 도면이 들어 있는 프로젝트 폴더를 선택합니다.',
+    how: '폴더를 고른 뒤 [▶ 검토 실행]을 누르세요. 수정한 엑셀로 파일을 교체한 뒤 다시 실행하면 이전 검토 화면과 캐시는 완전히 초기화되어 최신 파일만 검토됩니다.',
+    tip: '원본 파일은 읽기 전용으로만 열람하며 절대 수정하지 않습니다.'
+  },
+  zip_btn: {
+    title: '📦 ZIP 검토',
+    summary: '수량산출서와 도면이 압축된 .zip 파일을 압축 풀기 과정 없이 바로 선택해 검토합니다.',
+    how: 'ZIP 파일을 고르면 임시 폴더에 안전하게 풀고 즉시 검토를 시작합니다. 사내 협업으로 접속한 팀원 PC에서도 ZIP으로 바로 검토할 수 있습니다.',
+    tip: '새 ZIP을 올리면 이전 검토 화면과는 완전히 격리되어 새로 시작됩니다.'
+  },
+  pack_group: {
+    title: '📋 공종 기준 팩 선택',
+    summary: '기본 KS 철근·형강·수식 검토 외에 전력구·교량·팀 맞춤 누락 체크 규칙을 추가로 적용할지 선택합니다.',
+    how: '해당 프로젝트 공종에 맞는 항목을 체크한 상태로 [▶ 검토 실행]을 누르세요.',
+    tip: '[⚙️ 설정 → 우리 팀 맞춤 체크 규칙]에서 현장 전용 규칙을 한국어로 쉽게 추가할 수 있습니다.'
+  },
+  include_cad: {
+    title: '📐 CAD 포함 체크박스',
+    summary: 'DWG/DXF 도면의 철근·형강 재료표 KS 단위중량 검산, 도면↔엑셀 이기 오류 대조, 도면 SVG 위치 표시를 함께 실행합니다.',
+    how: '엑셀 수량산출서만 빠르게 다시 확인할 때는 체크를 해제하면 수 초 만에 초고속 검토가 끝납니다.',
+    tip: 'DWG 파일은 최초 1회만 자동 변환(캐시)되며, 파일이 바뀌지 않으면 다음부터는 즉시 재사용합니다.'
+  },
+  print_area_only: {
+    title: '🖨️ 인쇄영역한정 체크박스',
+    summary: '숨김 시트·숨김 행·숨김 열과 엑셀 인쇄영역 바깥의 임시 작업 메모를 검토 대상에서 제외해 오탐을 줄입니다.',
+    how: '평소에는 켜 두는 것을 권장합니다. 단, 숨김 행·열이 SUM 합계에 몰래 포함된 오류는 켜진 상태에서도 정확히 잡아냅니다.',
+    tip: '인쇄영역 바깥 셀까지 전부 검사해야 하는 특수 양식일 때만 꺼서 사용하세요.'
+  },
+  run_btn: {
+    title: '▶ 검토 실행',
+    summary: '선택한 폴더의 엑셀 수식·규격·물량과 CAD 도면을 처음부터 완전히 새로 검토합니다.',
+    how: '클릭 즉시 이전 검토 결과·메모리 캐시·미리보기 캐시가 모두 초기화되므로, 수정된 엑셀로 바꾼 뒤 재검토할 때 이전 결과 찌꺼기가 절대 남지 않습니다.',
+    tip: '1차 검토와 수정본을 비교하고 싶다면 새 검토 완료 후 [🔄 재검토 비교] 버튼을 누르세요.'
+  },
+  kpi_files: {
+    title: '📄 검토된 엑셀 / CAD 파일 수',
+    summary: '이번 검토에서 실제로 분석된 엑셀 파일 개수와 CAD 도면 개수입니다.',
+    how: '백업·구버전(_old, 이전 리비전) 파일은 중복 검토를 막기 위해 자동 제외됩니다.',
+    tip: '특정 파일이 빠졌다면 파일명에 old/backup/구버전 등이 들어 있는지 확인해 보세요.'
+  },
+  kpi_err: {
+    title: '🔴 확정오류 카드 (클릭 필터)',
+    summary: '수식 에러(#REF!/#VALUE!), 숨김행 합산, KS 단위중량 오기, 산출식 불일치 등 즉시 수정이 필요한 오류 건수입니다.',
+    how: '이 카드를 클릭하면 좌측 목록에서 [확정오류]만 모아 볼 수 있고, 한 번 더 클릭하면 필터가 해제됩니다.',
+    tip: '검토 시간이 촉박할 때는 빨간색 확정오류부터 우선 처리하세요.'
+  },
+  kpi_warn: {
+    title: '🟡 검토필요 카드 (클릭 필터)',
+    summary: 'SUM 범위 누락 의심, 수식열 직접 숫자 입력, 단위 혼용, 도면↔엑셀 차이 등 담당자 확인이 필요한 항목 건수입니다.',
+    how: '카드를 클릭하면 [검토필요] 항목만 필터링됩니다. 확인 후 의도된 설계라면 [❌ 제외]로 처리하세요.',
+    tip: '반복되는 의도적 예외는 상세 화면의 [🙈 다음에도 제외]로 등록할 수 있습니다.'
+  },
+  kpi_acc: {
+    title: '✅ 채택 / 반영완료 현황',
+    summary: '수정지시서에 포함될 [채택] 항목 수와 설계 수정이 끝난 [반영완료] 항목 수를 보여줍니다.',
+    how: '좌측 목록 체크박스나 상세 화면 상태 버튼으로 항목을 분류하면 실시간으로 집계됩니다.',
+    tip: '[❌ 제외] 처리한 항목은 자동으로 채택이 해제되어 수정지시서에서 빠집니다.'
+  },
+  history_select: {
+    title: '🕒 검토 이력 바로 열기',
+    summary: '이전 검토 결과들은 자동으로 저장되어, 다시 검토를 돌리지 않고도 클릭 한 번으로 즉시 불러와 이어서 작업할 수 있습니다.',
+    how: '드롭다운에서 이전 검토 건을 고르면 당시 상태·담당자·메모까지 그대로 열립니다.',
+    tip: '오래된 이력을 지우거나 화면을 비우려면 바로 옆 [🗑️ 이력 관리] 버튼을 누르세요.'
+  },
+  history_mgr: {
+    title: '🗑️ 이력 관리 (이전 검토 삭제 · 화면 비우기)',
+    summary: '저장된 이전 검토 이력을 개별 삭제하거나 한 번에 전체 삭제하고, 현재 열려 있는 검토 화면을 깨끗하게 비울 수 있습니다.',
+    how: '• [🧹 현재 화면 비우기]: 화면의 이전 검토 결과만 즉시 초기화합니다.\n• [🗑️ 저장된 이전 이력 전체 삭제]: 프로그램 내부에 저장된 이전 검토 이력을 모두 삭제합니다.\n• 개별 행의 [🗑️ 삭제]: 원하는 이전 검토 1건만 골라 삭제합니다.',
+    tip: '원본 엑셀·CAD 파일과 output 폴더에 내보낸 수정지시서/리포트는 절대 삭제되지 않습니다.'
+  },
+  export_order: {
+    title: '📥 수정지시서 (.xlsx) 저장',
+    summary: '검수한 항목을 깔끔한 A4 인쇄용 엑셀 수정지시서(요약·상세·CAD 검산·물량 분석 포함)로 생성해 저장합니다.',
+    how: '기본값은 [채택 전체]이며, [📤 내보내기 ▾]에서 [🔴 수정요청만]이나 [🚨 재검토 미반영+신규만]으로 범위를 좁혀 출력할 수도 있습니다.',
+    tip: '저장된 파일은 output 폴더에 생성되며 브라우저에서도 자동 다운로드됩니다.'
+  },
+  export_menu: {
+    title: '📤 내보내기 메뉴 & 출력 범위 선택',
+    summary: '출력 대상 범위(채택 전체 / 수정요청만 / 미처리만 / 재검토 미반영+신규 / 전체)를 정하고 수정지시서·공유 HTML·원본보존 검토표시본을 생성합니다.',
+    how: '1) 상단 드롭다운에서 출력할 범위를 선택하세요.\n2) 원하는 파일 형식 버튼을 누르면 output 폴더에 자동 저장됩니다.',
+    tip: '팀원·설계사에게 가장 빠르게 보내려면 [🌐 공유 리포트 (.html)]를 추천합니다.'
+  },
+  export_html: {
+    title: '🌐 공유 리포트 (.html)',
+    summary: '오류 목록, 엑셀 근거, CAD 도면 빨간색 위치 표시, 공종별 물량 요약까지 하나의 HTML 파일로 묶어 저장합니다.',
+    how: '생성된 .html 파일 1개만 메신저나 이메일로 보내면, 받는 사람 PC에 프로그램이 없어도 더블클릭만으로 그대로 열람할 수 있습니다.',
+    tip: '인터넷이 끊긴 폐쇄망 환경에서도 100% 열립니다.'
+  },
+  export_annotated: {
+    title: '📥 원본보존 검토표시본 (Excel)',
+    summary: '원본 엑셀의 서식·수식·그림(WMF)을 그대로 유지한 복사본을 만들고, 오류가 있는 셀에 노란/빨간 색칠과 검토 메모를 자동으로 달아줍니다.',
+    how: '원본 파일은 절대 수정하지 않고 output/검토표시본_... 폴더에 복사본과 ZIP을 새로 생성합니다.',
+    tip: '이 기능은 PC에 Microsoft Excel이 설치되어 있어야 동작합니다.'
+  },
+  open_out: {
+    title: '📂 결과폴더 열기 (output)',
+    summary: '생성된 수정지시서(.xlsx), 공유 리포트(.html), 검토표시본이 저장되는 output 폴더를 윈도우 탐색기로 바로 엽니다.',
+    how: '내보내기 후 저장 위치를 찾기 어려울 때 클릭하세요.',
+    tip: '내보낸 파일들은 프로그램 이력을 삭제해도 output 폴더에 그대로 안전하게 남아 있습니다.'
+  },
+  tab_issues: {
+    title: '📋 검토 이슈 목록 & 팀 검수 탭',
+    summary: '엑셀 수식·규격·도면 대조에서 검출된 모든 이슈를 좌측 목록에서 고르고, 우측에서 엑셀 셀 미리보기·CAD 도면·메모·상태를 관리하는 메인 화면입니다.',
+    how: '키보드 ↑↓ 화살표로 항목을 빠르게 넘기고, 숫자키 1(수정요청)·2(반영완료)·3(제외)·0(검토중)으로 즉시 체크할 수 있습니다.',
+    tip: '처음 검토할 때는 [🎯 핵심만 보기]와 [📦 동일 원인 묶기]를 활용하면 작업 속도가 3배 이상 빨라집니다.'
+  },
+  tab_qty: {
+    title: '📊 공종별 물량·타당성 탭',
+    summary: '콘크리트·철근·거푸집·토공·강재 등 주요 자재를 공종별로 자동 집계하고, 철근비·거푸집비·토공 수지·총괄표 불일치 같은 이상치를 진단합니다.',
+    how: '프로젝트 연장(m)을 입력하면 m당 단가/물량 원단위까지 즉시 계산되며, AI 설정 시 [🤖 AI 시니어 감리 심층 진단]도 실행할 수 있습니다.',
+    tip: '각 공종 행에 마우스를 올리면 집계에 사용된 시트명과 상세 진단 이유를 확인할 수 있습니다.'
+  },
+  tab_cad: {
+    title: '📐 CAD 재료표 KS 검산 탭',
+    summary: '도면 내 철근표·강재 재료표에서 추출한 직경/규격별 단위중량과 총중량을 KS 표준(KS D 3504, KS D 3502 등)과 자동 대조합니다.',
+    how: '표의 아무 행을 클릭하면 오른쪽 서랍에 해당 CAD 도면 위치가 빨간색 강조로 바로 열리며, 휠 확대·드래그 이동·더블클릭 전체화면이 가능합니다.',
+    tip: '↑↓ 키보드 화살표로 재료표 행을 넘기며 도면을 연속 확인할 수 있습니다.'
+  },
+  diff_btn: {
+    title: '🔄 재검토 비교 (1차 검토 vs 현재 수정본)',
+    summary: '설계사가 수정해 온 2차 수량산출서를 새로 검토한 뒤, 이전(1차) 검토와 자동 대조해 해결됨 / 미반영 / 신규 발생 / 기존 제외 승계를 판정합니다.',
+    how: '1) 수정본 폴더를 [▶ 검토 실행]으로 완전히 새로 검토합니다.\n2) 이 버튼을 눌러 비교할 1차 검토 이력(또는 .qto.json 파일)을 선택하세요.',
+    tip: '파일명의 _v2, 날짜 변경이나 행 번호가 몇 줄 밀린 경우에도 자동으로 매칭합니다.'
+  },
+  save_qto: {
+    title: '💾 검토 저장 (.qto.json)',
+    summary: '현재 검토 결과와 체크 상태·담당자·팀 메모·수정지시 문구를 파일 1개로 저장합니다.',
+    how: '다른 PC로 옮겨 이어서 작업하거나, 팀원에게 전달해 각자 검수한 뒤 다시 [📂 불러오기 / 병합]으로 합칠 때 사용합니다.',
+    tip: '일반 로컬 작업은 프로그램 내부 이력에도 자동 저장됩니다.'
+  },
+  load_merge: {
+    title: '📂 불러오기 / 병합 (.qto.json)',
+    summary: '저장해 둔 .qto.json 파일을 열거나, 현재 열려 있는 검토 결과에 팀원이 작업한 상태·메모를 하나로 병합합니다.',
+    how: '현재 화면이 비어 있으면 바로 불러오고, 이미 검토가 열려 있으면 [새로 열기] 또는 [팀원 검수 내용 병합] 중 선택할 수 있습니다.',
+    tip: '병합 시 팀원끼리 서로 다른 항목에 남긴 메모가 유실되지 않고 안전하게 합쳐집니다.'
+  },
+  collab_link: {
+    title: '🔗 사내 실시간 협업 링크',
+    summary: '같은 사내망(LAN) 팀원에게 주소만 보내면 설치 없이 웹 브라우저로 바로 접속해 함께 검수할 수 있는 협업 링크를 복사합니다.',
+    how: '버튼을 누르면 협업 서버가 켜지고 주소가 클립보드에 복사됩니다. 이 프로그램을 닫으면 협업 서버도 자동 종료됩니다.',
+    tip: '팀원은 내 PC 폴더 경로에 접근할 수 없도록 보안 처리되어 있으며, 공유된 검토 건만 함께 검수합니다.'
+  },
+  sync_btn: {
+    title: '🔄 동기화 / ⏱ 자동 동기화',
+    summary: '협업 링크로 함께 검수 중인 팀원이 변경한 상태·담당자·메모를 최신 내용으로 불러옵니다.',
+    how: '[🔄 동기화]는 지금 즉시 갱신하고, 옆의 [⏱ 자동]을 켜두면 15초마다 팀원 변경사항을 자동으로 반영합니다.',
+    tip: '새로 [▶ 검토 실행]을 시작하면 이전 협업 자동동기화는 안전하게 자동 해제됩니다.'
+  },
+  view_mode: {
+    title: '📄 목록 / 📦 동일 원인 묶기 / 📁 파일별 묶기',
+    summary: '이슈 목록을 보는 방식을 전환합니다.',
+    how: '• [📄 목록]: 심각도와 증감량 순으로 한 줄씩 봅니다.\n• [📦 동일 원인 묶기]: 같은 오류 원인끼리 묶어 [일괄요청·일괄완료·일괄제외]를 한 번에 처리합니다.\n• [📁 파일별 묶기]: 파일 단위로 묶어 담당자를 일괄 배정할 때 편리합니다.',
+    tip: '묶음 헤더를 클릭하면 접고 펼칠 수 있습니다.'
+  },
+  core_mode: {
+    title: '🎯 핵심만 보기 / 🔍 전체(정밀) 보기',
+    summary: '처음 검토할 때 물량·금액에 직접 영향을 주는 핵심 오류만 먼저 보여주고, 단순 소수점/반올림 참고 알림은 잠시 숨겨줍니다.',
+    how: '핵심 항목을 먼저 끝낸 뒤 버튼을 한 번 더 눌러 [전체(정밀) 보기]로 세부 항목까지 마저 확인하세요.',
+    tip: '숨겨진 세부 건수가 버튼 괄호 안에 표시되므로 누락될 걱정이 없습니다.'
+  },
+  mini_prog: {
+    title: '📈 처리 진행률',
+    summary: '현재 표시 중인 이슈 중 [반영완료] 또는 [제외]로 결론이 난 비율을 보여줍니다.',
+    how: '검토가 끝날수록 초록색 막대가 100%로 채워집니다.',
+    tip: '상단 상태 칩 [⏳ 검토중]을 누르면 아직 판단하지 않은 항목만 골라 볼 수 있습니다.'
+  },
+  domain_filter: {
+    title: '🏷️ 업무 영역 필터',
+    summary: '수식·집계 / 규격·단위·중량 / 도면↔엑셀 / 물량·총괄표 / 반올림·참고 등 영역별로 이슈를 모아 봅니다.',
+    how: '담당 파트에 맞는 영역만 골라 집중 검수할 때 유용합니다.',
+    tip: '상단 검색창·상태 칩과 조합해서 사용할 수 있습니다.'
+  },
+  search_box: {
+    title: '🔎 통합 검색창',
+    summary: '파일명, 시트명, 셀 위치, 오류 유형, 공종명, 담당자, 팀 메모 내용을 실시간으로 검색합니다.',
+    how: '예: "교대", "D25", "홍길동", "#REF" 등을 입력하면 일치하는 항목만 즉시 걸러집니다.',
+    tip: '검색을 풀려면 입력 내용을 지우세요.'
+  },
+  status_filter: {
+    title: '📌 상태별 빠른 필터 칩',
+    summary: '전체 / 검토중 / 수정요청 / 반영완료 / 제외 상태별로 항목을 한 번에 걸러 봅니다.',
+    how: '각 칩 옆의 숫자로 남은 건수를 바로 확인하고 클릭해 전환하세요.',
+    tip: '목록 각 행의 [요청 / ✓완료 / 제외] 버튼으로도 즉시 상태를 바꿀 수 있습니다.'
+  },
+  mine_filter: {
+    title: '👤 내 담당만 보기',
+    summary: '우측 상단 [👤 내 이름(선택)]에 입력한 본인 이름으로 배정된 항목만 모아 봅니다.',
+    how: '팀 단위로 파일·공종을 나눠 검수할 때 내 몫만 집중 처리할 수 있습니다.',
+    tip: '먼저 오른쪽 위 [👤 내 이름(선택)] 칸에 본인 이름을 입력해 두세요.'
+  },
+  detail_status: {
+    title: '✅ 이슈 상태 빠른 체크 (단축키 1/2/3/0)',
+    summary: '선택한 이슈를 검토중 / 수정요청 / 반영완료 / 제외 중 하나로 지정합니다.',
+    how: '• 🔴 수정요청 (키 1): 설계사에 수정 요청할 항목 (수정지시서 포함)\n• ✅ 반영완료 (키 2): 수정 반영이 확인된 항목\n• ❌ 제외 (키 3): 의도된 설계 또는 오탐 (수정지시서 자동 제외)\n• ⏳ 검토중 (키 0): 아직 확인 중',
+    tip: '오른쪽 [⚡ 연속검수]를 켜면 상태를 누르자마자 다음 미검토 항목으로 자동 이동합니다.'
+  },
+  fast_advance: {
+    title: '⚡ 빠른 연속 검수',
+    summary: '상태 버튼(수정요청·반영완료·제외)이나 숫자 단축키를 누르면 자동으로 다음 [검토중] 항목으로 바로 넘어가는 기능입니다.',
+    how: '이슈가 수십 건 이상일 때 체크해 두면 마우스 이동 없이 빠르게 연속 검수할 수 있습니다.',
+    tip: '설정 상태는 이 PC에 자동 기억됩니다.'
+  },
+  ai_polish: {
+    title: '✨ AI 문구 다듬기',
+    summary: '자동 생성된 수정지시 문구를 설계사/발주처에 바로 제출할 수 있는 공손하고 명확한 공문체로 다듬어 줍니다.',
+    how: '문구가 마음에 들면 [💾 메모·지시문 저장]을 눌러 반영하세요.',
+    tip: '[⚙️ 설정 → AI 심층 진단]에서 Gemini/OpenAI/Ollama를 연결한 경우에만 동작하며, 기본 검토에는 필수가 아닙니다.'
+  },
+  ignore_btn: {
+    title: '🙈 다음에도 제외 (반복 예외 기억)',
+    summary: '이 현장 특성상 의도된 표기이거나 반복 오탐인 항목을 예외 패턴으로 저장해, 다음 재검토부터 자동으로 [제외] 처리합니다.',
+    how: '현재 프로젝트에만 적용할지, 모든 프로젝트에 적용할지 선택하고 간단한 사유를 남기면 됩니다.',
+    tip: '등록한 예외는 [⚙️ 설정 → 🙈 반복 예외(오탐) 관리]에서 언제든 확인·삭제할 수 있습니다.'
+  },
+  cad_geom: {
+    title: '📐 도면 치수·블록 요약',
+    summary: '해당 CAD 도면에 적힌 주요 치수, 면적 표기, 닫힌 폴리라인 수, 블록(심볼) 개수를 추출해 보여줍니다.',
+    how: '도면에서 수량 산출 근거 치수나 개소 수를 빠르게 교차 확인할 때 클릭하세요.',
+    tip: '도면을 캐드 프로그램으로 열지 않고도 핵심 수치 요약을 바로 볼 수 있습니다.'
+  },
+  excel_preview: {
+    title: '📊 엑셀 해당 위치 미리보기',
+    summary: '오류가 검출된 엑셀 시트의 해당 셀 주변을 빨간색 강조로 바로 보여줍니다.',
+    how: '• 아무 셀이나 클릭하면 위 수식 입력줄(fx)에 수식과 계산값이 뜹니다.\n• [ƒx 수식 보기]: 시트 전체를 수식 모드로 전환합니다.\n• [🔍 크게 보기]: 넓은 전체화면으로 봅니다.\n• [📂 엑셀 열기]: 내 PC의 실제 원본 엑셀 파일을 엽니다.',
+    tip: '수정된 엑셀로 파일을 바꾼 뒤 [▶ 검토 실행]을 다시 누르면 미리보기 캐시도 즉시 새로고침됩니다.'
+  },
+  cad_svg: {
+    title: '📍 CAD 도면 미리보기',
+    summary: '오류가 발견된 CAD 도면의 정확한 좌표 위치와 해당 행을 빨간색으로 강조해 보여줍니다.',
+    how: '• 마우스 휠: 확대/축소\n• 마우스 드래그: 도면 이동\n• 더블클릭 또는 [🔍 크게 보기]: 전체화면으로 확대',
+    tip: 'AutoCAD가 설치되어 있지 않은 PC에서도 도면 오류 위치를 바로 확인할 수 있습니다.'
+  },
+  qty_len: {
+    title: '📏 프로젝트 연장 · 규모 입력',
+    summary: '노선 연장(m)과 구조물 규모 메모를 입력하면 전체 및 공종별 m당 콘크리트·철근·토공 원단위를 즉시 계산하고 연장 대비 이상치를 진단합니다.',
+    how: '연장(예: 250)을 입력하고 [📐 연장·규모 반영]을 누르세요. 입력값은 저장되어 수정지시서와 AI 심층 진단에도 함께 반영됩니다.',
+    tip: '도면이나 산출서에 연장이 적혀 있으면 자동으로 추정해 채워주며, 직접 수정할 수 있습니다.'
+  },
+  ai_deep: {
+    title: '🤖 AI 시니어 감리 심층 진단',
+    summary: '공종별 세부 품목(BOM), CAD 도면 주기(강도·강종·강재), 검출 오류 통계를 종합해 AI가 시니어 감리 관점의 4대 심층 소견을 작성합니다.',
+    how: '실행 결과는 자동 저장되며, [📥 수정지시서(.xlsx)]와 [🌐 공유 리포트(.html)]에도 함께 포함됩니다.',
+    tip: '완전 선택 기능입니다. [⚙️ 설정 → AI 심층 진단]에서 API 키를 입력하면 바로 사용할 수 있습니다.'
+  }
+};
+
+let _HOVER_HELP_KEY = null;
+let _CURRENT_F1_KEY = null;
+let _F1_CUE_TIMER = null;
+let _LAST_MOUSE_X = 0;
+let _LAST_MOUSE_Y = 0;
+
+function getHoveredHelpKey() {
+  if (_HOVER_HELP_KEY) return _HOVER_HELP_KEY;
+  try {
+    const el = document.elementFromPoint(_LAST_MOUSE_X, _LAST_MOUSE_Y);
+    const holder = el && el.closest ? el.closest('[data-help]') : null;
+    return holder ? holder.getAttribute('data-help') : null;
+  } catch (e) {
+    return null;
+  }
+}
+
+function getDefaultHelpKeyForContext() {
+  if (!REPORT) return 'f1_guide';
+  if (CURRENT_TAB === 'qty') return 'tab_qty';
+  if (CURRENT_TAB === 'cad') return 'tab_cad';
+  if (CURRENT_TAB === 'boqDiff') return 'tab_boq_diff';
+  if (CURRENT_TAB === 'boqCost') return 'tab_boq_cost';
+  return 'tab_issues';
+}
+
+function _hideF1FloatCue() {
+  if (_F1_CUE_TIMER) { clearTimeout(_F1_CUE_TIMER); _F1_CUE_TIMER = null; }
+  const cue = document.getElementById('f1FloatCue');
+  if (cue) cue.classList.remove('show');
+}
+
+function _showF1FloatCue(key) {
+  const info = F1_HELP_CATALOG[key];
+  const cue = document.getElementById('f1FloatCue');
+  const txt = document.getElementById('f1FloatText');
+  if (!info || !cue || !txt) return;
+  if (document.querySelector('.modal-bg.open')) {
+    cue.classList.remove('show');
+    return;
+  }
+  const shortTitle = info.title.replace(/^[^\s]+\s*/, '');
+  txt.textContent = `${shortTitle} 설명 보기`;
+  if (_F1_CUE_TIMER) clearTimeout(_F1_CUE_TIMER);
+  _F1_CUE_TIMER = setTimeout(() => {
+    if (_HOVER_HELP_KEY === key && !document.querySelector('.modal-bg.open')) {
+      cue.classList.add('show');
+    }
+  }, 180);
+}
+
+document.addEventListener('mousemove', e => {
+  _LAST_MOUSE_X = e.clientX;
+  _LAST_MOUSE_Y = e.clientY;
+}, { passive: true });
+
+document.addEventListener('mouseover', e => {
+  const holder = e.target && e.target.closest ? e.target.closest('[data-help]') : null;
+  const key = holder ? holder.getAttribute('data-help') : null;
+  if (key === _HOVER_HELP_KEY) return;
+  _HOVER_HELP_KEY = key;
+  if (key && F1_HELP_CATALOG[key]) {
+    _showF1FloatCue(key);
+  } else {
+    _hideF1FloatCue();
+  }
+});
+
+document.addEventListener('mouseout', e => {
+  if (!e.relatedTarget) {
+    _HOVER_HELP_KEY = null;
+    _hideF1FloatCue();
+  }
+});
+
+function showF1HelpForKey(key) {
+  const info = F1_HELP_CATALOG[key] || F1_HELP_CATALOG.f1_guide;
+  _CURRENT_F1_KEY = F1_HELP_CATALOG[key] ? key : 'f1_guide';
+  _hideF1FloatCue();
+  const titleEl = document.getElementById('f1HelpTitle');
+  const bodyEl = document.getElementById('f1HelpBody');
+  const modalEl = document.getElementById('f1HelpModal');
+  if (!titleEl || !bodyEl || !modalEl) return;
+  titleEl.textContent = info.title;
+  const howLines = String(info.how || '').split('\n').map(l => `<div>${esc(l)}</div>`).join('');
+  bodyEl.innerHTML = `
+    <div style="font-size:13px;font-weight:600;color:#0f172a;line-height:1.6;">${esc(info.summary)}</div>
+    ${info.how ? `<div class="f1-help-sec"><b>📌 이렇게 사용하세요</b>${howLines}</div>` : ''}
+    ${info.tip ? `<div class="f1-help-sec" style="background:#eff6ff;border-color:#bfdbfe;"><b style="color:#1d4ed8;">💡 알아두면 좋은 점</b><div>${esc(info.tip)}</div></div>` : ''}
+  `;
+  modalEl.classList.add('open');
+}
+
+function closeF1Help() {
+  const modalEl = document.getElementById('f1HelpModal');
+  if (modalEl) modalEl.classList.remove('open');
+  _CURRENT_F1_KEY = null;
+}
+
 init();
 </script>
 </body>
@@ -4256,6 +5773,10 @@ class WorkbenchHandler(BaseHTTPRequestHandler):
                 _SHARED_RUNS[int(rid)] = rep
             _SESSIONS[self._sid()] = {"report": rep, "run_id": int(rid) if rid else None, "updated": time.time()}
         _cleanup_old_sessions()
+
+    def _clear_session_report(self) -> None:
+        with _LOCK:
+            _SESSIONS.pop(self._sid(), None)
 
     def _send_json(self, obj: Any, status: int = 200):
         raw = json.dumps(obj, ensure_ascii=False).encode("utf-8")
@@ -4316,23 +5837,35 @@ class WorkbenchHandler(BaseHTTPRequestHandler):
             self._send_json(_get_cache_status())
 
         elif parsed.path == "/api/history":
+            req_mode = qs.get("mode", [""])[0].strip()
             runs = []
             if os.path.exists(HISTORY_DB):
+                conn = None
                 try:
                     conn = sqlite3.connect(HISTORY_DB)
-                    rows = conn.execute(
-                        "SELECT id, created_at, project_name, issue_count FROM runs ORDER BY id DESC LIMIT 25"
-                    ).fetchall()
-                    conn.close()
-                    for rid, ts, pname, icnt in rows:
+                    _ensure_runs_table(conn)
+                    if req_mode in ("qto_cad", "boq_qto"):
+                        rows = conn.execute(
+                            "SELECT id, created_at, project_name, issue_count, COALESCE(review_mode, 'qto_cad') FROM runs WHERE COALESCE(review_mode, 'qto_cad') = ? ORDER BY id DESC LIMIT 25",
+                            (req_mode,),
+                        ).fetchall()
+                    else:
+                        rows = conn.execute(
+                            "SELECT id, created_at, project_name, issue_count, COALESCE(review_mode, 'qto_cad') FROM runs ORDER BY id DESC LIMIT 25"
+                        ).fetchall()
+                    for rid, ts, pname, icnt, rmode in rows:
                         runs.append({
                             "id": rid,
                             "date": time.strftime("%m-%d %H:%M", time.localtime(ts)),
                             "project_name": pname,
                             "issue_count": icnt,
+                            "review_mode": rmode or "qto_cad",
                         })
                 except Exception:
                     pass
+                finally:
+                    if conn is not None:
+                        conn.close()
             self._send_json({"runs": runs})
 
         elif parsed.path == "/api/ignore_patterns":
@@ -4348,11 +5881,20 @@ class WorkbenchHandler(BaseHTTPRequestHandler):
             if cached is not None:
                 self._set_report(cached)
                 return self._send_json(cached.to_dict())
-            raw = load_report_sqlite(rid, HISTORY_DB)
-            if not raw:
-                return self._send_json({"error": "이력을 찾을 수 없습니다."}, 404)
-            rep = _report_from_dict(raw)
-            rep.stats["run_id"] = rid
+            try:
+                raw = load_report_sqlite(rid, HISTORY_DB)
+                if not raw:
+                    return self._send_json({"error": "이력을 찾을 수 없습니다."}, 404)
+                rep = _report_from_dict(raw)
+                rep.stats["run_id"] = rid
+            except Exception as exc:
+                return self._send_json({"error": f"이력 데이터 손상: {exc}"}, 500)
+            with _LOCK:
+                existing = _SHARED_RUNS.get(rid)
+                if existing is not None:
+                    rep = existing
+                else:
+                    _SHARED_RUNS[rid] = rep
             self._set_report(rep)
             self._send_json(rep.to_dict())
 
@@ -4363,57 +5905,80 @@ class WorkbenchHandler(BaseHTTPRequestHandler):
             issue_id = qs.get("issue_id", [""])[0]
             table_idx = qs.get("table_idx", [""])[0]
             dxf_map = rep.stats.get("dxf_map", {})
+            dxf_map_by_path = rep.stats.get("dxf_map_by_path", {})
 
-            if issue_id:
-                it = next((x for x in rep.issues if x.issue_id == issue_id), None)
-                if not it or not it.meta.get("dxf_path"):
-                    return self._send_text("<svg width='400' height='60'><text x='12' y='34'>CAD 좌표 정보 없음</text></svg>", "image/svg+xml")
-                m = it.meta
-                svg = render_dxf_region_svg(
-                    m["dxf_path"],
-                    center_x=float(m["cx"]),
-                    center_y=float(m["cy"]),
-                    half_w=float(m.get("half_w", 9000.0)),
-                    half_h=float(m.get("half_h", 4500.0)),
-                    highlight_y=float(m["row_y"]) if m.get("row_y") is not None else None,
-                    highlight_label=f"{it.file_name} | {it.location}",
-                )
-                return self._send_text(svg, "image/svg+xml; charset=utf-8")
-
-            if table_idx.isdigit():
-                idx = int(table_idx)
-                if 0 <= idx < len(rep.cad_material_tables):
-                    tb = rep.cad_material_tables[idx]
-                    dxf_p = dxf_map.get(tb.drawing_file, "")
+            try:
+                if issue_id:
+                    it = next((x for x in rep.issues if x.issue_id == issue_id), None)
+                    if not it or not it.meta.get("dxf_path"):
+                        return self._send_text("<svg width='400' height='60'><text x='12' y='34'>CAD 좌표 정보 없음</text></svg>", "image/svg+xml")
+                    m = it.meta
                     svg = render_dxf_region_svg(
-                        dxf_p,
-                        center_x=float(tb.x_coord) - 1800.0,
-                        center_y=float(tb.y_coord),
-                        half_w=7500.0,
-                        half_h=3800.0,
-                        highlight_y=float(tb.y_coord),
-                        highlight_label=f"{tb.drawing_file} | {tb.spec}",
+                        m["dxf_path"],
+                        center_x=float(m["cx"]),
+                        center_y=float(m["cy"]),
+                        half_w=float(m.get("half_w", 9000.0)),
+                        half_h=float(m.get("half_h", 4500.0)),
+                        highlight_y=float(m["row_y"]) if m.get("row_y") is not None else None,
+                        highlight_label=f"{it.file_name} | {it.location}",
                     )
                     return self._send_text(svg, "image/svg+xml; charset=utf-8")
+
+                if table_idx.isdigit():
+                    idx = int(table_idx)
+                    if 0 <= idx < len(rep.cad_material_tables):
+                        tb = rep.cad_material_tables[idx]
+                        dxf_p = dxf_map_by_path.get(tb.drawing_path) or dxf_map.get(tb.drawing_file, "")
+                        svg = render_dxf_region_svg(
+                            dxf_p,
+                            center_x=float(tb.x_coord) - 1800.0,
+                            center_y=float(tb.y_coord),
+                            half_w=7500.0,
+                            half_h=3800.0,
+                            highlight_y=float(tb.y_coord),
+                            highlight_label=f"{tb.drawing_file} | {tb.spec}",
+                        )
+                        return self._send_text(svg, "image/svg+xml; charset=utf-8")
+            except Exception as exc:
+                return self._send_text(
+                    f"<svg width='480' height='80' xmlns='http://www.w3.org/2000/svg'><text x='12' y='44' fill='#ef4444'>CAD SVG 렌더링 오류: {html.escape(str(exc)[:80])}</text></svg>",
+                    "image/svg+xml; charset=utf-8",
+                    500,
+                )
             self._send_text("<svg></svg>", "image/svg+xml", 404)
 
         elif parsed.path == "/api/excel_preview":
             rep = self._get_report()
             issue_id = qs.get("issue_id", [""])[0]
             wide = qs.get("wide", ["0"])[0] == "1"
+            side = qs.get("side", [""])[0].strip().lower()
             if not rep or not issue_id:
                 return self._send_json({"error": "활성 검토 결과 또는 이슈가 없습니다."}, 404)
             it = next((x for x in rep.issues if x.issue_id == issue_id), None)
             if not it:
                 return self._send_json({"error": "이슈를 찾을 수 없습니다."}, 404)
-            readable, _ = _resolve_excel_paths_for_issue(rep, it)
-            if not readable or not os.path.isfile(readable):
-                return self._send_json({"error": f"엑셀 원본/캐시 파일을 찾을 수 없습니다 ({it.file_name})."}, 404)
+            if side == "qto" and isinstance(it.meta, dict) and it.meta.get("qto_file_path"):
+                qto_stub = AuditIssue(
+                    issue_id=it.issue_id, severity=it.severity, source=it.source, category=it.category,
+                    file_name=str(it.meta.get("qto_file_name") or os.path.basename(it.meta["qto_file_path"])),
+                    file_path=str(it.meta["qto_file_path"]),
+                    sheet_or_drawing=str(it.meta.get("qto_sheet") or it.sheet_or_drawing),
+                    location=str(it.meta.get("qto_location") or it.location),
+                    item_name=it.item_name, current_value="", expected_value="", diff_value="",
+                    unit="", formula_or_expr="", detail="", instruction="",
+                )
+                readable, _ = _resolve_excel_paths_for_issue(rep, qto_stub)
+                sheet_t, loc_t, fn_t = qto_stub.sheet_or_drawing, qto_stub.location, qto_stub.file_name
+            else:
+                readable, _ = _resolve_excel_paths_for_issue(rep, it)
+                sheet_t, loc_t, fn_t = it.sheet_or_drawing, it.location, it.file_name
+            if not readable or not os.path.isfile(_win_long_path(readable)):
+                return self._send_json({"error": f"엑셀 원본/캐시 파일을 찾을 수 없습니다 ({fn_t})."}, 404)
             try:
                 prev = extract_excel_preview(
                     readable,
-                    it.sheet_or_drawing,
-                    it.location,
+                    sheet_t,
+                    loc_t,
                     pad_rows=14 if wide else 6,
                     pad_cols=8 if wide else 5,
                 )
@@ -4426,35 +5991,73 @@ class WorkbenchHandler(BaseHTTPRequestHandler):
             fname = qs.get("file", [""])[0]
             if not rep or not fname:
                 return self._send_json({"error": "도면 정보를 찾을 수 없습니다."}, 404)
-            dxf_p = rep.stats.get("dxf_map", {}).get(fname)
+            dxf_p = rep.stats.get("dxf_map_by_path", {}).get(fname) or rep.stats.get("dxf_map", {}).get(fname)
             if not dxf_p:
                 return self._send_json({"error": "해당 도면의 DXF 캐시가 없습니다."}, 404)
-            self._send_json(extract_dxf_geometry_summary(dxf_p))
+            try:
+                self._send_json(extract_dxf_geometry_summary(dxf_p))
+            except Exception as exc:
+                self._send_json({"error": f"도면 기하 분석 실패: {exc}"}, 500)
 
         elif parsed.path == "/api/download":
             tok = qs.get("token", [""])[0]
+            now_ts = time.time()
             with _LOCK:
                 info = _DOWNLOAD_TOKENS.get(tok)
+                if info and now_ts - info.get("created", 0) > 3600:
+                    _DOWNLOAD_TOKENS.pop(tok, None)
+                    info = None
             if not info or not os.path.exists(info["path"]):
                 return self._send_json({"error": "다운로드 링크가 만료되었습니다."}, 404)
-            with open(info["path"], "rb") as fp:
-                data = fp.read()
-            encoded_name = urllib.parse.quote(info["name"])
-            ascii_fallback = re.sub(r"[^A-Za-z0-9._\-]", "_", info["name"]) or "qto_export"
-            self.send_response(200)
-            self.send_header("Content-Type", "application/octet-stream")
-            self.send_header("Content-Disposition", f'attachment; filename="{ascii_fallback}"; filename*=UTF-8\'\'{encoded_name}')
-            self.send_header("Content-Length", str(len(data)))
-            self.end_headers()
-            self.wfile.write(data)
+            try:
+                fsize = os.path.getsize(info["path"])
+                encoded_name = urllib.parse.quote(info["name"])
+                ascii_fallback = re.sub(r"[^A-Za-z0-9._\-]", "_", info["name"]) or "qto_export"
+                self.send_response(200)
+                self.send_header("Content-Type", "application/octet-stream")
+                self.send_header("Content-Disposition", f'attachment; filename="{ascii_fallback}"; filename*=UTF-8\'\'{encoded_name}')
+                self.send_header("Content-Length", str(fsize))
+                self.end_headers()
+                with open(info["path"], "rb") as fp:
+                    while True:
+                        chunk = fp.read(256 * 1024)
+                        if not chunk:
+                            break
+                        self.wfile.write(chunk)
+            except Exception as exc:
+                self._send_json({"error": f"다운로드 오류: {exc}"}, 500)
 
         else:
             self._send_json({"error": "Not found"}, 404)
 
+    def _is_local_client(self) -> bool:
+        client_ip = self.client_address[0] if self.client_address else ""
+        return client_ip in ("127.0.0.1", "::1", "localhost")
+
+    def _check_csrf_origin(self) -> bool:
+        """Reject cross-origin browser POSTs (CSRF guard); allow same-origin and non-browser clients."""
+        origin = (self.headers.get("Origin") or "").strip()
+        if not origin:
+            return True
+        try:
+            op = urllib.parse.urlparse(origin)
+            ohost = (op.hostname or "").lower()
+            host_hdr = (self.headers.get("Host") or "").split(":")[0].strip().lower()
+            return ohost in ("127.0.0.1", "localhost", "::1") or (host_hdr and ohost == host_hdr)
+        except Exception:
+            return False
+
     def do_POST(self):
+        if not self._check_csrf_origin():
+            return self._send_json({"error": "허용되지 않은 외부 출처(Origin) 요청입니다."}, 403)
         parsed = urllib.parse.urlparse(self.path)
         qs = urllib.parse.parse_qs(parsed.query)
-        length = int(self.headers.get("Content-Length", "0"))
+        try:
+            length = int(self.headers.get("Content-Length", "0"))
+            if length < 0:
+                raise ValueError("negative length")
+        except Exception:
+            return self._send_json({"error": "유효하지 않은 Content-Length 헤더입니다."}, 400)
 
         if parsed.path == "/api/upload_zip":
             if length <= 0 or length > 2048 * 1024 * 1024:
@@ -4465,11 +6068,14 @@ class WorkbenchHandler(BaseHTTPRequestHandler):
             pa_only = qs.get("print_area_only", ["1"])[0] == "1"
 
             sid = self._sid()
+            self._clear_session_report()
+            clear_preview_cache()
             t_st = time.time()
             _set_progress(sid, True, "1/4 단계 · ZIP 파일 수신 중", raw_fn, 2, started_at=t_st, step=1, trade="ZIP 수신")
             os.makedirs(UPLOAD_ROOT, exist_ok=True)
             sess_dir = os.path.join(UPLOAD_ROOT, f"u_{uuid.uuid4().hex[:8]}")
             tmp_zip = os.path.join(UPLOAD_ROOT, f"_tmp_{uuid.uuid4().hex[:8]}.zip")
+            succeeded = False
             try:
                 # Stream request body in 4MB chunks directly to disk (ZERO RAM spike!)
                 remaining = length
@@ -4506,9 +6112,11 @@ class WorkbenchHandler(BaseHTTPRequestHandler):
                 )
                 if raw_fn:
                     rep.project_name = os.path.splitext(os.path.basename(raw_fn))[0]
+                    apply_ignore_patterns_to_report(rep, CACHE_ROOT)
                     if rep.stats.get("run_id"):
                         update_report_sqlite(rep.stats["run_id"], rep, HISTORY_DB)
                 self._set_report(rep)
+                succeeded = True
                 _set_progress(sid, False, "검토 완료!", f"총 {len(rep.issues)}건 검출", 100, started_at=t_st, step=4, trade="완료")
                 return self._send_json(rep.to_dict())
             except Exception as exc:
@@ -4518,12 +6126,22 @@ class WorkbenchHandler(BaseHTTPRequestHandler):
                 try:
                     if os.path.exists(tmp_zip):
                         os.remove(tmp_zip)
+                    if not succeeded and os.path.isdir(sess_dir):
+                        shutil.rmtree(sess_dir, ignore_errors=True)
                 except Exception:
                     pass
 
-        body = json.loads(self.rfile.read(length).decode("utf-8")) if length > 0 else {}
+        try:
+            raw_body = self.rfile.read(length) if length > 0 else b""
+            body = json.loads(raw_body.decode("utf-8")) if raw_body else {}
+            if not isinstance(body, dict):
+                return self._send_json({"error": "JSON 요청 본문은 객체({}) 형식이어야 합니다."}, 400)
+        except Exception as exc:
+            return self._send_json({"error": f"요청 JSON 형식 오류: {exc}"}, 400)
 
         if parsed.path == "/api/pick_folder":
+            if not self._is_local_client():
+                return self._send_json({"error": "로컬 실행 환경에서만 사용할 수 있습니다."}, 403)
             try:
                 picked = _pick_folder_native()
                 return self._send_json({"path": picked or ""})
@@ -4531,15 +6149,80 @@ class WorkbenchHandler(BaseHTTPRequestHandler):
                 return self._send_json({"error": str(exc), "path": ""}, 500)
 
         elif parsed.path == "/api/pick_zip":
+            if not self._is_local_client():
+                return self._send_json({"error": "로컬 실행 환경에서만 사용할 수 있습니다."}, 403)
             try:
                 picked = _pick_zip_native()
                 return self._send_json({"path": picked or ""})
             except Exception as exc:
                 return self._send_json({"error": str(exc), "path": ""}, 500)
 
+        elif parsed.path == "/api/pick_excel_files":
+            if not self._is_local_client():
+                return self._send_json({"error": "로컬 실행 환경에서만 사용할 수 있습니다."}, 403)
+            try:
+                title = str(body.get("title") or "엑셀 파일 선택")
+                picked = _pick_excel_files_native(title)
+                return self._send_json({"paths": picked})
+            except Exception as exc:
+                return self._send_json({"error": str(exc), "paths": []}, 500)
+
+        elif parsed.path == "/api/boq_classify":
+            if not self._is_local_client():
+                return self._send_json({"error": "로컬 실행 환경에서만 사용할 수 있습니다."}, 403)
+            folder = str(body.get("folder") or "").strip()
+            if not folder or not os.path.isdir(folder):
+                return self._send_json({"error": f"폴더를 찾을 수 없습니다: {folder}"}, 400)
+            try:
+                cls = classify_boq_and_qto_files(folder)
+                return self._send_json({
+                    "ok": True,
+                    "boq_files": cls["boq_files"],
+                    "qto_files": cls["qto_files"],
+                })
+            except Exception as exc:
+                return self._send_json({"error": str(exc)}, 500)
+
+        elif parsed.path == "/api/run_boq":
+            if not self._is_local_client():
+                return self._send_json({"error": "내역서↔수량산출서 검토는 호스트 PC에서 실행해 주세요."}, 403)
+            boq_paths = body.get("boq_paths") if isinstance(body.get("boq_paths"), list) else []
+            qto_paths = body.get("qto_paths") if isinstance(body.get("qto_paths"), list) else []
+            auto_dir = str(body.get("auto_dir") or "").strip()
+            if not boq_paths and not auto_dir:
+                return self._send_json({"error": "내역서 파일/폴더 또는 통합 폴더를 먼저 선택해 주세요."}, 400)
+            pa_only = bool(body.get("print_area_only", True))
+            cfg = ScopeConfig(
+                restrict_to_print_area=pa_only,
+                exclude_hidden_sheets=pa_only,
+                exclude_hidden_rows=pa_only,
+                exclude_hidden_cols=pa_only,
+            )
+            sid = self._sid()
+            self._clear_session_report()
+            clear_preview_cache()
+            t_st = time.time()
+            _set_progress(sid, True, "1/4 단계 · 내역서↔수량 검토 시작 중", auto_dir or "선택 파일 확인 중", 2, started_at=t_st, step=1, trade="내역↔수량")
+            try:
+                rep = run_boq_qto_review(
+                    boq_paths=[str(p) for p in boq_paths if str(p).strip()],
+                    qto_paths=[str(p) for p in qto_paths if str(p).strip()],
+                    auto_dir=auto_dir,
+                    cfg=cfg,
+                    cache_root=CACHE_ROOT,
+                    status_cb=lambda stg, det, pct, step=1, trade="": _set_progress(
+                        sid, True, stg, det, pct, started_at=t_st, step=step, trade=trade
+                    ),
+                )
+                self._set_report(rep)
+                _set_progress(sid, False, "내역서↔수량 검토 완료!", f"총 {len(rep.issues)}건 검출", 100, started_at=t_st, step=4, trade="완료")
+                return self._send_json(rep.to_dict())
+            except Exception as exc:
+                _set_progress(sid, False, "오류 발생", str(exc), 0, started_at=t_st, step=1, trade="오류")
+                return self._send_json({"error": str(exc)}, 400)
+
         elif parsed.path == "/api/run_zip_local":
-            client_ip = self.client_address[0] if self.client_address else ""
-            if client_ip not in ("127.0.0.1", "::1", "localhost"):
+            if not self._is_local_client():
                 return self._send_json({"error": "로컬 실행 환경에서만 사용할 수 있습니다."}, 403)
             zpath = str(body.get("zip_path") or "").strip()
             if not zpath or not os.path.isfile(zpath):
@@ -4548,10 +6231,13 @@ class WorkbenchHandler(BaseHTTPRequestHandler):
             packs = body.get("rule_packs") or ["common_ks", "pack_power_tunnel", "pack_bridge"]
             include_cad = bool(body.get("include_cad", True))
             sid = self._sid()
+            self._clear_session_report()
+            clear_preview_cache()
             t_st = time.time()
             raw_fn = os.path.basename(zpath)
             _set_progress(sid, True, "1/4 단계 · ZIP 압축 해제 중", raw_fn, 3, started_at=t_st, step=1, trade="압축 해제")
             sess_dir = os.path.join(UPLOAD_ROOT, f"u_{uuid.uuid4().hex[:8]}")
+            succeeded = False
             try:
                 proj_dir = _safe_extract_zip_file(
                     zpath,
@@ -4577,16 +6263,23 @@ class WorkbenchHandler(BaseHTTPRequestHandler):
                     ),
                 )
                 rep.project_name = os.path.splitext(raw_fn)[0]
+                apply_ignore_patterns_to_report(rep, CACHE_ROOT)
                 if rep.stats.get("run_id"):
                     update_report_sqlite(rep.stats["run_id"], rep, HISTORY_DB)
                 self._set_report(rep)
+                succeeded = True
                 _set_progress(sid, False, "검토 완료!", f"총 {len(rep.issues)}건 검출", 100, started_at=t_st, step=4, trade="완료")
                 return self._send_json(rep.to_dict())
             except Exception as exc:
                 _set_progress(sid, False, "오류 발생", str(exc), 0, started_at=t_st, step=1, trade="오류")
                 return self._send_json({"error": f"ZIP 처리 오류: {exc}"}, 500)
+            finally:
+                if not succeeded and os.path.isdir(sess_dir):
+                    shutil.rmtree(sess_dir, ignore_errors=True)
 
         elif parsed.path == "/api/run":
+            if not self._is_local_client():
+                return self._send_json({"error": "로컬 폴더 검토는 호스트 PC에서만 실행할 수 있습니다. (팀원은 ZIP 검토를 이용해 주세요.)"}, 403)
             pdir = body.get("project_dir", "")
             if not pdir or not os.path.isdir(pdir):
                 return self._send_json({"error": f"폴더를 찾을 수 없습니다: {pdir}"}, 400)
@@ -4598,6 +6291,8 @@ class WorkbenchHandler(BaseHTTPRequestHandler):
                 exclude_hidden_cols=pa_only,
             )
             sid = self._sid()
+            self._clear_session_report()
+            clear_preview_cache()
             t_st = time.time()
             _set_progress(sid, True, "1/4 단계 · 검토 시작 중", os.path.basename(pdir.rstrip("\\/")), 2, started_at=t_st, step=1, trade="준비 중")
             try:
@@ -4779,29 +6474,41 @@ class WorkbenchHandler(BaseHTTPRequestHandler):
         elif parsed.path == "/api/merge_qto_json":
             rep = self._get_report()
             if not rep:
-                # Load incoming .qto.json as new active report
-                loaded = _report_from_dict(body)
-                self._set_report(loaded)
-                return self._send_json({"ok": True, "report": loaded.to_dict(), "message": f"검수 파일({loaded.project_name})을 불러왔습니다."})
-            with _LOCK:
-                upd_cnt, cmt_cnt = merge_review_decisions(rep, body)
-                rid = rep.stats.get("run_id") if isinstance(rep.stats, dict) else None
-                if rid:
-                    update_report_sqlite(int(rid), rep, HISTORY_DB)
-            self._send_json({
-                "ok": True,
-                "report": rep.to_dict(),
-                "message": f"팀원 검수 내용 병합 완료! (상태·지시문 {upd_cnt}건 반영, 팀 메모 {cmt_cnt}건 병합)",
-            })
+                if not self._is_local_client():
+                    return self._send_json({"error": "새 검토 파일 불러오기는 호스트 PC에서만 가능합니다."}, 403)
+                try:
+                    loaded = _report_from_dict(body)
+                    # Always assign a fresh local SQLite run_id so foreign .qto.json never overwrites local runs!
+                    loaded.stats.pop("run_id", None)
+                    from .runner import _save_report_sqlite
+                    _save_report_sqlite(loaded, HISTORY_DB)
+                    self._set_report(loaded)
+                    return self._send_json({"ok": True, "report": loaded.to_dict(), "message": f"검수 파일({loaded.project_name})을 불러왔습니다."})
+                except Exception as exc:
+                    return self._send_json({"error": f"검토 파일 형식 오류: {exc}"}, 400)
+            try:
+                with _LOCK:
+                    upd_cnt, cmt_cnt = merge_review_decisions(rep, body)
+                    rid = rep.stats.get("run_id") if isinstance(rep.stats, dict) else None
+                    if rid:
+                        update_report_sqlite(int(rid), rep, HISTORY_DB)
+                self._send_json({
+                    "ok": True,
+                    "report": rep.to_dict(),
+                    "message": f"팀원 검수 내용 병합 완료! (상태·지시문 {upd_cnt}건 반영, 팀 메모 {cmt_cnt}건 병합)",
+                })
+            except Exception as exc:
+                self._send_json({"error": f"병합 처리 오류: {exc}"}, 400)
 
         elif parsed.path == "/api/load_qto_json":
+            if not self._is_local_client():
+                return self._send_json({"error": "저장된 검토 파일 불러오기는 호스트 PC에서만 가능합니다."}, 403)
             try:
                 loaded = _report_from_dict(body)
-                if not loaded.stats.get("run_id"):
-                    from .runner import _save_report_sqlite
-                    rid = _save_report_sqlite(loaded, HISTORY_DB)
-                    loaded.stats["run_id"] = rid
-                    update_report_sqlite(rid, loaded, HISTORY_DB)
+                # Always allocate a fresh local run_id to avoid overwriting unrelated local SQLite history runs
+                loaded.stats.pop("run_id", None)
+                from .runner import _save_report_sqlite
+                _save_report_sqlite(loaded, HISTORY_DB)
                 self._set_report(loaded)
                 return self._send_json({
                     "ok": True,
@@ -4812,17 +6519,17 @@ class WorkbenchHandler(BaseHTTPRequestHandler):
                 return self._send_json({"error": f"검토 파일 형식 오류: {exc}"}, 400)
 
         elif parsed.path == "/api/save_review_file":
-            client_ip = self.client_address[0] if self.client_address else ""
-            if client_ip not in ("127.0.0.1", "::1", "localhost"):
+            if not self._is_local_client():
                 return self._send_json({"error": "로컬 실행 환경에서만 사용할 수 있습니다."}, 403)
             rep = self._get_report()
             if not rep:
                 return self._send_json({"error": "활성 검토 결과가 없습니다."}, 400)
-            # Persist to SQLite DB as well
-            rid = rep.stats.get("run_id") if isinstance(rep.stats, dict) else None
-            if rid:
-                update_report_sqlite(int(rid), rep, HISTORY_DB)
-            safe_name = re.sub(r'[<>:"/\\|?*]', "_", rep.project_name)
+            with _LOCK:
+                rid = rep.stats.get("run_id") if isinstance(rep.stats, dict) else None
+                if rid:
+                    update_report_sqlite(int(rid), rep, HISTORY_DB)
+                snap_dict = rep.to_dict()
+                safe_name = _safe_file_stem(rep.project_name)
             date_tag = time.strftime("%Y%m%d")
             default_fn = f"{safe_name}_검토저장_{date_tag}.qto.json"
             try:
@@ -4833,38 +6540,101 @@ class WorkbenchHandler(BaseHTTPRequestHandler):
                     picked += ".qto.json"
                 os.makedirs(os.path.dirname(os.path.abspath(picked)), exist_ok=True)
                 with open(picked, "w", encoding="utf-8") as fp:
-                    json.dump(rep.to_dict(), fp, ensure_ascii=False, indent=2)
+                    json.dump(snap_dict, fp, ensure_ascii=False, indent=2)
                 return self._send_json({"ok": True, "cancelled": False, "path": picked})
             except Exception as exc:
                 return self._send_json({"error": f"파일 저장 오류: {exc}"}, 500)
 
+        elif parsed.path == "/api/session_clear":
+            self._clear_session_report()
+            clear_preview_cache()
+            return self._send_json({"ok": True})
+
         elif parsed.path == "/api/history_delete":
+            if not self._is_local_client():
+                return self._send_json({"error": "이력 삭제는 호스트 PC에서만 가능합니다."}, 403)
             rid = body.get("run_id")
             if not isinstance(rid, int) or rid <= 0:
                 return self._send_json({"error": "유효하지 않은 이력 ID입니다."}, 400)
+            conn = None
             try:
                 if os.path.exists(HISTORY_DB):
                     conn = sqlite3.connect(HISTORY_DB)
                     conn.execute("DELETE FROM runs WHERE id = ?", (rid,))
                     conn.commit()
-                    conn.close()
                 with _LOCK:
                     _SHARED_RUNS.pop(rid, None)
+                    for rec in _SESSIONS.values():
+                        if rec.get("run_id") == rid:
+                            rec["run_id"] = None
+                        srep = rec.get("report")
+                        if srep and isinstance(srep.stats, dict) and srep.stats.get("run_id") == rid:
+                            srep.stats.pop("run_id", None)
                 return self._send_json({"ok": True})
             except Exception as exc:
                 return self._send_json({"error": str(exc)}, 500)
+            finally:
+                if conn is not None:
+                    conn.close()
+
+        elif parsed.path == "/api/history_clear_all":
+            if not self._is_local_client():
+                return self._send_json({"error": "이력 전체 삭제는 호스트 PC에서만 가능합니다."}, 403)
+            req_mode = str(body.get("mode") or "").strip()
+            conn = None
+            deleted_cnt = 0
+            try:
+                if os.path.exists(HISTORY_DB):
+                    conn = sqlite3.connect(HISTORY_DB)
+                    _ensure_runs_table(conn)
+                    if req_mode in ("qto_cad", "boq_qto"):
+                        cur = conn.execute("DELETE FROM runs WHERE COALESCE(review_mode, 'qto_cad') = ?", (req_mode,))
+                    else:
+                        cur = conn.execute("DELETE FROM runs")
+                    deleted_cnt = cur.rowcount if cur.rowcount is not None and cur.rowcount >= 0 else 0
+                    conn.commit()
+                with _LOCK:
+                    if req_mode in ("qto_cad", "boq_qto"):
+                        for rid_k in list(_SHARED_RUNS.keys()):
+                            if getattr(_SHARED_RUNS[rid_k], "review_mode", "qto_cad") == req_mode:
+                                _SHARED_RUNS.pop(rid_k, None)
+                        for rec in _SESSIONS.values():
+                            srep = rec.get("report")
+                            if srep and getattr(srep, "review_mode", "qto_cad") == req_mode:
+                                rec["run_id"] = None
+                                if isinstance(srep.stats, dict):
+                                    srep.stats.pop("run_id", None)
+                    else:
+                        _SHARED_RUNS.clear()
+                        for rec in _SESSIONS.values():
+                            rec["run_id"] = None
+                            srep = rec.get("report")
+                            if srep and isinstance(srep.stats, dict):
+                                srep.stats.pop("run_id", None)
+                clear_preview_cache()
+                return self._send_json({"ok": True, "deleted": deleted_cnt})
+            except Exception as exc:
+                return self._send_json({"error": str(exc)}, 500)
+            finally:
+                if conn is not None:
+                    conn.close()
 
         elif parsed.path == "/api/export_qto_json":
             rep = self._get_report()
             if not rep:
                 return self._send_json({"error": "활성 검토 결과가 없습니다."}, 400)
-            safe_name = re.sub(r'[<>:"/\\|?*]', "_", rep.project_name)
-            os.makedirs(OUTPUT_ROOT, exist_ok=True)
-            out_path = os.path.join(OUTPUT_ROOT, f"{safe_name}_검수협업.qto.json")
-            with open(out_path, "w", encoding="utf-8") as fp:
-                json.dump(rep.to_dict(), fp, ensure_ascii=False, indent=2)
-            dl_url = _register_download(out_path, os.path.basename(out_path))
-            self._send_json({"ok": True, "path": out_path, "download_url": dl_url})
+            try:
+                with _LOCK:
+                    safe_name = _safe_file_stem(rep.project_name)
+                    snap = rep.to_dict()
+                os.makedirs(OUTPUT_ROOT, exist_ok=True)
+                out_path = os.path.join(OUTPUT_ROOT, f"{safe_name}_검수협업.qto.json")
+                with open(out_path, "w", encoding="utf-8") as fp:
+                    json.dump(snap, fp, ensure_ascii=False, indent=2)
+                dl_url = _register_download(out_path, os.path.basename(out_path))
+                self._send_json({"ok": True, "path": out_path, "download_url": dl_url})
+            except Exception as exc:
+                self._send_json({"error": f"검토 파일 생성 오류: {exc}"}, 500)
 
         elif parsed.path == "/api/export_html":
             rep = self._get_report()
@@ -4873,12 +6643,16 @@ class WorkbenchHandler(BaseHTTPRequestHandler):
             scope = str(body.get("scope") or "").strip()
             if scope in ("requested_only", "open_only", "diff_active") and not filter_issues_by_scope(rep.issues, scope):
                 return self._send_json({"error": "선택한 출력 범위에 해당하는 항목이 0건입니다. 먼저 항목 상태를 지정하거나 출력 범위를 변경해 주세요."}, 400)
-            safe_name = re.sub(r'[<>:"/\\|?*]', "_", rep.project_name)
-            suffix = f"_{scope}" if scope and scope != "accepted" else ""
-            out_path = os.path.join(OUTPUT_ROOT, f"공유리포트_{safe_name}{suffix}.html")
-            export_standalone_html_report(rep, out_path, only_accepted=False, scope=scope)
-            dl_url = _register_download(out_path, os.path.basename(out_path))
-            self._send_json({"ok": True, "path": out_path, "download_url": dl_url})
+            try:
+                safe_name = _safe_file_stem(rep.project_name)
+                suffix = f"_{scope}" if scope and scope != "accepted" else ""
+                out_path = os.path.join(OUTPUT_ROOT, f"공유리포트_{safe_name}{suffix}.html")
+                with _LOCK:
+                    export_standalone_html_report(rep, out_path, only_accepted=False, scope=scope)
+                dl_url = _register_download(out_path, os.path.basename(out_path))
+                self._send_json({"ok": True, "path": out_path, "download_url": dl_url})
+            except Exception as exc:
+                self._send_json({"error": f"공유 리포트 생성 오류: {exc}"}, 500)
 
         elif parsed.path == "/api/export_order":
             rep = self._get_report()
@@ -4887,12 +6661,16 @@ class WorkbenchHandler(BaseHTTPRequestHandler):
             scope = str(body.get("scope") or "").strip()
             if scope in ("requested_only", "open_only", "diff_active") and not filter_issues_by_scope(rep.issues, scope):
                 return self._send_json({"error": "선택한 출력 범위에 해당하는 항목이 0건입니다. 먼저 항목 상태를 지정하거나 출력 범위를 변경해 주세요."}, 400)
-            safe_name = re.sub(r'[<>:"/\\|?*]', "_", rep.project_name)
-            suffix = f"_{scope}" if scope and scope != "accepted" else ""
-            out_path = os.path.join(OUTPUT_ROOT, f"수정지시서_{safe_name}{suffix}.xlsx")
-            export_revision_order_excel(rep, out_path, only_accepted=True, scope=scope)
-            dl_url = _register_download(out_path, os.path.basename(out_path))
-            self._send_json({"ok": True, "path": out_path, "download_url": dl_url})
+            try:
+                safe_name = _safe_file_stem(rep.project_name)
+                suffix = f"_{scope}" if scope and scope != "accepted" else ""
+                out_path = os.path.join(OUTPUT_ROOT, f"수정지시서_{safe_name}{suffix}.xlsx")
+                with _LOCK:
+                    export_revision_order_excel(rep, out_path, only_accepted=True, scope=scope)
+                dl_url = _register_download(out_path, os.path.basename(out_path))
+                self._send_json({"ok": True, "path": out_path, "download_url": dl_url})
+            except Exception as exc:
+                self._send_json({"error": f"수정지시서 생성 오류: {exc}"}, 500)
 
         elif parsed.path == "/api/export_annotated":
             rep = self._get_report()
@@ -4903,19 +6681,25 @@ class WorkbenchHandler(BaseHTTPRequestHandler):
                     {"error": "이 PC에 Microsoft Excel(pywin32)이 설치되어 있지 않아 원본보존 검토표시본을 생성할 수 없습니다."},
                     400,
                 )
-            scope = str(body.get("scope") or "").strip()
-            safe_name = re.sub(r'[<>:"/\\|?*]', "_", rep.project_name)
-            out_dir = os.path.join(OUTPUT_ROOT, f"검토표시본_{safe_name}")
-            with _COM_LOCK:
-                files = export_annotated_excels_com(rep, out_dir, only_accepted=True, scope=scope)
-            dl_url = ""
-            if files:
-                zip_path = os.path.join(OUTPUT_ROOT, f"검토표시본_{safe_name}.zip")
-                with zipfile.ZipFile(zip_path, "w", zipfile.ZIP_DEFLATED) as zf:
-                    for fp in files:
-                        zf.write(fp, arcname=os.path.basename(fp))
-                dl_url = _register_download(zip_path, os.path.basename(zip_path))
-            self._send_json({"ok": True, "files": files, "out_dir": out_dir, "download_url": dl_url})
+            try:
+                scope = str(body.get("scope") or "").strip()
+                safe_name = _safe_file_stem(rep.project_name)
+                suffix = f"_{scope}" if scope and scope != "accepted" else ""
+                out_dir = os.path.join(OUTPUT_ROOT, f"검토표시본_{safe_name}{suffix}")
+                with _COM_LOCK:
+                    if os.path.isdir(out_dir):
+                        shutil.rmtree(out_dir, ignore_errors=True)
+                    files = export_annotated_excels_com(rep, out_dir, only_accepted=True, scope=scope)
+                dl_url = ""
+                if files:
+                    zip_path = os.path.join(OUTPUT_ROOT, f"검토표시본_{safe_name}{suffix}.zip")
+                    with zipfile.ZipFile(zip_path, "w", zipfile.ZIP_DEFLATED) as zf:
+                        for fp in files:
+                            zf.write(fp, arcname=os.path.basename(fp))
+                    dl_url = _register_download(zip_path, os.path.basename(zip_path))
+                self._send_json({"ok": True, "files": files, "out_dir": out_dir, "download_url": dl_url})
+            except Exception as exc:
+                self._send_json({"error": f"검토표시본 생성 오류: {exc}"}, 500)
 
         elif parsed.path == "/api/ai_polish":
             rep = self._get_report()
@@ -4935,103 +6719,131 @@ class WorkbenchHandler(BaseHTTPRequestHandler):
             rep = self._get_report()
             if not rep:
                 return self._send_json({"error": "활성 검토 결과가 없습니다."}, 400)
-            if not isinstance(rep.quantity_analysis, dict):
-                rep.quantity_analysis = {}
-            if "user_length_m" in body:
-                rep.quantity_analysis["user_length_m"] = body.get("user_length_m")
-            if "scale_note" in body:
-                rep.quantity_analysis["scale_note"] = str(body.get("scale_note") or "")
-            run_id = rep.stats.get("run_id") if isinstance(rep.stats, dict) else None
-            if run_id:
-                update_report_sqlite(run_id, rep, HISTORY_DB)
+            with _LOCK:
+                if not isinstance(rep.quantity_analysis, dict):
+                    rep.quantity_analysis = {}
+                if "user_length_m" in body:
+                    raw_ul = body.get("user_length_m")
+                    if raw_ul in (None, ""):
+                        rep.quantity_analysis["user_length_m"] = None
+                    else:
+                        try:
+                            ul_f = float(raw_ul)
+                            rep.quantity_analysis["user_length_m"] = ul_f if ul_f > 0 else None
+                        except Exception:
+                            return self._send_json({"error": "프로젝트 연장은 0보다 큰 숫자여야 합니다."}, 400)
+                if "scale_note" in body:
+                    rep.quantity_analysis["scale_note"] = str(body.get("scale_note") or "")
+                run_id = rep.stats.get("run_id") if isinstance(rep.stats, dict) else None
+                if run_id:
+                    update_report_sqlite(run_id, rep, HISTORY_DB)
             self._send_json({"ok": True})
 
         elif parsed.path == "/api/ai_deep_review":
             rep = self._get_report()
             if not rep:
                 return self._send_json({"error": "활성 검토 결과가 없습니다."}, 400)
-            qa = rep.quantity_analysis if isinstance(rep.quantity_analysis, dict) else {}
-            user_len = body.get("user_length_m")
-            scale_note = str(body.get("scale_note") or qa.get("scale_note") or "")
-            cat_counts: Dict[str, int] = {}
-            sev_counts: Dict[str, int] = {}
-            sample_top = []
-            for x in rep.issues:
-                cat_counts[x.category] = cat_counts.get(x.category, 0) + 1
-                sev_counts[x.severity] = sev_counts.get(x.severity, 0) + 1
-                if x.severity == "확정오류" and len(sample_top) < 8:
-                    sample_top.append(f"[{x.category}] {x.file_name} {x.sheet_or_drawing}!{x.location}: {x.detail[:90]}")
-            issue_summary = {
-                "총이슈수": len(rep.issues),
-                "등급별": sev_counts,
-                "유형별": cat_counts,
-                "주요확정오류샘플": sample_top,
-            }
+            with _LOCK:
+                qa = dict(rep.quantity_analysis) if isinstance(rep.quantity_analysis, dict) else {}
+                raw_ul = body.get("user_length_m")
+                user_len = None
+                if raw_ul not in (None, ""):
+                    try:
+                        ul_f = float(raw_ul)
+                        user_len = ul_f if ul_f > 0 else None
+                    except Exception:
+                        user_len = None
+                scale_note = str(body.get("scale_note") or qa.get("scale_note") or "")
+                cat_counts: Dict[str, int] = {}
+                sev_counts: Dict[str, int] = {}
+                sample_top = []
+                for x in rep.issues:
+                    cat_counts[x.category] = cat_counts.get(x.category, 0) + 1
+                    sev_counts[x.severity] = sev_counts.get(x.severity, 0) + 1
+                    if x.severity == "확정오류" and len(sample_top) < 8:
+                        sample_top.append(f"[{x.category}] {x.file_name} {x.sheet_or_drawing}!{x.location}: {x.detail[:90]}")
+                issue_summary = {
+                    "총이슈수": len(rep.issues),
+                    "등급별": sev_counts,
+                    "유형별": cat_counts,
+                    "주요확정오류샘플": sample_top,
+                }
+                proj_name_snap = rep.project_name
             try:
                 client = AIClient()
                 text = client.deep_engineering_review(
-                    project_name=rep.project_name,
+                    project_name=proj_name_snap,
                     quantity_analysis=qa,
                     issue_summary=issue_summary,
                     user_length_m=user_len,
                     scale_note=scale_note,
                 )
-                qa["ai_deep_review"] = text
                 model_disp = client.last_used_model
                 if client.fallback_from and client.last_used_model and client.fallback_from != client.last_used_model:
                     model_disp = f"{client.last_used_model} ({client.fallback_from} 혼잡/불가 → 자동전환)"
-                if model_disp:
-                    qa["ai_deep_model"] = model_disp
-                if user_len:
-                    qa["user_length_m"] = user_len
-                if scale_note:
-                    qa["scale_note"] = scale_note
-                rep.quantity_analysis = qa
-                run_id = rep.stats.get("run_id") if isinstance(rep.stats, dict) else None
-                if run_id:
-                    update_report_sqlite(run_id, rep, HISTORY_DB)
+                with _LOCK:
+                    if not isinstance(rep.quantity_analysis, dict):
+                        rep.quantity_analysis = {}
+                    rep.quantity_analysis["ai_deep_review"] = text
+                    if model_disp:
+                        rep.quantity_analysis["ai_deep_model"] = model_disp
+                    if user_len:
+                        rep.quantity_analysis["user_length_m"] = user_len
+                    if scale_note:
+                        rep.quantity_analysis["scale_note"] = scale_note
+                    run_id = rep.stats.get("run_id") if isinstance(rep.stats, dict) else None
+                    if run_id:
+                        update_report_sqlite(run_id, rep, HISTORY_DB)
                 self._send_json({"ok": True, "text": text, "model": model_disp})
             except Exception as exc:
                 self._send_json({"error": str(exc)}, 400)
 
         elif parsed.path == "/api/ai_settings":
-            self._send_json(mask_ai_settings(save_ai_settings(body)))
+            if not self._is_local_client():
+                return self._send_json({"error": "AI 설정 변경은 호스트 PC에서만 가능합니다."}, 403)
+            try:
+                self._send_json(mask_ai_settings(save_ai_settings(body)))
+            except Exception as exc:
+                self._send_json({"error": f"AI 설정 저장 오류: {exc}"}, 400)
 
         elif parsed.path == "/api/cache_clear":
+            if not self._is_local_client():
+                return self._send_json({"error": "캐시 정리는 호스트 PC에서만 가능합니다."}, 403)
             targets = body.get("targets")
             if not isinstance(targets, list) or not targets:
                 targets = ["dxf", "xls", "uploads"]
             self._send_json(_clear_cache_targets([str(t) for t in targets]))
 
-        elif parsed.path == "/api/ai_models":
+        elif parsed.path in ("/api/ai_models", "/api/ai_test"):
+            if not self._is_local_client():
+                return self._send_json({"error": "AI 연결 테스트는 호스트 PC에서만 가능합니다."}, 403)
             saved = load_ai_settings()
             cfg = dict(saved)
+            req_base_url = str(body.get("base_url") or "").strip() if "base_url" in body else cfg.get("base_url", "")
+            base_url_changed = ("base_url" in body) and (req_base_url != (saved.get("base_url") or "").strip())
+            prov_changed = ("provider" in body) and (str(body.get("provider") or "").strip().lower() != (saved.get("provider") or "").strip().lower())
             for k in ("provider", "api_key", "model", "base_url"):
                 if k in body:
-                    if k == "api_key" and str(body[k]).startswith("****"):
+                    val_s = "" if body[k] is None else str(body[k]).strip()
+                    if k == "api_key" and val_s.startswith("****"):
+                        # Never send saved API key to a different base_url or different provider!
+                        if base_url_changed or prov_changed:
+                            cfg["api_key"] = ""
                         continue
-                    cfg[k] = str(body[k]).strip()
+                    cfg[k] = val_s
             try:
-                models = AIClient(cfg).list_available_models(timeout=12, force_refresh=True)
-                self._send_json({"ok": True, "models": models})
-            except Exception as exc:
-                self._send_json({"ok": False, "error": str(exc)}, 400)
-
-        elif parsed.path == "/api/ai_test":
-            saved = load_ai_settings()
-            cfg = dict(saved)
-            for k in ("provider", "api_key", "model", "base_url"):
-                if k in body:
-                    if k == "api_key" and str(body[k]).startswith("****"):
-                        continue
-                    cfg[k] = str(body[k]).strip()
-            try:
-                res = AIClient(cfg).test_connection(timeout=15)
-                self._send_json(res)
+                if parsed.path == "/api/ai_models":
+                    models = AIClient(cfg).list_available_models(timeout=12, force_refresh=True)
+                    self._send_json({"ok": True, "models": models})
+                else:
+                    res = AIClient(cfg).test_connection(timeout=15)
+                    self._send_json(res)
             except Exception as exc:
                 self._send_json({"ok": False, "error": str(exc)}, 400)
 
         elif parsed.path == "/api/update_apply":
+            if not self._is_local_client():
+                return self._send_json({"error": "프로그램 업데이트는 호스트 PC에서만 실행할 수 있습니다."}, 403)
             try:
                 res = apply_release_zip_update(
                     body.get("download_url"),
@@ -5042,8 +6854,7 @@ class WorkbenchHandler(BaseHTTPRequestHandler):
                 self._send_json({"error": str(exc)}, 400)
 
         elif parsed.path == "/api/collab_enable":
-            client_ip = self.client_address[0] if self.client_address else ""
-            if client_ip not in ("127.0.0.1", "::1", "localhost"):
+            if not self._is_local_client():
                 return self._send_json({"error": "로컬 실행 환경에서만 활성화할 수 있습니다."}, 403)
             try:
                 lan_port = _ensure_lan_server_running()
@@ -5052,8 +6863,7 @@ class WorkbenchHandler(BaseHTTPRequestHandler):
                 self._send_json({"error": str(exc)}, 500)
 
         elif parsed.path == "/api/open_external":
-            client_ip = self.client_address[0] if self.client_address else ""
-            if client_ip not in ("127.0.0.1", "::1", "localhost"):
+            if not self._is_local_client():
                 return self._send_json({"error": "로컬 실행 환경에서만 사용할 수 있습니다."}, 403)
             if body.get("open_output_dir"):
                 os.makedirs(OUTPUT_ROOT, exist_ok=True)
@@ -5065,11 +6875,15 @@ class WorkbenchHandler(BaseHTTPRequestHandler):
             if body.get("open_issue_file"):
                 rep = self._get_report()
                 iid = str(body.get("open_issue_file") or "")
+                side = str(body.get("side") or "").strip().lower()
                 it = next((x for x in (rep.issues if rep else []) if x.issue_id == iid), None)
                 if not rep or not it:
                     return self._send_json({"error": "대상 이슈를 찾을 수 없습니다."}, 404)
-                _, orig = _resolve_excel_paths_for_issue(rep, it)
-                if not orig or not os.path.isfile(orig):
+                if side == "qto" and isinstance(it.meta, dict) and it.meta.get("qto_file_path"):
+                    orig = str(it.meta["qto_file_path"])
+                else:
+                    _, orig = _resolve_excel_paths_for_issue(rep, it)
+                if not orig or not os.path.isfile(_win_long_path(orig)):
                     return self._send_json({"error": "원본 엑셀 파일 경로를 찾을 수 없습니다."}, 404)
                 try:
                     os.startfile(orig)
@@ -5083,6 +6897,8 @@ class WorkbenchHandler(BaseHTTPRequestHandler):
             return self._send_json({"error": "허용되지 않은 주소입니다."}, 400)
 
         elif parsed.path == "/api/save_pack":
+            if not self._is_local_client():
+                return self._send_json({"error": "맞춤 규칙 편집은 호스트 PC에서만 가능합니다."}, 403)
             try:
                 save_custom_rule_pack(body.get("pack_id", ""), body)
                 self._send_json({"ok": True, "packs": list_available_rule_packs()})
@@ -5090,6 +6906,8 @@ class WorkbenchHandler(BaseHTTPRequestHandler):
                 self._send_json({"error": str(exc)}, 400)
 
         elif parsed.path == "/api/delete_pack":
+            if not self._is_local_client():
+                return self._send_json({"error": "맞춤 규칙 삭제는 호스트 PC에서만 가능합니다."}, 403)
             try:
                 delete_custom_rule_pack(body.get("pack_id", ""))
                 self._send_json({"ok": True, "packs": list_available_rule_packs()})
@@ -5165,8 +6983,12 @@ def launch_workbench(host: str = "127.0.0.1", port: int = 8765, open_browser: bo
             print(f"[안내] 네이티브 창 실행 폴백 ({type(exc).__name__}): 앱 모드로 실행합니다.")
             _open_app_mode_fallback(local_url)
             try:
-                srv_thread.join()
+                while srv_thread.is_alive():
+                    srv_thread.join(timeout=0.5)
             except KeyboardInterrupt:
+                pass
+            finally:
+                _stop_lan_server()
                 server.shutdown()
                 server.server_close()
             return
@@ -5185,4 +7007,7 @@ def launch_workbench(host: str = "127.0.0.1", port: int = 8765, open_browser: bo
         server.serve_forever()
     except KeyboardInterrupt:
         print("\n워크벤치를 종료합니다.")
+    finally:
+        _stop_lan_server()
+        server.shutdown()
         server.server_close()

@@ -79,9 +79,10 @@ def enrich_power_tunnel_pack_from_workspace(workspace_dir: str) -> Dict[str, Any
     Scan workspace reference PDFs (편람 + 표준시장단가) and attach verified page citations
     to rules/pack_power_tunnel.json without erasing manually curated checks.
     """
+    esc_dir = glob.escape(workspace_dir)
     pdf_paths = sorted(
-        glob.glob(os.path.join(workspace_dir, "*전력구*편람*.pdf"))
-        + glob.glob(os.path.join(workspace_dir, "*표준시장단가*.pdf"))
+        glob.glob(os.path.join(esc_dir, "*전력구*편람*.pdf"))
+        + glob.glob(os.path.join(esc_dir, "*표준시장단가*.pdf"))
     )
     citations = scan_standards_pdfs(pdf_paths, max_hits_per_probe=6)
 
@@ -118,6 +119,38 @@ def enrich_power_tunnel_pack_from_workspace(workspace_dir: str) -> Dict[str, Any
 BUILTIN_PACK_IDS = {"common_ks", "pack_power_tunnel", "pack_bridge"}
 
 
+def _validate_and_sanitize_pack(pack_data: Dict[str, Any]) -> Dict[str, Any]:
+    if not isinstance(pack_data, dict):
+        raise ValueError("룰팩 데이터 형식이 올바르지 않습니다.")
+    pack_name = str(pack_data.get("pack_name") or "").strip()
+    if not pack_name:
+        raise ValueError("기준 이름(pack_name)을 입력해 주세요.")
+    raw_checks = pack_data.get("companion_checks", [])
+    if not isinstance(raw_checks, list):
+        raise ValueError("companion_checks는 리스트 형식이어야 합니다.")
+    clean_checks: List[Dict[str, Any]] = []
+    for chk in raw_checks:
+        if not isinstance(chk, dict):
+            raise ValueError("각 체크 항목은 객체 형식이어야 합니다.")
+        triggers = [str(x).strip() for x in (chk.get("trigger_keywords") or []) if str(x).strip()]
+        expected = [str(x).strip() for x in (chk.get("expected_keywords") or []) if str(x).strip()]
+        if not triggers or not expected:
+            raise ValueError("각 체크 항목에 기준 공종 키워드와 필수 연계 키워드를 1개 이상 입력해 주세요.")
+        msg = str(chk.get("message") or "").strip() or f"{triggers[0]} 공종 반영 시 {', '.join(expected[:3])} 연계 수량 확인"
+        entry: Dict[str, Any] = {
+            "trigger_keywords": triggers,
+            "expected_keywords": expected,
+            "message": msg,
+        }
+        if chk.get("source_ref"):
+            entry["source_ref"] = str(chk["source_ref"]).strip()
+        clean_checks.append(entry)
+    data = dict(pack_data)
+    data["pack_name"] = pack_name
+    data["companion_checks"] = clean_checks
+    return data
+
+
 def save_custom_rule_pack(pack_id: str, pack_data: Dict[str, Any]) -> str:
     """
     Save a user/team-defined check rule pack safely under qto_reviewer/rules/.
@@ -126,16 +159,18 @@ def save_custom_rule_pack(pack_id: str, pack_data: Dict[str, Any]) -> str:
     """
     import uuid
 
+    data = _validate_and_sanitize_pack(pack_data)
+
     raw_id = (pack_id or "").strip()
     safe_id = re.sub(r"[^a-zA-Z0-9_\-]", "", raw_id)
     if not safe_id:
         safe_id = f"pack_custom_{uuid.uuid4().hex[:8]}"
-    elif not safe_id.startswith("pack_"):
+    elif not safe_id.lower().startswith("pack_"):
         safe_id = "pack_" + safe_id
-    if safe_id in BUILTIN_PACK_IDS:
-        safe_id = f"{safe_id}_custom_{uuid.uuid4().hex[:4]}"
+    # Case-insensitive check prevents overwriting built-in packs on Windows NTFS
+    if safe_id.lower() in BUILTIN_PACK_IDS:
+        safe_id = f"{safe_id.lower()}_custom_{uuid.uuid4().hex[:4]}"
 
-    data = dict(pack_data)
     data["pack_id"] = safe_id
     data["is_custom"] = True
     os.makedirs(RULES_DIR, exist_ok=True)
@@ -146,9 +181,9 @@ def save_custom_rule_pack(pack_id: str, pack_data: Dict[str, Any]) -> str:
 
 
 def delete_custom_rule_pack(pack_id: str) -> bool:
-    """Delete a user-created custom rule pack. Built-in packs are protected."""
+    """Delete a user-created custom rule pack. Built-in packs are protected (case-insensitive)."""
     safe_id = re.sub(r"[^a-zA-Z0-9_\-]", "", (pack_id or "").strip())
-    if not safe_id or safe_id in BUILTIN_PACK_IDS:
+    if not safe_id or safe_id.lower() in BUILTIN_PACK_IDS:
         raise ValueError("기본 내장 기준은 삭제할 수 없습니다.")
     target = os.path.join(RULES_DIR, f"{safe_id}.json")
     if not os.path.isfile(target):

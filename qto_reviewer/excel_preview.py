@@ -4,6 +4,8 @@ Renders an authentic mini-spreadsheet around any audited Excel issue cell/range
 with red target highlighting, hidden row/column badges, header row context, and
 formula + cached-value inspection (like CAD SVG preview, but for Excel!).
 """
+import hashlib
+import math
 import os
 import re
 import threading
@@ -15,9 +17,21 @@ from openpyxl.utils import column_index_from_string, get_column_letter
 from .excel_auditor import get_hidden_cols, get_hidden_rows
 from .excel_loader import load_workbooks_pair
 
-_WB_CACHE: "OrderedDict[Tuple[str, float], Tuple[Any, Any]]" = OrderedDict()
+_WB_CACHE: "OrderedDict[Tuple[str, int, int], Tuple[Any, Any]]" = OrderedDict()
 _CACHE_LOCK = threading.Lock()
 _MAX_CACHE_WORKBOOKS = 6
+
+
+def clear_preview_cache() -> None:
+    """Evict all cached workbooks so re-runs after editing Excel files never read stale data."""
+    with _CACHE_LOCK:
+        for _, (old_f, old_v) in list(_WB_CACHE.items()):
+            try:
+                old_f.close()
+                old_v.close()
+            except Exception:
+                pass
+        _WB_CACHE.clear()
 
 _RANGE_RE = re.compile(r"\$?([A-Za-z]{1,3})\$?(\d+)\s*:\s*\$?([A-Za-z]{1,3})\$?(\d+)")
 _CELL_RE = re.compile(r"(?<![A-Za-z0-9_])\$?([A-Za-z]{1,3})\$?(\d+)(?![A-Za-z0-9_])")
@@ -27,8 +41,8 @@ _ERR_TOKENS = ("#REF!", "#DIV/0!", "#VALUE!", "#NAME?", "#N/A", "#NUM!", "#NULL!
 
 def _get_cached_workbooks(xlsx_path: str) -> Tuple[Any, Any]:
     ap = os.path.abspath(xlsx_path)
-    mtime = os.path.getmtime(ap)
-    key = (ap, mtime)
+    st = os.stat(ap)
+    key = (ap, int(st.st_mtime_ns), int(st.st_size))
     with _CACHE_LOCK:
         hit = _WB_CACHE.get(key)
         if hit is not None:
@@ -66,6 +80,8 @@ def parse_location_cells(location: str) -> List[Tuple[int, int]]:
             r2 = int(m.group(4))
         except Exception:
             continue
+        if not (1 <= r1 <= 1048576 and 1 <= r2 <= 1048576 and 1 <= c1 <= 16384 and 1 <= c2 <= 16384):
+            continue
         r_lo, r_hi = min(r1, r2), max(r1, r2)
         c_lo, c_hi = min(c1, c2), max(c1, c2)
         for r in range(r_lo, min(r_hi, r_lo + 40) + 1):
@@ -102,10 +118,14 @@ def _fmt_cell_value(v: Any) -> str:
     if isinstance(v, bool):
         return "TRUE" if v else "FALSE"
     if isinstance(v, float):
+        if math.isnan(v) or math.isinf(v):
+            return ""
+        if abs(v) < 1e-12:
+            return "0"
         if abs(v - round(v)) < 1e-9 and abs(v) < 1e12:
             return f"{int(round(v)):,}"
         s = f"{v:,.4f}".rstrip("0").rstrip(".")
-        return s
+        return "0" if s in ("-0", "-0.") else s
     if isinstance(v, int):
         return f"{v:,}"
     return str(v).strip()
@@ -118,18 +138,51 @@ def _detect_header_row(ws_v: Any, before_row: int, cols: List[int]) -> Optional[
     best_row = None
     best_score = 0
     scan_limit = min(before_row - 1, 14)
-    col_set = set(cols)
     row_text_counts: Dict[int, int] = {}
-    for (r, c), cell in ws_v._cells.items():
-        if 1 <= r <= scan_limit and c in col_set:
-            val = cell.value
+    cells_dict = getattr(ws_v, "_cells", None)
+    for r in range(1, scan_limit + 1):
+        cnt = 0
+        for c in cols:
+            cell = cells_dict.get((r, c)) if cells_dict is not None else None
+            val = cell.value if cell is not None else None
             if isinstance(val, str) and 1 <= len(val.strip()) <= 24:
-                row_text_counts[r] = row_text_counts.get(r, 0) + 1
+                cnt += 1
+        if cnt:
+            row_text_counts[r] = cnt
     for r, cnt in sorted(row_text_counts.items()):
         if cnt >= 3 and cnt >= best_score:
             best_score = cnt
             best_row = r
     return best_row
+
+
+def _resolve_readable_xlsx(xlsx_path: str) -> str:
+    """Resolve legacy .xls paths to their cached .xlsx conversion when available."""
+    if not xlsx_path.lower().endswith(".xls"):
+        return xlsx_path
+    root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+    xls_cache_dir = os.path.join(root, ".qto_cache", "xls_converted")
+    if os.path.isdir(xls_cache_dir):
+        stem = os.path.splitext(os.path.basename(xlsx_path))[0]
+        try:
+            stat = os.stat(xlsx_path)
+            sig = hashlib.md5(f"{xlsx_path}|{stat.st_size}|{stat.st_mtime}".encode("utf-8")).hexdigest()[:12]
+            exact = os.path.join(xls_cache_dir, f"{stem}_{sig}.xlsx")
+            if os.path.isfile(exact):
+                return exact
+        except OSError:
+            pass
+        # Match exact <stem>_<12hex>.xlsx and prefer the NEWEST modified cache file
+        pat = re.compile(rf"^{re.escape(stem)}_[0-9a-f]{{12}}\.xlsx$", re.IGNORECASE)
+        cands = [
+            os.path.join(xls_cache_dir, fn)
+            for fn in os.listdir(xls_cache_dir)
+            if pat.match(fn) and os.path.isfile(os.path.join(xls_cache_dir, fn))
+        ]
+        if cands:
+            cands.sort(key=lambda p: os.path.getmtime(p), reverse=True)
+            return cands[0]
+    raise ValueError("구버전 .xls 파일의 변환 캐시를 찾을 수 없어 미리보기를 표시할 수 없습니다. 다시 검토를 실행해 주세요.")
 
 
 def extract_excel_preview(
@@ -146,10 +199,12 @@ def extract_excel_preview(
     if not xlsx_path or not os.path.isfile(xlsx_path):
         raise FileNotFoundError(f"엑셀 파일을 찾을 수 없습니다: {xlsx_path}")
 
-    wb_f, wb_v = _get_cached_workbooks(xlsx_path)
+    read_path = _resolve_readable_xlsx(xlsx_path)
+    wb_f, wb_v = _get_cached_workbooks(read_path)
 
     # Resolve target sheet (exact match -> whitespace/case-insensitive fallback)
     resolved_sheet = None
+    sheet_fallback = False
     if sheet_name in wb_f.sheetnames:
         resolved_sheet = sheet_name
     else:
@@ -160,6 +215,7 @@ def extract_excel_preview(
                 break
         if resolved_sheet is None and wb_f.sheetnames:
             resolved_sheet = wb_f.sheetnames[0]
+            sheet_fallback = True
 
     if not resolved_sheet:
         raise ValueError("표시할 시트를 찾을 수 없습니다.")
@@ -172,12 +228,9 @@ def extract_excel_preview(
     targets = parse_location_cells(location)
     target_set = set(targets)
 
-    # Determine sheet populated bounds
-    if ws_v._cells:
-        sheet_max_r = max(r for r, _ in ws_v._cells.keys())
-        sheet_max_c = max(c for _, c in ws_v._cells.keys())
-    else:
-        sheet_max_r, sheet_max_c = 20, 10
+    # Determine sheet populated bounds (O(1) via max_row/max_column)
+    sheet_max_r = max(1, int(getattr(ws_v, "max_row", 0) or getattr(ws_f, "max_row", 0) or 20))
+    sheet_max_c = max(1, int(getattr(ws_v, "max_column", 0) or getattr(ws_f, "max_column", 0) or 10))
 
     if targets:
         min_r = min(r for r, _ in targets)
@@ -225,7 +278,11 @@ def extract_excel_preview(
         # Fallback to raw_f if cached value is None and cell isn't a formula
         disp_v = raw_v if raw_v is not None else ("" if formula else raw_f)
         val_str = _fmt_cell_value(disp_v)
-        is_err = any(tok in val_str for tok in _ERR_TOKENS) or (isinstance(raw_v, str) and any(tok in raw_v for tok in _ERR_TOKENS))
+        is_err = (
+            any(tok in val_str for tok in _ERR_TOKENS)
+            or (isinstance(raw_v, str) and any(tok in raw_v for tok in _ERR_TOKENS))
+            or (formula and any(tok in formula for tok in _ERR_TOKENS))
+        )
         is_num = isinstance(disp_v, (int, float)) and not isinstance(disp_v, bool)
         return {
             "col": c,
@@ -248,16 +305,21 @@ def extract_excel_preview(
             "cells": [_build_cell(r, c) for c in cols],
         })
 
-    # Choose initial focused cell for the Excel fx formula bar
+    # Choose initial focused cell inside the visible preview window
     focus_cell = None
     if targets:
-        tr, tc = targets[0]
+        visible_rows_set = set(row_nums)
+        visible_cols_set = set(cols)
+        in_win = next(((r, c) for r, c in targets if r in visible_rows_set and c in visible_cols_set), None)
+        tr, tc = in_win if in_win is not None else targets[0]
         focus_cell = _build_cell(tr, tc)
 
     return {
         "ok": True,
         "file_name": os.path.basename(xlsx_path),
         "sheet_name": resolved_sheet,
+        "sheet_fallback": sheet_fallback,
+        "requested_sheet": sheet_name,
         "location": location,
         "columns": [
             {"col": c, "letter": get_column_letter(c), "is_hidden": c in hidden_cols}

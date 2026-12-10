@@ -26,7 +26,7 @@ class AuditIssue:
     """Standardized issue record across Excel, CAD, Cross-file, and Rule-pack checks."""
     issue_id: str
     severity: str          # "확정오류" | "검토필요" | "참고알림"
-    source: str            # "EXCEL" | "CAD" | "CAD-EXCEL" | "CROSS-FILE" | "RULE-PACK"
+    source: str            # "EXCEL" | "CAD" | "CAD-EXCEL" | "CROSS-FILE" | "RULE-PACK" | "QUANTITY" | "BOQ" | "BOQ-QTO"
     category: str          # e.g., "숨김행·열합산", "규격/등급불일치", "CAD단위중량오기"
     file_name: str
     file_path: str
@@ -90,12 +90,15 @@ class ReviewReport:
     cad_material_tables: List[RebarRowSummary] = field(default_factory=list)
     ratio_checks: List[Dict[str, Any]] = field(default_factory=list)
     quantity_analysis: Dict[str, Any] = field(default_factory=dict)
+    review_mode: str = "qto_cad"  # "qto_cad" | "boq_qto"
+    boq_analysis: Dict[str, Any] = field(default_factory=dict)
 
     def to_dict(self) -> Dict[str, Any]:
         return {
             "project_dir": self.project_dir,
             "project_name": self.project_name,
             "rule_packs": self.rule_packs,
+            "review_mode": self.review_mode,
             "audited_excel_files": self.audited_excel_files,
             "audited_cad_files": self.audited_cad_files,
             "skipped_files": self.skipped_files,
@@ -104,4 +107,5 @@ class ReviewReport:
             "cad_material_tables": [t.to_dict() for t in self.cad_material_tables],
             "ratio_checks": self.ratio_checks,
             "quantity_analysis": self.quantity_analysis,
+            "boq_analysis": self.boq_analysis,
         }

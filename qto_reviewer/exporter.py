@@ -175,7 +175,14 @@ def export_revision_order_excel(
                     cell.number_format = "#,##0.000"
             else:
                 cell.alignment = Alignment(horizontal="left", vertical="center", wrap_text=True)
-        ws2.row_dimensions[r_idx].height = 52
+        # Dynamic row height so wrapped long formulas/instructions never clip on A4/PDF print (A-6)
+        est_lines = max(
+            2,
+            (len(str(it.detail or "")) // 34) + 1,
+            (len(str(it.instruction or "")) // 34) + 1,
+            (len(str(it.formula_or_expr or "")) // 26) + 1,
+        )
+        ws2.row_dimensions[r_idx].height = min(135, max(44, est_lines * 16 + 10))
 
     ws2.auto_filter.ref = f"A3:T{max(3, len(issues) + 3)}"
 
@@ -225,51 +232,120 @@ def export_revision_order_excel(
         ws_grp.row_dimensions[r_g].height = 38
     ws_grp.auto_filter.ref = f"A3:J{max(3, len(grouped) + 3)}"
 
-    # Sheet 3: CAD_재료표_검산내역
-    ws3 = wb.create_sheet("CAD_재료표_검산내역")
-    headers3 = [
-        "도면 파일", "도면명 / 위치", "표ID", "자재구분", "규격/직경",
-        "CAD 총길이(m)", "CAD 단위중량", "KS 표준단위중량", "CAD 표기중량", "KS 적정중량",
-        "단위", "판정"
-    ]
-    widths3 = [30, 28, 7, 10, 16, 15, 13, 14, 14, 14, 7, 12]
-    setup_sheet(ws3, f"CAD 도면 철근·형강 재료표 KS 자동 검산 내역 — {report.project_name}", 3, headers3, widths3)
+    is_boq_mode = getattr(report, "review_mode", "qto_cad") == "boq_qto"
 
-    for idx, t in enumerate(report.cad_material_tables, 4):
-        is_ng = (
-            t.ks_unit_weight is not None
-            and t.cad_unit_weight is not None
-            and abs(t.cad_unit_weight - t.ks_unit_weight) / max(t.ks_unit_weight, 1e-6) > 0.03
-        )
-        verdict = "단위중량오기" if is_ng else "정상"
-        vals = [
-            t.drawing_file, t.drawing_title, t.table_id, t.material_type, t.spec,
-            t.total_length, t.cad_unit_weight, t.ks_unit_weight, t.cad_weight, t.ks_expected_weight,
-            t.unit, verdict,
+    if is_boq_mode:
+        ba = report.boq_analysis or {}
+        comps = ba.get("comparisons") or []
+        ws_boq = wb.create_sheet("내역서↔수량_대조표")
+        b_headers = [
+            "공종", "품명 / 규격", "내역단위", "산출단위",
+            "산출서 수량", "내역서 수량", "수량 차이",
+            "내역 단가(원)", "내역 금액(원)", "금액 영향(원)",
+            "판정", "내역서 위치", "수량산출서 위치"
         ]
-        for c_idx, val in enumerate(vals, 1):
-            cell = _write_safe_cell(ws3, idx, c_idx, val)
-            cell.border = border
-            cell.font = font_body
-            if c_idx == 12:
-                cell.font = font_red if is_ng else font_ok
-                cell.fill = fill_err if is_ng else fill_ok
-                cell.alignment = Alignment(horizontal="center", vertical="center")
-            elif isinstance(val, (int, float)):
-                cell.alignment = Alignment(horizontal="right", vertical="center")
-                cell.number_format = "#,##0.000"
-                if is_ng and c_idx in (7, 9):
-                    cell.font = font_red
-            else:
-                cell.alignment = Alignment(horizontal="center" if c_idx in (3, 4, 5, 11) else "left", vertical="center", wrap_text=True)
-        ws3.row_dimensions[idx].height = 22
+        b_widths = [16, 32, 9, 9, 13, 13, 13, 14, 16, 16, 13, 24, 24]
+        setup_sheet(ws_boq, f"내역서 ↔ 수량산출서 항목별 대조표 — {report.project_name}", 3, b_headers, b_widths)
+        for r_b, row in enumerate(comps, 4):
+            st_lbl = row.get("status", "")
+            b_vals = [
+                row.get("trade", ""), row.get("item_name", ""),
+                row.get("boq_unit", ""), row.get("qto_unit", ""),
+                row.get("qto_qty"), row.get("boq_qty"), row.get("diff_qty"),
+                row.get("unit_price", 0), row.get("boq_amount", 0), row.get("cost_impact_krw", 0),
+                st_lbl, row.get("boq_ref", ""), row.get("qto_ref", ""),
+            ]
+            for c_idx, val in enumerate(b_vals, 1):
+                cell = _write_safe_cell(ws_boq, r_b, c_idx, "" if val is None else val)
+                cell.border = border
+                cell.font = font_body
+                if c_idx == 11:
+                    if st_lbl in ("수량불일치", "단위불일치", "내역누락"):
+                        cell.font, cell.fill = font_red, fill_err
+                    elif st_lbl == "근거미확인":
+                        cell.font, cell.fill = font_amber, fill_warn
+                    else:
+                        cell.font, cell.fill = font_ok, fill_ok
+                    cell.alignment = Alignment(horizontal="center", vertical="center")
+                elif isinstance(val, (int, float)):
+                    cell.alignment = Alignment(horizontal="right", vertical="center")
+                    cell.number_format = "#,##0" if c_idx in (8, 9, 10) else "#,##0.000"
+                    if c_idx == 10 and abs(val) > 0:
+                        cell.font = font_red
+                else:
+                    cell.alignment = Alignment(horizontal="center" if c_idx in (3, 4) else "left", vertical="center", wrap_text=True)
+            ws_boq.row_dimensions[r_b].height = 24
+        ws_boq.auto_filter.ref = f"A3:M{max(3, len(comps) + 3)}"
+
+        ws_cost = wb.create_sheet("공사비·단가_요약")
+        c_headers = ["공종", "내역 항목 수", "내역 합계금액(원)", "불일치 건수", "예상 공사비 영향(원)"]
+        c_widths = [24, 14, 22, 14, 22]
+        setup_sheet(ws_cost, f"공종별 공사비 및 수량오류 금액 영향 요약 — {report.project_name}", 3, c_headers, c_widths)
+        tsum = ba.get("trade_summary") or []
+        for r_c, tr in enumerate(tsum, 4):
+            c_vals = [tr.get("trade", ""), tr.get("item_count", 0), tr.get("boq_amount", 0), tr.get("mismatch_count", 0), tr.get("cost_impact_krw", 0)]
+            for c_idx, val in enumerate(c_vals, 1):
+                cell = _write_safe_cell(ws_cost, r_c, c_idx, val)
+                cell.border = border
+                cell.font = font_bold if c_idx == 1 else font_body
+                if isinstance(val, (int, float)):
+                    cell.alignment = Alignment(horizontal="right", vertical="center")
+                    cell.number_format = "#,##0"
+                    if c_idx == 5 and abs(val) > 0:
+                        cell.font = font_red
+                else:
+                    cell.alignment = Alignment(horizontal="left", vertical="center", wrap_text=True)
+            ws_cost.row_dimensions[r_c].height = 22
+    else:
+        # Sheet 3: CAD_재료표_검산내역
+        ws3 = wb.create_sheet("CAD_재료표_검산내역")
+        headers3 = [
+            "도면 파일", "도면명 / 위치", "표ID", "자재구분", "규격/직경",
+            "CAD 총길이(m)", "CAD 단위중량", "KS 표준단위중량", "CAD 표기중량", "KS 적정중량",
+            "단위", "판정"
+        ]
+        widths3 = [30, 28, 7, 10, 16, 15, 13, 14, 14, 14, 7, 12]
+        setup_sheet(ws3, f"CAD 도면 철근·형강 재료표 KS 자동 검산 내역 — {report.project_name}", 3, headers3, widths3)
+
+        from .cad_engine import is_cad_unit_weight_mismatch
+
+        for idx, t in enumerate(report.cad_material_tables, 4):
+            is_ng = is_cad_unit_weight_mismatch(t.material_type, t.cad_unit_weight, t.ks_unit_weight)
+            verdict = "단위중량오기" if is_ng else "정상"
+            vals = [
+                t.drawing_file, t.drawing_title, t.table_id, t.material_type, t.spec,
+                t.total_length, t.cad_unit_weight, t.ks_unit_weight, t.cad_weight, t.ks_expected_weight,
+                t.unit, verdict,
+            ]
+            for c_idx, val in enumerate(vals, 1):
+                cell = _write_safe_cell(ws3, idx, c_idx, val)
+                cell.border = border
+                cell.font = font_body
+                if c_idx == 12:
+                    cell.font = font_red if is_ng else font_ok
+                    cell.fill = fill_err if is_ng else fill_ok
+                    cell.alignment = Alignment(horizontal="center", vertical="center")
+                elif isinstance(val, (int, float)):
+                    cell.alignment = Alignment(horizontal="right", vertical="center")
+                    cell.number_format = "#,##0.000"
+                    if is_ng and c_idx in (7, 9):
+                        cell.font = font_red
+                else:
+                    cell.alignment = Alignment(horizontal="center" if c_idx in (3, 4, 5, 11) else "left", vertical="center", wrap_text=True)
+            ws3.row_dimensions[idx].height = 22
 
     # Sheet 4: 공종별_물량타당성 (if quantity_analysis is present)
     qa = report.quantity_analysis or {}
     trades = qa.get("trades") or []
     if trades:
         ws4 = wb.create_sheet("공종별_물량타당성")
-        eff_len = qa.get("user_length_m") or qa.get("detected_length_m")
+        raw_len = qa.get("user_length_m") or qa.get("detected_length_m")
+        try:
+            eff_len = float(raw_len) if raw_len not in (None, "") else None
+            if eff_len is not None and (not math.isfinite(eff_len) or eff_len <= 0):
+                eff_len = None
+        except Exception:
+            eff_len = None
         len_note = f" (적용연장 L={eff_len:,.1f}m)" if eff_len else ""
         headers4 = [
             "공종", "콘크리트(㎥)", "콘크리트 비중(%)", "철근(ton)", "철근 비중(%)",
@@ -368,7 +444,17 @@ def export_revision_order_excel(
                 ws4.row_dimensions[cur_r].height = min(140, 18 * est_lines + 6)
                 cur_r += 1
 
-    wb.save(out_path)
+    tmp_out = f"{out_path}.tmp_{os.getpid()}"
+    try:
+        wb.save(tmp_out)
+        os.replace(tmp_out, out_path)
+    except PermissionError:
+        if os.path.exists(tmp_out):
+            try:
+                os.remove(tmp_out)
+            except Exception:
+                pass
+        raise PermissionError(f"대상 파일이 엑셀 등에서 열려 있어 저장할 수 없습니다. 파일을 닫고 다시 시도해 주세요: {os.path.basename(out_path)}")
     return out_path
 
 
@@ -403,18 +489,39 @@ def export_annotated_excels_com(
     import win32com.client
 
     pythoncom.CoInitialize()
-    excel = win32com.client.DispatchEx("Excel.Application")
-    excel.Visible = False
-    excel.DisplayAlerts = False
-    excel.AskToUpdateLinks = False
+    excel = None
     try:
+        excel = win32com.client.DispatchEx("Excel.Application")
+        excel.Visible = False
+        excel.DisplayAlerts = False
+        excel.AskToUpdateLinks = False
+        try:
+            excel.AutomationSecurity = 3
+        except Exception:
+            pass
+
+        used_dst_names: Dict[str, int] = {}
         for src_path, file_issues in by_file.items():
             base = os.path.basename(src_path)
-            dst_path = os.path.join(out_dir, f"[검토표시본]_{base}")
-            shutil.copy2(src_path, dst_path)
+            stem, ext = os.path.splitext(base)
+            key_low = base.lower()
+            if key_low in used_dst_names:
+                used_dst_names[key_low] += 1
+                parent_lbl = re.sub(r'[<>:"/\\|?*]', "_", os.path.basename(os.path.dirname(src_path)))[:20]
+                out_name = f"[검토표시본]_{parent_lbl}_{stem}_{used_dst_names[key_low]}{ext}"
+            else:
+                used_dst_names[key_low] = 1
+                out_name = f"[검토표시본]_{base}"
+            dst_path = os.path.join(out_dir, out_name)
 
-            wb = excel.Workbooks.Open(os.path.abspath(dst_path), UpdateLinks=0, ReadOnly=False)
+            wb = None
             try:
+                shutil.copy2(src_path, dst_path)
+                try:
+                    os.chmod(dst_path, 0o666)
+                except OSError:
+                    pass
+                wb = excel.Workbooks.Open(os.path.abspath(dst_path), UpdateLinks=0, ReadOnly=False)
                 for it in file_issues:
                     # Locate matching worksheet
                     ws = None
@@ -443,13 +550,20 @@ def export_annotated_excels_com(
                             continue
                 wb.Save()
                 saved_files.append(dst_path)
+            except Exception:
+                continue
             finally:
-                wb.Close(SaveChanges=False)
+                if wb is not None:
+                    try:
+                        wb.Close(SaveChanges=False)
+                    except Exception:
+                        pass
     finally:
-        try:
-            excel.Quit()
-        except Exception:
-            pass
+        if excel is not None:
+            try:
+                excel.Quit()
+            except Exception:
+                pass
         pythoncom.CoUninitialize()
 
     return saved_files
@@ -494,8 +608,10 @@ def export_standalone_html_report(
             except Exception:
                 pass
 
+    rmode = getattr(report, "review_mode", "qto_cad") or "qto_cad"
     payload = {
         "project_name": report.project_name,
+        "review_mode": rmode,
         "rule_packs": report.rule_packs,
         "excel_count": len(report.audited_excel_files),
         "cad_count": len(report.audited_cad_files),
@@ -506,9 +622,21 @@ def export_standalone_html_report(
         "cad_tables": [t.to_dict() for t in report.cad_material_tables],
         "svgs": svg_map,
         "quantity_analysis": report.quantity_analysis or {},
+        "boq_analysis": report.boq_analysis or {},
     }
-    safe_json = json.dumps(payload, ensure_ascii=False).replace("</script>", "<\\/script>")
-    title_esc = _html.escape(f"수량산출서 검토 리포트 — {report.project_name}")
+    safe_json = (
+        json.dumps(payload, ensure_ascii=False)
+        .replace("</", "<\\/")
+        .replace("<!--", "<\\!--")
+    )
+    mode_title_prefix = "내역서↔수량산출서 검토 리포트" if rmode == "boq_qto" else "수량산출서 검토 리포트"
+    title_esc = _html.escape(f"{mode_title_prefix} — {report.project_name}")
+    second_tab_label = "💰 내역서 ↔ 수량 대조표 · 공사비 요약" if rmode == "boq_qto" else "📊 공종별 물량·타당성 & AI 소견"
+    hdr_counts_txt = (
+        f"내역서 {(report.stats or {}).get('boq_file_count', 0)}개 · 수량산출서 {(report.stats or {}).get('qto_file_count', 0)}개"
+        if rmode == "boq_qto"
+        else f"엑셀 {len(report.audited_excel_files)}개 · CAD {len(report.audited_cad_files)}개"
+    )
 
     doc = f"""<!DOCTYPE html>
 <html lang="ko"><head><meta charset="UTF-8"/><meta name="viewport" content="width=device-width,initial-scale=1"/>
@@ -533,7 +661,7 @@ def export_standalone_html_report(
   .b{{display:inline-block;padding:2px 7px;border-radius:10px;font-size:11px;font-weight:700}}
   .be{{background:#fdecea;color:#c0392b}} .bw{{background:#fff5d6;color:#9c6500}} .bi{{background:#e7f1fb;color:#1f5f99}} .bs{{background:#e6f4ea;color:#1e7e34}}
   .grid{{display:grid;grid-template-columns:100px 1fr;gap:8px 10px;font-size:12.5px;margin-top:10px}}
-  .dt{{color:#6b7280;font-weight:600}} .fbox{{background:#f8fafc;border:1px solid #dce2ec;border-radius:6px;padding:8px;font-family:Consolas,monospace;font-size:12px}}
+  .dt{{color:#6b7280;font-weight:600}} .fbox{{background:#f8fafc;border:1px solid #dce2ec;border-radius:6px;padding:8px;font-family:Consolas,monospace;font-size:12px;word-break:break-all;white-space:pre-wrap}}
   .svgbox{{margin-top:12px;border:1px solid #dce2ec;border-radius:8px;padding:8px;background:#f8fafc}}
   .htabs{{display:flex;gap:6px;padding:6px 20px 0;background:#eef2f7;border-bottom:1px solid #dce2ec}}
   .htab{{padding:7px 14px;font-size:12.5px;font-weight:700;cursor:pointer;border:1px solid transparent;border-bottom:none;border-radius:7px 7px 0 0;color:#475569}}
@@ -543,14 +671,23 @@ def export_standalone_html_report(
   .qanom.err{{border-color:#fecaca;background:#fef2f2;color:#991b1b}}
   .qaibox{{background:#f8fafc;border:1.5px solid #c7d2fe;border-radius:8px;padding:12px 14px}}
   .qaibody{{white-space:pre-wrap;font-size:12.8px;line-height:1.65;color:#1e293b;margin-top:6px}}
+  @media print {{
+    body {{ height: auto !important; background: #fff !important; }}
+    .fbar, .htabs {{ display: none !important; }}
+    .main {{ display: block !important; overflow: visible !important; padding: 6px !important; }}
+    .left, .right, .qwrap {{ width: 100% !important; overflow: visible !important; border: none !important; page-break-inside: avoid; }}
+    table {{ page-break-inside: auto; }}
+    tr {{ page-break-inside: avoid; page-break-after: auto; }}
+    thead {{ display: table-header-group; }}
+  }}
 </style></head>
 <body>
 <header><div><h1>{title_esc}</h1><div class="sub">공유용 독립 검토 리포트 (프로그램 설치 없이 브라우저에서 바로 열람 가능)</div></div>
-<div style="font-size:12px;opacity:.9">엑셀 {len(report.audited_excel_files)}개 · CAD {len(report.audited_cad_files)}개</div></header>
+<div style="font-size:12px;opacity:.9">{hdr_counts_txt}</div></header>
 <div class="kpis" id="kpis"></div>
 <div class="htabs">
   <div class="htab active" id="htIssues" onclick="swTab('issues')">검토 이슈 목록</div>
-  <div class="htab" id="htQty" onclick="swTab('qty')">📊 공종별 물량·타당성 & AI 소견</div>
+  <div class="htab" id="htQty" onclick="swTab('qty')">{second_tab_label}</div>
 </div>
 <div class="main">
   <div class="left" id="pLeft">
@@ -567,7 +704,7 @@ def export_standalone_html_report(
 <script>
 const DATA = {safe_json};
 let SEL = DATA.issues.length ? DATA.issues[0].issue_id : null;
-const esc = s => String(s??'').replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;');
+const esc = s => String(s??'').replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;').replace(/"/g,'&quot;').replace(/'/g,'&#39;');
 const sb = s => s==='확정오류'?'<span class="b be">확정오류</span>':s==='검토필요'?'<span class="b bw">검토필요</span>':'<span class="b bi">참고알림</span>';
 document.getElementById('kpis').innerHTML = `
   <div class="kpi"><div class="l">총 이슈</div><div class="v">${{DATA.issues.length}}</div></div>
@@ -611,6 +748,24 @@ function swTab(t){{
 }}
 function renderQty(){{
   const el=document.getElementById('pQty');
+  if(DATA.review_mode==='boq_qto'){{
+    const ba=DATA.boq_analysis||{{}};
+    const t=ba.totals||{{}};
+    const comps=ba.comparisons||[];
+    const trs=ba.trade_summary||[];
+    const fk=v=>(v===null||v===undefined||v==='')?'-':Number(v).toLocaleString('ko-KR');
+    el.innerHTML=`
+      <div style="display:flex;gap:10px;flex-wrap:wrap">
+        <div class="kpi"><div class="l">내역 합계금액</div><div class="v">${{fk(t.total_boq_amount||0)}}원</div></div>
+        <div class="kpi"><div class="l">수량오류 순영향</div><div class="v" style="color:#c0392b">${{(t.net_cost_impact_krw||0)>=0?'+':''}}${{fk(t.net_cost_impact_krw||0)}}원</div></div>
+        <div class="kpi"><div class="l">일치 / 불일치 / 누락</div><div class="v">${{t.matched_ok_count||0}} / ${{t.mismatch_count||0}} / ${{t.boq_missing_count||0}}</div></div>
+      </div>
+      ${{trs.length?`<h3 style="margin:6px 0 4px;font-size:14px;color:#1f4e78">💰 공종별 공사비 요약</h3><table><thead><tr><th>공종</th><th style="text-align:right">항목수</th><th style="text-align:right">내역 금액(원)</th><th style="text-align:right">불일치</th><th style="text-align:right">금액 영향(원)</th></tr></thead><tbody>${{trs.map(x=>`<tr><td><b>${{esc(x.trade)}}</b></td><td style="text-align:right">${{x.item_count}}</td><td style="text-align:right">${{fk(x.boq_amount)}}</td><td style="text-align:right">${{x.mismatch_count}}</td><td style="text-align:right;font-weight:700;color:${{x.cost_impact_krw?'#c0392b':'#1e7e34'}}">${{x.cost_impact_krw>0?'+':''}}${{fk(x.cost_impact_krw)}}</td></tr>`).join('')}}</tbody></table>`:''}}
+      <h3 style="margin:8px 0 4px;font-size:14px;color:#1f4e78">📊 내역서 ↔ 수량산출서 항목별 대조 (${{comps.length}}건)</h3>
+      <table><thead><tr><th>공종</th><th>품명·규격</th><th>단위</th><th style="text-align:right">산출서</th><th style="text-align:right">내역서</th><th style="text-align:right">차이</th><th style="text-align:right">금액영향(원)</th><th style="text-align:center">판정</th></tr></thead><tbody>
+      ${{comps.map(c=>`<tr><td>${{esc(c.trade)}}</td><td><b>${{esc(c.item_name)}}</b></td><td>${{esc(c.boq_unit||c.qto_unit)}}</td><td style="text-align:right">${{c.qto_qty??'-'}}</td><td style="text-align:right">${{c.boq_qty??'-'}}</td><td style="text-align:right">${{c.diff_qty??'-'}}</td><td style="text-align:right;font-weight:700">${{c.cost_impact_krw?fk(c.cost_impact_krw):'-'}}</td><td style="text-align:center"><b>${{esc(c.status)}}</b></td></tr>`).join('')}}</tbody></table>`;
+    return;
+  }}
   const qa=DATA.quantity_analysis||{{}};
   const trades=qa.trades||[];
   if(!trades.length){{el.innerHTML='<div style="padding:30px;color:#64748b;text-align:center">공종별 물량 집계 데이터가 없습니다.</div>';return;}}
@@ -643,19 +798,38 @@ render();
 renderQty();
 </script></body></html>"""
 
-    with open(out_path, "w", encoding="utf-8") as fp:
-        fp.write(doc)
+    tmp_html = f"{out_path}.tmp_{os.getpid()}"
+    try:
+        with open(tmp_html, "w", encoding="utf-8") as fp:
+            fp.write(doc)
+        os.replace(tmp_html, out_path)
+    except PermissionError:
+        if os.path.exists(tmp_html):
+            try:
+                os.remove(tmp_html)
+            except Exception:
+                pass
+        raise PermissionError(f"대상 HTML 파일이 사용 중이어서 저장할 수 없습니다: {os.path.basename(out_path)}")
     return out_path
 
 
 def merge_review_decisions(base_report: ReviewReport, incoming_dict: Dict[str, Any]) -> Tuple[int, int]:
     """
     Merge collaborative review decisions (.qto.json) from a teammate into base_report.
-    Matches issues by (file_name, sheet_or_drawing, location, category) or issue_id.
+    Matches issues by unique (file_name, sheet_or_drawing, location, category, item_name) or issue_id.
     Preserves newer updated_at edits and appends distinct teammate comments without data loss.
     Returns (updated_count, added_comment_count).
     """
-    def _sig(d: Dict[str, Any]) -> Tuple[str, str, str, str]:
+    def _sig_full(d: Dict[str, Any]) -> Tuple[str, str, str, str, str]:
+        return (
+            str(d.get("file_name", "")),
+            str(d.get("sheet_or_drawing", "")),
+            str(d.get("location", "")),
+            str(d.get("category", "")),
+            str(d.get("item_name", "")),
+        )
+
+    def _sig_base(d: Dict[str, Any]) -> Tuple[str, str, str, str]:
         return (
             str(d.get("file_name", "")),
             str(d.get("sheet_or_drawing", "")),
@@ -663,23 +837,54 @@ def merge_review_decisions(base_report: ReviewReport, incoming_dict: Dict[str, A
             str(d.get("category", "")),
         )
 
-    by_sig = {_sig(it.to_dict()): it for it in base_report.issues}
+    sig_base_counts: Dict[Tuple[str, str, str, str], int] = defaultdict(int)
+    by_sig_full: Dict[Tuple[str, str, str, str, str], AuditIssue] = {}
+    by_sig_base: Dict[Tuple[str, str, str, str], AuditIssue] = {}
+    for it in base_report.issues:
+        d_it = it.to_dict()
+        sf = _sig_full(d_it)
+        sb = _sig_base(d_it)
+        by_sig_full[sf] = it
+        sig_base_counts[sb] += 1
+        by_sig_base[sb] = it
     by_id = {it.issue_id: it for it in base_report.issues}
     updated = 0
     commented = 0
 
     for inc in incoming_dict.get("issues", []):
-        target = by_sig.get(_sig(inc)) or by_id.get(inc.get("issue_id", ""))
+        if not isinstance(inc, dict):
+            continue
+        sb = _sig_base(inc)
+        target = by_sig_full.get(_sig_full(inc))
+        if target is None and sig_base_counts.get(sb, 0) == 1:
+            target = by_sig_base.get(sb)
+        if target is None:
+            target = by_id.get(inc.get("issue_id", ""))
         if not target:
             continue
         inc_ts = str(inc.get("updated_at", "") or "")
         cur_ts = str(target.updated_at or "")
-        inc_changed = bool(inc_ts or inc.get("comment") or inc.get("assignee") or (inc.get("status", "검토중") != "검토중"))
+        inc_changed = bool(
+            inc_ts
+            or inc.get("comment")
+            or inc.get("assignee")
+            or (inc.get("status", "검토중") != "검토중")
+            or (inc.get("accepted") is False)
+        )
         if not inc_changed:
             continue
 
-        # Take newer status / accepted / instruction / assignee
-        if inc_ts >= cur_ts:
+        # Take newer status / accepted / instruction / assignee (avoid inflating updated on identical re-imports)
+        should_apply = (inc_ts > cur_ts) or (
+            inc_ts == cur_ts
+            and (
+                (inc.get("status") and str(inc.get("status")) != target.status)
+                or ("accepted" in inc and bool(inc["accepted"]) != target.accepted)
+                or (inc.get("assignee") and str(inc.get("assignee")) != target.assignee)
+                or (inc.get("instruction") and str(inc.get("instruction")) != target.instruction)
+            )
+        )
+        if should_apply:
             if "accepted" in inc:
                 target.accepted = bool(inc["accepted"])
             if inc.get("status"):
@@ -694,13 +899,24 @@ def merge_review_decisions(base_report: ReviewReport, incoming_dict: Dict[str, A
                 target.updated_at = inc_ts
             updated += 1
 
-        # Always merge distinct teammate comments cleanly
+        # Always merge distinct teammate comment lines cleanly (line-level dedup, not naive substring)
         inc_c = str(inc.get("comment", "") or "").strip()
-        if inc_c and inc_c not in (target.comment or ""):
+        if inc_c:
+            existing_lines = {ln.strip() for ln in (target.comment or "").splitlines() if ln.strip()}
             author = inc.get("updated_by") or inc.get("assignee") or "팀원"
-            tag = f"[{author}] {inc_c}" if not inc_c.startswith("[") else inc_c
-            target.comment = f"{target.comment}\n{tag}".strip() if target.comment else tag
-            commented += 1
+            added_any = False
+            for raw_ln in inc_c.splitlines():
+                ln = raw_ln.strip()
+                if not ln:
+                    continue
+                tagged = f"[{author}] {ln}" if not ln.startswith("[") else ln
+                if ln not in existing_lines and tagged not in existing_lines:
+                    target.comment = f"{target.comment}\n{tagged}".strip() if target.comment else tagged
+                    existing_lines.add(tagged)
+                    existing_lines.add(ln)
+                    added_any = True
+            if added_any:
+                commented += 1
 
     # Preserve incoming quantity_analysis user_length_m / scale_note / ai_deep_review if missing locally
     inc_qa = incoming_dict.get("quantity_analysis")

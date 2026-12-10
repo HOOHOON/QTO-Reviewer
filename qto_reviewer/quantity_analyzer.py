@@ -25,18 +25,21 @@ MASTER_FILE_RE = re.compile(
     re.IGNORECASE,
 )
 
-# Normalized trade classification rules (ordered by specificity)
+# Normalized trade classification rules (ordered by specificity — A-5 expanded)
 TRADE_RULES: List[Tuple[str, re.Pattern]] = [
-    ("지하연속벽", re.compile(r"지하연속벽|슬러리월|slurry", re.I)),
-    ("토공", re.compile(r"토공|토적|굴착|터파기", re.I)),
-    ("가시설공", re.compile(r"가시설|흙막이|복공|가도|가교", re.I)),
-    ("보강·차수공", re.compile(r"보강공|약액주입|차수공|그라우팅|언더피닝|지반개량", re.I)),
-    ("포장·부대공", re.compile(r"포장공|포장|부대공|배수공|신축이음|방호벽|진입도로", re.I)),
-    ("옹벽공", re.compile(r"옹벽", re.I)),
-    ("교량 상부공", re.compile(r"상부|슬래브|거더|bicon|psc|빔|거더교|강교", re.I)),
-    ("교량 하부공", re.compile(r"하부|교대|교각", re.I)),
-    ("구조물공", re.compile(r"구조물|본체|전력구|박스|터널|수직구|라멘|암거", re.I)),
-    ("관로·포설공", re.compile(r"포설|관로|배관|맨홀", re.I)),
+    ("지하연속벽", re.compile(r"지하연속벽|슬러리월|slurry|d[\-\s]?wall", re.I)),
+    ("기초·말뚝공", re.compile(r"말뚝|파일|pile|phc|강관말뚝|현장타설말뚝|기초공|케이슨", re.I)),
+    ("토공", re.compile(r"토공|토적|굴착|터파기|절토|성토|사토|잔토|비탈면", re.I)),
+    ("가시설공", re.compile(r"가시설|흙막이|복공|가도|가교|cip|scw|시트파일|sheet\s*pile|어스앵커|스트럿|띠장", re.I)),
+    ("보강·차수공", re.compile(r"보강공|약액주입|차수공|그라우팅|언더피닝|지반개량|jsp|lw|sgr|소일네일|락볼트", re.I)),
+    ("배수공", re.compile(r"배수공|우수관|오수관|측구|집수정|암거배수|흄관|vr관|배수로", re.I)),
+    ("포장·부대공", re.compile(r"포장공|포장|아스콘|부대공|신축이음|방호벽|가드레일|안전시설|표지판|차선도색|진입도로|조경", re.I)),
+    ("옹벽공", re.compile(r"옹벽|보강토", re.I)),
+    ("교량 상부공", re.compile(r"상부|슬래브|거더|bicon|psc|빔|거더교|강교|교면|신축장치", re.I)),
+    ("교량 하부공", re.compile(r"하부|교대|교각|교좌|받침", re.I)),
+    ("전기·기계설비", re.compile(r"전기설비|전기공|조명|환기설비|기계설비|소방|자동제어|계측", re.I)),
+    ("구조물공", re.compile(r"구조물|본체|전력구|공동구|박스|터널|수직구|라멘|암거|저류조|펌프장", re.I)),
+    ("관로·포설공", re.compile(r"포설|관로|배관|맨홀|상수도|하수도|통신관", re.I)),
 ]
 
 # Subtotal/total row label detector (avoid double counting!)
@@ -59,7 +62,7 @@ EXPLICIT_LEN_RE = re.compile(
     r"(?:총\s*연\s*장|교\s*장|구\s*간\s*연\s*장|연\s*장)\s*[:=：]?\s*(?:L\s*=\s*)?(\d{1,5}(?:,\d{3})*(?:\.\d+)?)\s*(km|m)\b",
     re.I,
 )
-L_EQ_RE = re.compile(r"(?<![A-Za-z])L\s*=\s*(\d{1,5}(?:\.\d+)?)\s*m\b")
+_NON_STRUCT_LEN_RE = re.compile(r"말뚝|파일|PILE|철근|강관|케이블|천공|보링|압입|그라우팅", re.I)
 
 # Unit normalization
 UNIT_M3 = {"m3", "㎥", "m³", "cbm", "루베"}
@@ -167,22 +170,27 @@ def _select_primary_summary_sheets(wb_f, cfg: ScopeConfig) -> Dict[str, List[str
     conc_cands.sort(key=lambda x: x[0])
     gen_cands.sort(key=lambda x: x[0])
 
-    # Pick only the top primary sheet for each role (prevents summing both '총집' and 'A1 집')
+    # Pick the top unified summary sheet if present (prio < 2), or all per-structure summary sheets when no unified sheet exists
+    def _pick_role(cands: List[Tuple[int, str]]) -> List[str]:
+        if not cands:
+            return []
+        if cands[0][0] < 200:
+            return [cands[0][1]]
+        return [sn for _, sn in cands]
+
     selected = {
-        "general": [gen_cands[0][1]] if gen_cands else [],
-        "rebar": [rebar_cands[0][1]] if rebar_cands else [],
-        "steel": [steel_cands[0][1]] if steel_cands else [],
-        "concrete": [conc_cands[0][1]] if conc_cands else [],
+        "general": _pick_role(gen_cands),
+        "rebar": _pick_role(rebar_cands),
+        "steel": _pick_role(steel_cands),
+        "concrete": _pick_role(conc_cands),
     }
-    # Special case: master summary workbooks often have BOTH '내역서적용수량' and '주요자재집계표'
-    # Keep only the single best general sheet (내역서적용수량 or 주요자재집계표) to avoid double counting!
     return selected
 
 
 def _detect_header_cols(row_cells: List[Tuple[int, Any]]) -> Optional[Dict[str, Any]]:
     """
     Detect if a row is a summary table header row and return column indices:
-    {'unit_col': int|None, 'qty_col': int|None, 'surcharge_col': int|None, 'exclude_cols': set[int]}
+    {'unit_col': int|None, 'qty_col': int|None, 'exclude_cols': set[int]}
     """
     texts: Dict[int, str] = {}
     for c, v in row_cells:
@@ -193,7 +201,6 @@ def _detect_header_cols(row_cells: List[Tuple[int, Any]]) -> Optional[Dict[str, 
 
     unit_col = None
     qty_col = None
-    surcharge_col = None
     exclude_cols: Set[int] = set()
     has_label_hdr = False
 
@@ -202,13 +209,11 @@ def _detect_header_cols(row_cells: List[Tuple[int, Any]]) -> Optional[Dict[str, 
             has_label_hdr = True
         if t in ("단위", "unit") or t.startswith("단위("):
             unit_col = c
-        elif t in ("합계", "계", "총계", "총합", "수량", "적용수량", "정미량", "소계", "물량"):
+        elif t in ("합계", "계", "총계", "총합", "수량", "적용수량", "설계수량", "변경수량", "당초수량", "최종수량", "정미량", "소계", "물량"):
             # Prefer rightmost total/sum column before surcharge/remarks
             qty_col = c
-        elif any(k in t for k in ("할증", "비고", "단가", "금액", "단위중량", "%", "율", "적요", "산출근거")):
+        elif any(k in t for k in ("할증", "비고", "단가", "금액", "단위중량", "%", "율", "적요", "산출근거", "증감")):
             exclude_cols.add(c)
-            if "할증" in t:
-                surcharge_col = c
 
     if unit_col is None and not (has_label_hdr and qty_col is not None):
         return None
@@ -216,17 +221,43 @@ def _detect_header_cols(row_cells: List[Tuple[int, Any]]) -> Optional[Dict[str, 
     return {
         "unit_col": unit_col,
         "qty_col": qty_col,
-        "surcharge_col": surcharge_col,
         "exclude_cols": exclude_cols,
         "max_hdr_col": max(texts.keys()),
     }
 
 
+def _refine_subheader_cols(hdr: Dict[str, Any], row_cells: List[Tuple[int, Any]]) -> bool:
+    """Refine qty_col/exclude_cols when a 2-row merged header has sub-headers (e.g. 토공 | 구조물 | 합계)."""
+    if any(isinstance(v, (int, float)) and not isinstance(v, bool) for _, v in row_cells):
+        return False
+    texts: Dict[int, str] = {}
+    for c, v in row_cells:
+        if isinstance(v, str) and v.strip():
+            texts[c] = re.sub(r"\s+", "", v.strip()).lower()
+    if not texts:
+        return False
+    matched_sub = False
+    base_qty_c = hdr.get("qty_col") or 0
+    for c, t in sorted(texts.items()):
+        if t in ("합계", "계", "총계", "총합", "적용수량", "설계수량", "변경수량", "소계", "물량") and c >= base_qty_c:
+            hdr["qty_col"] = c
+            matched_sub = True
+        elif any(k in t for k in ("할증", "비고", "단가", "금액", "단위중량", "%", "율", "증감")):
+            hdr["exclude_cols"].add(c)
+            matched_sub = True
+    return matched_sub
+
+
 def _extract_length_hints_from_sheet(sname: str, text_tokens: List[str], hints: Dict[str, Any]) -> None:
     """Collect station numbers and explicit project length declarations."""
-    joined = f"{sname} " + " ".join(text_tokens[:120])
+    # Filter out individual pile/rebar/cable length tokens before scanning
+    filtered_tokens = [tok for tok in text_tokens[:120] if not _NON_STRUCT_LEN_RE.search(tok)]
+    joined = f"{sname} " + " ".join(filtered_tokens)
     # 1. Explicit length declarations (총연장, 교장, 구간연장, 연장)
     for m in EXPLICIT_LEN_RE.finditer(joined):
+        ctx_start = max(0, m.start() - 18)
+        if _NON_STRUCT_LEN_RE.search(joined[ctx_start : m.end()]):
+            continue
         try:
             val = float(m.group(1).replace(",", ""))
             if m.group(2).lower() == "km":
@@ -338,6 +369,7 @@ def _parse_sheet_into_bucket(
         return
 
     hdr: Optional[Dict[str, Any]] = None
+    hdr_row: int = -10
     last_c1 = ""
     last_c2 = ""
     # Track if this sheet already populated rebar from dedicated rebar table
@@ -348,20 +380,24 @@ def _parse_sheet_into_bucket(
         maybe_hdr = _detect_header_cols(cells)
         if maybe_hdr is not None:
             hdr = maybe_hdr
+            hdr_row = r
             last_c1 = ""
             last_c2 = ""
             continue
+        if hdr is not None and r == hdr_row + 1 and _refine_subheader_cols(hdr, cells):
+            continue
 
-        # Build row text columns (columns 1..3 before unit_col)
+        # Build row text columns (all label columns 1..label_max_c before unit_col!)
         unit_col = hdr["unit_col"] if hdr else None
         qty_col = hdr["qty_col"] if hdr else None
         exclude_cols = hdr["exclude_cols"] if hdr else set()
-        label_max_c = (unit_col - 1) if (unit_col and unit_col > 1) else 3
+        label_max_c = min(6, (unit_col - 1)) if (unit_col and unit_col > 1) else 3
 
         cell_dict = {c: v for c, v in cells}
-        c1_raw = _clean_text(cell_dict.get(1))
-        c2_raw = _clean_text(cell_dict.get(2))
-        c3_raw = _clean_text(cell_dict.get(3))
+        label_cols_raw = [_clean_text(cell_dict.get(cc)) for cc in range(1, label_max_c + 1)]
+        c1_raw = label_cols_raw[0] if len(label_cols_raw) >= 1 else ""
+        c2_raw = label_cols_raw[1] if len(label_cols_raw) >= 2 else ""
+        c3_raw = label_cols_raw[2] if len(label_cols_raw) >= 3 else ""
 
         # Skip section titles with no numbers
         has_num = any(
@@ -380,8 +416,8 @@ def _parse_sheet_into_bucket(
         if not has_num:
             continue
 
-        # Check subtotal / total / note rows (skip to avoid double-counting!)
-        row_label_parts = [p for p in (c1_raw, c2_raw, c3_raw) if p]
+        # Check subtotal / total / note rows across ALL label columns (prevents double-counting!)
+        row_label_parts = [p for p in label_cols_raw if p]
         if any(SUBTOTAL_LABEL_RE.match(p) for p in row_label_parts):
             continue
         if any(NOTE_PREFIX_RE.search(p) for p in row_label_parts[:2]):
@@ -427,9 +463,16 @@ def _parse_sheet_into_bucket(
         if qty is None or not math.isfinite(qty) or qty <= 1e-6:
             continue
 
-        # Build full semantic description using carry-forward category + row labels
+        # Build full semantic description using carry-forward category + all row label columns
+        # Avoid leaking an unrelated major category (e.g. '콘크리트 타설') into a clearly distinct child trade row ('터파기', '거푸집', etc.)
+        row_own_txt = " ".join(p for p in label_cols_raw if p)
+        independent_item = bool(
+            not c1_raw
+            and any(k in row_own_txt for k in ("터파기", "굴착", "되메우기", "되메움", "잔토", "사토", "거푸집", "유로폼", "방수", "아스콘", "포장", "숏크리트"))
+        )
+        prefix_parts = [] if independent_item else [last_c1, last_c2]
         full_label = " ".join(
-            dict.fromkeys(p for p in (last_c1, last_c2, c1_raw, c2_raw, c3_raw) if p)
+            dict.fromkeys(p for p in (*prefix_parts, *label_cols_raw) if p)
         )
         full_up = full_label.upper()
 
@@ -441,12 +484,13 @@ def _parse_sheet_into_bucket(
             prev_li[1] = unit
 
         # ---------------- Classification into material buckets ----------------
-        # 1. Dedicated rebar summary sheet OR rebar rows
+        # 1. Dedicated rebar summary sheet OR rebar rows (avoid stealing steel pipes/rockbolts/H-piles matching D25)
         m_dia = REBAR_DIA_RE.search(full_label)
+        is_steel_item_kw = any(k in full_up for k in ("H-PILE", "H-BEAM", "H형강", "강재", "형강", "강관", "록볼트", "ROCK", "앵커", "ANCHOR", "스트러트", "띠장", "강지보", "강널말뚝"))
         is_rebar_row = (
             role == "rebar"
             or "철근" in full_label
-            or (m_dia is not None and unit in ("ton", "kg"))
+            or (m_dia is not None and unit in ("ton", "kg") and not is_steel_item_kw)
         )
         if is_rebar_row and unit in ("ton", "kg"):
             # Exclude non-structural rebar byproducts/accessories
@@ -477,13 +521,15 @@ def _parse_sheet_into_bucket(
         if is_conc_row and unit == "m3":
             if any(k in full_label for k in ("깨기", "철거", "폐콘크리트", "폐기물", "절단", "치핑", "몰탈", "모르타르", "그라우트", "양생", "동바리")):
                 continue
+            spec_str = "-".join(m_spec.groups()) if m_spec else ""
             is_pour = any(k in full_label for k in ("타설", "펌프카", "크레인", "슈트", "인력타설"))
             if is_pour and not any(k in full_label for k in ("레미콘",)):
                 bucket["concrete_pour_m3"] += qty
+                if spec_str and not bucket["concrete_by_spec"].get(spec_str):
+                    bucket["concrete_by_spec"][spec_str] += qty
                 continue
-            spec_str = "-".join(m_spec.groups()) if m_spec else ""
             is_plain = (
-                any(k in full_label for k in ("무근", "버림", "보도", "기초콘크리트", "속채움", "채움"))
+                any(k in full_label for k in ("무근", "버림", "보도", "속채움", "채움"))
                 or (m_spec is not None and int(m_spec.group(2)) <= 18 and "철근" not in full_label)
             )
             if is_plain and "철근" not in full_label:
@@ -536,11 +582,12 @@ def _parse_sheet_into_bucket(
                 bucket["pavement_m2"] += qty
                 continue
 
-        # 9. Grouting / Water-cutoff (약액주입 / 그라우팅)
-        if any(k in full_label for k in ("약액주입", "그라우팅", "주입공", "LW", "SGR", "JSP", "차수")) and unit in ("m3", "m", "공"):
-            bucket["grouting_qty"] += qty
+        # 9. Grouting / Water-cutoff (약액주입 / 그라우팅) — never sum incompatible units!
+        if any(k in full_up for k in ("약액주입", "그라우팅", "주입공", "LW", "SGR", "JSP", "차수")) and unit in ("m3", "m", "공"):
             if not bucket["grouting_unit"]:
                 bucket["grouting_unit"] = unit
+            if bucket["grouting_unit"] == unit:
+                bucket["grouting_qty"] += qty
             continue
 
         # 10. Other notable materials (for transparency on "기타 사항")
@@ -606,10 +653,13 @@ def _merge_workbook_into_bucket(
 
     # 4. All other quantities come from general sheet
     if gen:
-        for k in ("formwork_m2", "excavation_m3", "backfill_m3", "spoil_m3", "shotcrete_m3", "waterproof_m2", "pavement_m2", "grouting_qty"):
+        for k in ("formwork_m2", "excavation_m3", "backfill_m3", "spoil_m3", "shotcrete_m3", "waterproof_m2", "pavement_m2"):
             target_bucket[k] += gen[k]
-        if gen["grouting_unit"] and not target_bucket["grouting_unit"]:
-            target_bucket["grouting_unit"] = gen["grouting_unit"]
+        if gen["grouting_unit"] and gen["grouting_qty"] > 0:
+            if not target_bucket["grouting_unit"]:
+                target_bucket["grouting_unit"] = gen["grouting_unit"]
+            if target_bucket["grouting_unit"] == gen["grouting_unit"]:
+                target_bucket["grouting_qty"] += gen["grouting_qty"]
         for key, (val, u) in gen["other_items"].items():
             prev = target_bucket["other_items"][key]
             prev[0] += val
@@ -678,15 +728,19 @@ class QuantityAnalyzer:
             wb_f = workbooks_f[wkey]
             wb_v = workbooks_v[wkey]
 
-            # Collect length hints from all visible sheets (lightweight scan)
+            # Collect length hints from all visible print sheets (lightweight scan, skipping hidden rows/cols)
             for sname in wb_f.sheetnames:
                 ws_f = wb_f[sname]
                 if self.cfg.exclude_hidden_sheets and ws_f.sheet_state != "visible":
                     continue
+                if is_non_print_sheet(sname, self.cfg):
+                    continue
+                hrows_l = get_hidden_rows(ws_f) if self.cfg.exclude_hidden_rows else set()
+                hcols_l = get_hidden_cols(ws_f) if self.cfg.exclude_hidden_cols else set()
                 ws_v = wb_v[sname]
                 tokens = []
                 for (r, c), cell in ws_v._cells.items():
-                    if r <= 40 and isinstance(cell.value, str) and len(cell.value.strip()) >= 2:
+                    if r <= 40 and r not in hrows_l and c not in hcols_l and isinstance(cell.value, str) and len(cell.value.strip()) >= 2:
                         tokens.append(cell.value.strip())
                 _extract_length_hints_from_sheet(sname, tokens, length_hints)
 
@@ -784,7 +838,7 @@ class QuantityAnalyzer:
                 msg = f"{k}에 철근콘크리트({conc_rc:,.1f}㎥)가 계상되었으나 철근 수량이 집계되지 않음 — 철근집계 누락 또는 무근 분류 여부 확인"
                 trade_flags.append({"level": "확인필요", "type": "철근미집계", "message": msg})
                 anomalies.append({"trade": k, "level": "확인필요", "category": "철근비·누락의심", "metric": f"RC {conc_rc:,.1f}㎥ / 철근 0t", "message": msg})
-            elif rebar_ratio is not None and conc_rc >= 20.0:
+            elif rebar_ratio is not None and (conc_rc >= 20.0 or (conc_plain <= 0.01 and rc_base >= 20.0)):
                 if rebar_ratio > 380.0:
                     msg = f"{k} 철근비({rebar_ratio:,.1f} kg/㎥)가 콘크리트량({rc_base:,.1f}㎥) 대비 매우 높음 — 철근 단위(kg↔ton) 혼용, 중복 집계 또는 가시설 철근 합산 여부 확인"
                     trade_flags.append({"level": "이상치", "type": "철근비과다", "message": msg})
@@ -927,13 +981,14 @@ class QuantityAnalyzer:
                     "verdict": verdict,
                 })
 
-        # Cross-check: Individual Trade Sums vs Master Summary Workbook(s)
+        # Cross-check: Individual Trade Sums vs Primary Master Summary Workbook (avoid 2x summing overlapping master files)
         master_comparisons: List[Dict[str, Any]] = []
         if master_buckets and trades_out:
-            m_conc = sum(_resolve_conc(mb) for mb in master_buckets)
-            m_rebar = sum(_resolve_rebar(mb) for mb in master_buckets)
-            m_steel = sum(mb["steel_ton"] for mb in master_buckets)
-            m_files = [fn for mb in master_buckets for fn in mb["files"]]
+            primary_mb = max(master_buckets, key=lambda mb: (_resolve_conc(mb) + _resolve_rebar(mb) * 10.0 + mb["steel_ton"] * 5.0))
+            m_conc = _resolve_conc(primary_mb)
+            m_rebar = _resolve_rebar(primary_mb)
+            m_steel = primary_mb["steel_ton"]
+            m_files = list(primary_mb["files"])
             master_comparisons.append({
                 "files": m_files,
                 "concrete_m3": round(m_conc, 2),
@@ -995,12 +1050,16 @@ class QuantityAnalyzer:
                     "message": f"추정 연장({detected_length_m:,.1f}m) 대비 m당 철근({rebar_per_m:,.2f} ton/m)이 매우 큼 — 실제 총연장 입력 보정 또는 단위(kg↔ton) 확인",
                 })
 
-        # CAD rebar total for cross-reference display
+        # CAD rebar total for cross-reference display (normalize kg/kgf -> ton)
         cad_rebar_total = 0.0
         if cad_tables:
             for t in cad_tables:
                 if getattr(t, "material_type", "") == "REBAR" and getattr(t, "cad_weight", None):
-                    cad_rebar_total += float(t.cad_weight)
+                    w_val = float(t.cad_weight)
+                    u_str = str(getattr(t, "unit", "ton") or "ton").strip().lower()
+                    if u_str in ("kg", "kgf"):
+                        w_val /= 1000.0
+                    cad_rebar_total += w_val
 
         overall_rebar_ratio = round((tot_rebar * 1000.0) / tot_conc_rc, 1) if (tot_conc_rc >= 5.0 and tot_rebar > 0.001) else (
             round((tot_rebar * 1000.0) / tot_conc, 1) if (tot_conc >= 5.0 and tot_rebar > 0.001) else None

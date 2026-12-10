@@ -492,6 +492,483 @@ class TestUniversalParsers(unittest.TestCase):
         self.assertEqual(by_label.get("품셈등급불일치 (보통 → 복잡)"), 2)
         self.assertEqual(by_label.get("숨김행·열합산"), 2)
 
+    def test_ks_d35_d38_d41_and_cad_mismatch_helper(self):
+        from qto_reviewer.cross_auditor import load_rule_pack
+        from qto_reviewer.cad_engine import is_cad_unit_weight_mismatch
+
+        ks = load_rule_pack("common_ks")
+        rebar = ks["ks_rebar_unit_weight_kg_per_m"]
+        self.assertAlmostEqual(rebar["35"], 7.510, places=3)
+        self.assertAlmostEqual(rebar["38"], 8.950, places=3)
+        self.assertAlmostEqual(rebar["41"], 10.500, places=3)
+        self.assertTrue(is_cad_unit_weight_mismatch("REBAR", 7.990, 7.510))
+        self.assertFalse(is_cad_unit_weight_mismatch("REBAR", 7.510, 7.510))
+        self.assertFalse(is_cad_unit_weight_mismatch("REBAR", None, 7.510))
+
+    def test_fast_xlsx_shift_formula_cross_sheet_and_quotes(self):
+        from qto_reviewer.fast_xlsx import _shift_formula
+
+        self.assertEqual(_shift_formula("=산출근거!C5+D5", 2, 1), "=산출근거!D7+E7")
+        self.assertEqual(_shift_formula("='교대 A1'!$D10*2", 3, 2), "='교대 A1'!$D13*2")
+        self.assertEqual(_shift_formula("=SUM(A1:A10)", 1, 0), "=SUM(A2:A11)")
+        self.assertEqual(_shift_formula("=ROUND(B3,2)", 0, 1), "=ROUND(C3,2)")
+
+    def test_excel_auditor_regex_and_zero_sum_safety(self):
+        import tempfile
+        import openpyxl
+        from qto_reviewer.excel_auditor import (
+            SAME_WB_REF_RE,
+            ExcelAuditor,
+            _has_round_zero,
+            _tokenize_visual_expr,
+        )
+        from qto_reviewer.models import ScopeConfig
+
+        m = SAME_WB_REF_RE.search("=SUM(토공!C5:C10)")
+        self.assertIsNotNone(m)
+        self.assertEqual(m.group(1) or m.group(2), "토공")
+        self.assertTrue(_has_round_zero("=ROUND(SUM(A1:A5), 0)"))
+        self.assertFalse(_has_round_zero("=ROUND(SUM(A1:A5), 2)"))
+        expr_pi, _ = _tokenize_visual_expr([(1, "2π*1.5")])
+        expr_x, _ = _tokenize_visual_expr([(1, "0.5x1.2")])
+        self.assertIn("2*3.14159", expr_pi or "")
+        self.assertIn("*", expr_x or "")
+
+        # CHECK 5A with raw_s == 0 must not raise ZeroDivisionError
+        wb_f = openpyxl.Workbook()
+        ws_f = wb_f.active
+        ws_f.title = "집계표"
+        wb_v = openpyxl.Workbook()
+        ws_v = wb_v.active
+        ws_v.title = "집계표"
+        for ws in (ws_f, ws_v):
+            ws.append(["품명", "수량"])
+            ws.append(["항목A", 10])
+            ws.append(["항목B", -10])
+            ws.append(["항목C", 5])
+        ws_f["A5"] = "합계"
+        ws_v["A5"] = "합계"
+        ws_f["B5"] = "=SUM(B2:B3)"
+        ws_v["B5"] = 0
+        aud = ExcelAuditor(ScopeConfig())
+        issues, _, _ = aud.audit_workbooks(
+            {"zero_sum.xlsx": wb_f},
+            {"zero_sum.xlsx": wb_v},
+            {"zero_sum.xlsx": "zero_sum.xlsx"},
+        )
+        self.assertIsInstance(issues, list)
+
+    def test_excel_loader_folder_and_revision_safety(self):
+        from qto_reviewer.excel_loader import _select_latest_revisions, _should_skip_path
+        from qto_reviewer.models import ScopeConfig
+
+        cfg = ScopeConfig()
+        self.assertIsNone(_should_skip_path(r"NewFolder\수량.xlsx", "수량.xlsx", cfg))
+        self.assertIsNone(_should_skip_path(r"지장물이전\수량.xlsx", "수량.xlsx", cfg))
+        self.assertIsNone(_should_skip_path(r"Hold_Check\수량.xlsx", "수량.xlsx", cfg))
+        self.assertIsNotNone(_should_skip_path(r"old\수량.xlsx", "수량.xlsx", cfg))
+        self.assertIsNotNone(_should_skip_path(r"이전버전\수량.xlsx", "수량.xlsx", cfg))
+
+        kept, skipped = _select_latest_revisions([
+            r"C:\P\154kV1.xlsx",
+            r"C:\P\154kV2.xlsx",
+            r"C:\P\교량.xlsx",
+            r"C:\P\교량_v2.xlsx",
+        ])
+        self.assertIn(r"C:\P\154kV1.xlsx", kept)
+        self.assertIn(r"C:\P\154kV2.xlsx", kept)
+        self.assertIn(r"C:\P\교량_v2.xlsx", kept)
+        self.assertNotIn(r"C:\P\교량.xlsx", kept)
+        self.assertEqual(len(skipped), 1)
+
+    def test_cad_text_cleaning_steel_norm_and_exploded_dims(self):
+        import tempfile
+        from qto_reviewer.cad_engine import _clean_dxf_text, _normalize_steel_spec
+        from qto_reviewer.cad_geometry import extract_dxf_geometry_summary
+
+        self.assertEqual(_clean_dxf_text(r"\L철근표\l %%P0.5 \U+220510"), "철근표 ±0.5 ∅10")
+        self.assertIn("2", _clean_dxf_text(r"m\S2^;"))
+        self.assertEqual(_normalize_steel_spec("형강 H-300x300x10x15"), "H-300X300X10X15")
+
+        # Minimal DXF containing exploded dimension TEXTs (1,200 / 2500 / 1.5)
+        dxf_txt = "\n".join([
+            "0", "SECTION", "2", "ENTITIES",
+            "0", "TEXT", "8", "DIM", "10", "0", "20", "0", "1", "1,200",
+            "0", "TEXT", "8", "DIM", "10", "10", "20", "0", "1", "2500",
+            "0", "TEXT", "8", "DIM", "10", "20", "20", "0", "1", "1.5",
+            "0", "ENDSEC", "0", "EOF",
+        ])
+        with tempfile.TemporaryDirectory() as td:
+            dxf_p = os.path.join(td, "dims.dxf")
+            with open(dxf_p, "w", encoding="utf-8") as fp:
+                fp.write(dxf_txt)
+            g = extract_dxf_geometry_summary(dxf_p)
+            dim_vals = {d["value"] for d in g.get("dimensions_top", [])}
+            self.assertTrue({"1,200", "2500", "1.5"}.issubset(dim_vals))
+
+    def test_workflow_and_rule_builder_hardening(self):
+        from qto_reviewer.models import AuditIssue, ReviewReport
+        from qto_reviewer.rule_builder import delete_custom_rule_pack, save_custom_rule_pack
+        from qto_reviewer.workflow_tools import (
+            compare_reports,
+            normalize_filename_for_match,
+            normalize_project_key,
+        )
+
+        self.assertEqual(normalize_project_key("01.교량공_v2"), "01.교량공")
+        self.assertNotEqual(normalize_filename_for_match("Pier1.xlsx"), normalize_filename_for_match("Pier2.xlsx"))
+        with self.assertRaises(ValueError):
+            delete_custom_rule_pack("Common_KS")
+        with self.assertRaises(ValueError):
+            delete_custom_rule_pack("Pack_Bridge")
+        with self.assertRaises(ValueError):
+            save_custom_rule_pack("pack_bad", {"pack_name": ""})
+        saved_p = save_custom_rule_pack("Pack_Bridge", {"pack_name": "임시테스트", "companion_checks": []})
+        try:
+            self.assertNotEqual(os.path.basename(saved_p).lower(), "pack_bridge.json")
+        finally:
+            if os.path.exists(saved_p):
+                os.remove(saved_p)
+
+        # compare_reports: excavation_m3 delta + excluded baseline item not counted as resolved
+        base = ReviewReport(
+            project_dir="d1",
+            project_name="P_v1",
+            rule_packs=["common_ks"],
+            issues=[
+                AuditIssue("I-1", "확정오류", "EXCEL", "수식에러", "a.xlsx", "", "S1", "C5", "A", "#REF!", "", "", "", "", "err", "fix", status="수정요청"),
+                AuditIssue("I-2", "검토필요", "EXCEL", "단위혼용의심", "a.xlsx", "", "S1", "C9", "B", "1", "2", "", "", "", "warn", "chk", status="제외", accepted=False),
+            ],
+            quantity_analysis={"totals": {"excavation_m3": 100.0}},
+        )
+        cur = ReviewReport(
+            project_dir="d2",
+            project_name="P_v2",
+            rule_packs=["common_ks"],
+            issues=[],
+            quantity_analysis={"totals": {"excavation_m3": 125.0}},
+        )
+        diff = compare_reports(cur, base.to_dict(), inherit_decisions=True)
+        self.assertEqual(diff["counts"]["해결됨"], 1)
+        self.assertEqual(diff["resolved_rate_pct"], 100.0)
+        exc_delta = next(q for q in diff["quantity_deltas"] if q["key"] == "excavation_m3")
+        self.assertEqual(exc_delta["delta"], 25.0)
+
+    def test_updater_semver_prerelease_and_url_guard(self):
+        from qto_reviewer.updater import _is_allowed_update_url, is_newer_version, load_update_config, parse_semver
+
+        cfg = load_update_config()
+        self.assertTrue(is_newer_version("2.7.2", "2.7.2-rc1"))
+        self.assertFalse(is_newer_version("2.7.2-rc1", "2.7.2"))
+        self.assertLess(parse_semver("2.7.2"), parse_semver("2.10.0"))
+        ok_gh, _ = _is_allowed_update_url("https://github.com/HOOHOON/QTO-Reviewer/releases/download/v2.7.2/QTO.zip", cfg)
+        ok_evil, _ = _is_allowed_update_url("https://evil.example.com/payload.zip", cfg)
+        self.assertTrue(ok_gh)
+        self.assertFalse(ok_evil)
+
+    def test_web_isolation_history_clear_csrf_zipslip_preview_and_f1_help(self):
+        import io
+        import json
+        import sqlite3
+        import tempfile
+        import threading
+        import urllib.error
+        import urllib.request
+        import zipfile
+        from http.server import ThreadingHTTPServer
+        import openpyxl
+        import qto_reviewer.web_app as wa
+        from qto_reviewer.excel_preview import clear_preview_cache, extract_excel_preview
+
+        # 1) Drive-relative Zip-Slip must be blocked
+        with tempfile.TemporaryDirectory() as td:
+            buf = io.BytesIO()
+            with zipfile.ZipFile(buf, "w") as zf:
+                zf.writestr("C:evil.xlsx", b"bad")
+                zf.writestr("safe/ok.txt", b"ok")
+            wa._safe_extract_zip(buf.getvalue(), td)
+            self.assertFalse(os.path.exists(os.path.join(td, "C:evil.xlsx")))
+            self.assertTrue(os.path.exists(os.path.join(td, "safe", "ok.txt")))
+
+            # 2) Preview cache invalidates on file replacement + clear_preview_cache()
+            xl = os.path.join(td, "live.xlsx")
+            wb = openpyxl.Workbook()
+            ws = wb.active
+            ws.title = "S1"
+            ws["A1"] = "OLD_VAL"
+            wb.save(xl)
+            wb.close()
+            p1 = extract_excel_preview(xl, "S1", "A1")
+            self.assertEqual(p1["focus_cell"]["val"], "OLD_VAL")
+
+            wb2 = openpyxl.Workbook()
+            ws2 = wb2.active
+            ws2.title = "S1"
+            ws2["A1"] = "NEW_CORRECTED_VAL"
+            wb2.save(xl)
+            wb2.close()
+            clear_preview_cache()
+            p2 = extract_excel_preview(xl, "S1", "A1")
+            self.assertEqual(p2["focus_cell"]["val"], "NEW_CORRECTED_VAL")
+
+            # 3) Live HTTP test for F1 help UI, CSRF guard, session_clear, and history_clear_all
+            tmp_db = os.path.join(td, "test_hist.db")
+            conn = sqlite3.connect(tmp_db)
+            conn.execute("CREATE TABLE runs (id INTEGER PRIMARY KEY AUTOINCREMENT, created_at REAL, project_name TEXT, issue_count INTEGER, report_json TEXT)")
+            conn.execute("INSERT INTO runs (created_at, project_name, issue_count, report_json) VALUES (1, 'P1', 0, '{}')")
+            conn.commit()
+            conn.close()
+
+            orig_db = wa.HISTORY_DB
+            wa.HISTORY_DB = tmp_db
+            srv = ThreadingHTTPServer(("127.0.0.1", 0), wa.WorkbenchHandler)
+            port = srv.server_address[1]
+            th = threading.Thread(target=srv.serve_forever, daemon=True)
+            th.start()
+            try:
+                base = f"http://127.0.0.1:{port}"
+                html_text = urllib.request.urlopen(base + "/", timeout=5).read().decode("utf-8")
+                self.assertIn('id="f1HelpModal"', html_text)
+                self.assertIn('id="f1FloatCue"', html_text)
+                self.assertIn('id="historyModal"', html_text)
+                self.assertIn('data-help="run_btn"', html_text)
+                self.assertIn("resetWorkbenchForNewRun", html_text)
+
+                # CSRF Origin guard blocks foreign Origin
+                bad_req = urllib.request.Request(
+                    base + "/api/session_clear",
+                    data=b"{}",
+                    headers={"Content-Type": "application/json", "Origin": "https://evil.example"},
+                    method="POST",
+                )
+                with self.assertRaises(urllib.error.HTTPError) as ctx:
+                    urllib.request.urlopen(bad_req, timeout=5)
+                self.assertEqual(ctx.exception.code, 403)
+
+                # Local session_clear and history_clear_all succeed
+                req_sc = urllib.request.Request(
+                    base + "/api/session_clear",
+                    data=b"{}",
+                    headers={"Content-Type": "application/json", "X-Session-Id": "test_iso"},
+                    method="POST",
+                )
+                res_sc = json.loads(urllib.request.urlopen(req_sc, timeout=5).read().decode("utf-8"))
+                self.assertTrue(res_sc["ok"])
+
+                req_hc = urllib.request.Request(
+                    base + "/api/history_clear_all",
+                    data=b"{}",
+                    headers={"Content-Type": "application/json", "X-Session-Id": "test_iso"},
+                    method="POST",
+                )
+                res_hc = json.loads(urllib.request.urlopen(req_hc, timeout=5).read().decode("utf-8"))
+                self.assertTrue(res_hc["ok"])
+                self.assertEqual(res_hc["deleted"], 1)
+
+                runs_after = json.loads(urllib.request.urlopen(base + "/api/history", timeout=5).read().decode("utf-8"))["runs"]
+                self.assertEqual(runs_after, [])
+            finally:
+                srv.shutdown()
+                srv.server_close()
+                wa.HISTORY_DB = orig_db
+
+    def test_a1_a3_a5_formula_eval_multi_print_area_and_trades(self):
+        import openpyxl
+        from qto_reviewer.excel_auditor import _split_print_area_parts, eval_simple_excel_formula, parse_print_areas
+        from qto_reviewer.quantity_analyzer import _classify_trade
+
+        # A-3: quote-aware comma splitting for multi-range Print_Area
+        parts = _split_print_area_parts("'1,2구간'!$A$1:$H$40,'1,2구간'!$A$45:$H$90")
+        self.assertEqual(len(parts), 2)
+        wb = openpyxl.Workbook()
+        ws = wb.active
+        ws.title = "1,2구간"
+        ws["A1"] = 10
+        ws["A2"] = 20
+        ws["A3"] = 5.456
+        ws.print_area = ["'1,2구간'!$A$1:$C$10,'1,2구간'!$A$20:$C$30"]
+        bounds = parse_print_areas(ws)
+        self.assertEqual(len(bounds), 2)
+
+        # A-1: local AST formula evaluation for uncached formulas
+        self.assertAlmostEqual(eval_simple_excel_formula("=SUM(A1:A2)*2", ws), 60.0, places=4)
+        self.assertAlmostEqual(eval_simple_excel_formula("=ROUND(A3, 2)", ws), 5.46, places=4)
+        self.assertAlmostEqual(eval_simple_excel_formula("=AVERAGE(A1:A2)+5", ws), 20.0, places=4)
+
+        # A-5: expanded trade classification
+        self.assertEqual(_classify_trade("03_배수공_수량산출서.xlsx")[0], "배수공")
+        self.assertEqual(_classify_trade("PHC말뚝_기초공.xlsx")[0], "기초·말뚝공")
+        self.assertEqual(_classify_trade("터널_전기설비.xlsx")[0], "전기·기계설비")
+
+    def test_b1_boq_qto_separated_mode_audit_exports_and_http_isolation(self):
+        import json
+        import sqlite3
+        import tempfile
+        import threading
+        import urllib.request
+        from http.server import ThreadingHTTPServer
+        import openpyxl
+        import qto_reviewer.web_app as wa
+        from qto_reviewer.boq_auditor import classify_boq_and_qto_files
+        from qto_reviewer.exporter import export_revision_order_excel, export_standalone_html_report
+        from qto_reviewer.runner import run_boq_qto_review
+
+        with tempfile.TemporaryDirectory() as td:
+            boq_path = os.path.join(td, "01_설계내역서.xlsx")
+            qto_path = os.path.join(td, "02_수량산출서.xlsx")
+
+            # Build realistic BOQ workbook with 2-row merged header + 일위대가 sheet
+            wb_b = openpyxl.Workbook()
+            ws_b = wb_b.active
+            ws_b.title = "토목내역서"
+            ws_b.append(["품명", "규격", "단위", "수량", "합계", ""])
+            ws_b.append(["", "", "", "", "단가", "금액"])
+            ws_b.append(["1. 구조물공", "", "", None, None, None])
+            # 1) Quantity mismatch (+20 m3 * 100,000 = +2,000,000 KRW)
+            ws_b.append(["레미콘 타설", "25-24-15", "㎥", 120, 100000, 12000000])
+            # 2) Arithmetic error (amount != qty * price) & price divergence (vs row 8)
+            ws_b.append(["이형철근 가공조립", "D16", "ton", 10, 1200000, 15000000])
+            # 3) Unit mismatch (QTO has 5 ton, BOQ wrote 5 kg!)
+            ws_b.append(["이형철근 가공조립", "D25", "kg", 5, 1500, 7500])
+            # 4) Missing unit price (qty > 0, price == 0)
+            ws_b.append(["합판거푸집", "3회", "㎡", 50, 0, 0])
+            # 5) Same item price divergence + 일위대가 mismatch
+            ws_b.append(["이형철근 가공조립", "D16", "ton", 5, 1400000, 7000000])
+            # 6) Unverified BOQ item (not in QTO)
+            ws_b.append(["특수방수시트", "t=2.0mm", "㎡", 30, 25000, 750000])
+            # 7) Overhead lump-sum item (MUST NOT be flagged as unverified!)
+            ws_b.append(["산업안전보건관리비", "", "식", 1, 5000000, 5000000])
+
+            ws_up = wb_b.create_sheet("일위대가표")
+            ws_up.append(["품명", "규격", "단위", "수량", "단가", "금액"])
+            ws_up.append(["이형철근 가공조립", "D16", "ton", 1, 1200000, 1200000])
+            wb_b.save(boq_path)
+            wb_b.close()
+
+            # Build QTO summary workbook
+            wb_q = openpyxl.Workbook()
+            ws_q = wb_q.active
+            ws_q.title = "수량집계표"
+            ws_q.append(["공종", "규격", "단위", "설계수량"])
+            ws_q.append(["레미콘 타설", "25-24-15", "㎥", 100])
+            ws_q.append(["이형철근 가공조립", "D16", "ton", 10])
+            ws_q.append(["이형철근 가공조립", "D25", "ton", 5])
+            ws_q.append(["합판거푸집", "3회", "㎡", 50])
+            # Omitted from BOQ!
+            ws_q.append(["터파기(토사)", "0~5m", "㎥", 350])
+            wb_q.save(qto_path)
+            wb_q.close()
+
+            # 1) Auto-classification check
+            cls = classify_boq_and_qto_files(td)
+            self.assertEqual([os.path.basename(p) for p in cls["boq_files"]], ["01_설계내역서.xlsx"])
+            self.assertEqual([os.path.basename(p) for p in cls["qto_files"]], ["02_수량산출서.xlsx"])
+
+            # 2) Full BOQ<->QTO audit check
+            cache_dir = os.path.join(td, ".cache")
+            rep = run_boq_qto_review(auto_dir=td, cache_root=cache_dir)
+            self.assertEqual(rep.review_mode, "boq_qto")
+            cats = {it.category for it in rep.issues}
+            self.assertIn("내역금액산술오류", cats)
+            self.assertIn("내역단가누락", cats)
+            self.assertIn("내역↔수량불일치", cats)
+            self.assertIn("내역↔수량단위불일치", cats)
+            self.assertIn("수량→내역누락", cats)
+            self.assertIn("내역근거미확인", cats)
+            self.assertIn("동일품목단가불일치", cats)
+            self.assertIn("일위대가단가불일치", cats)
+            # Overhead item must NEVER be flagged as unverified
+            self.assertFalse(any("산업안전보건관리비" in it.item_name for it in rep.issues))
+
+            # Verify KRW cost impact on 레미콘 (+20 * 100,000 = +2,000,000)
+            remicon_iss = next(i for i in rep.issues if i.category == "내역↔수량불일치" and "레미콘" in i.item_name)
+            self.assertEqual(remicon_iss.meta.get("cost_impact_krw"), 2000000)
+
+            # 3) Dedicated BOQ Excel & HTML exports
+            out_xl = os.path.join(td, "boq_order.xlsx")
+            export_revision_order_excel(rep, out_xl)
+            wb_o = openpyxl.load_workbook(out_xl, data_only=True)
+            self.assertIn("내역서↔수량_대조표", wb_o.sheetnames)
+            self.assertIn("공사비·단가_요약", wb_o.sheetnames)
+            self.assertNotIn("CAD_재료표_검산내역", wb_o.sheetnames)
+            wb_o.close()
+
+            out_ht = os.path.join(td, "boq_report.html")
+            export_standalone_html_report(rep, out_ht)
+            with open(out_ht, "r", encoding="utf-8") as fp:
+                ht_txt = fp.read()
+            self.assertIn("내역서↔수량산출서 검토 리포트", ht_txt)
+            self.assertIn("boq_qto", ht_txt)
+
+            # 4) Live HTTP check: complete mode separation of history, /api/run_boq, dual preview, and startup gate
+            tmp_db = os.path.join(td, "review_history.db")
+            conn = sqlite3.connect(tmp_db)
+            conn.execute("CREATE TABLE runs (id INTEGER PRIMARY KEY AUTOINCREMENT, created_at REAL, project_dir TEXT, project_name TEXT, rule_packs TEXT, issue_count INTEGER, report_json TEXT, review_mode TEXT DEFAULT 'qto_cad')")
+            conn.execute("INSERT INTO runs (created_at, project_dir, project_name, rule_packs, issue_count, report_json, review_mode) VALUES (1, 'd', 'CAD_Project', '[]', 2, '{}', 'qto_cad')")
+            conn.commit()
+            conn.close()
+
+            orig_db = wa.HISTORY_DB
+            orig_cache = wa.CACHE_ROOT
+            wa.HISTORY_DB = tmp_db
+            wa.CACHE_ROOT = td
+            srv = ThreadingHTTPServer(("127.0.0.1", 0), wa.WorkbenchHandler)
+            port = srv.server_address[1]
+            th = threading.Thread(target=srv.serve_forever, daemon=True)
+            th.start()
+            try:
+                base = f"http://127.0.0.1:{port}"
+                html_text = urllib.request.urlopen(base + "/", timeout=5).read().decode("utf-8")
+                self.assertIn('id="modeGateModal"', html_text)
+                self.assertIn('id="boqToolbar"', html_text)
+                self.assertIn('id="tabBoqDiff"', html_text)
+                self.assertIn('id="tabBoqCost"', html_text)
+
+                # Run BOQ review via HTTP
+                req_b = urllib.request.Request(
+                    base + "/api/run_boq",
+                    data=json.dumps({"boq_paths": [boq_path], "qto_paths": [qto_path]}).encode("utf-8"),
+                    headers={"Content-Type": "application/json", "X-Session-Id": "boq_s1"},
+                    method="POST",
+                )
+                res_b = json.loads(urllib.request.urlopen(req_b, timeout=15).read().decode("utf-8"))
+                self.assertEqual(res_b["review_mode"], "boq_qto")
+
+                # Dual preview (?side=qto) returns QTO sheet preview!
+                rem_id = next(i["issue_id"] for i in res_b["issues"] if i["category"] == "내역↔수량불일치" and "레미콘" in i["item_name"])
+                req_pv = urllib.request.Request(
+                    f"{base}/api/excel_preview?issue_id={rem_id}&side=qto",
+                    headers={"X-Session-Id": "boq_s1"},
+                )
+                pv = json.loads(urllib.request.urlopen(req_pv, timeout=5).read().decode("utf-8"))
+                self.assertEqual(pv["sheet_name"], "수량집계표")
+
+                # Mode-filtered history strictly separates qto_cad vs boq_qto
+                h_qto = json.loads(urllib.request.urlopen(base + "/api/history?mode=qto_cad", timeout=5).read().decode("utf-8"))["runs"]
+                h_boq = json.loads(urllib.request.urlopen(base + "/api/history?mode=boq_qto", timeout=5).read().decode("utf-8"))["runs"]
+                self.assertEqual(len(h_qto), 1)
+                self.assertEqual(h_qto[0]["project_name"], "CAD_Project")
+                self.assertEqual(len(h_boq), 1)
+                self.assertEqual(h_boq[0]["review_mode"], "boq_qto")
+
+                # Clearing boq_qto history MUST NOT delete qto_cad history!
+                req_clr = urllib.request.Request(
+                    base + "/api/history_clear_all",
+                    data=json.dumps({"mode": "boq_qto"}).encode("utf-8"),
+                    headers={"Content-Type": "application/json", "X-Session-Id": "boq_s1"},
+                    method="POST",
+                )
+                urllib.request.urlopen(req_clr, timeout=5).read()
+                h_qto_after = json.loads(urllib.request.urlopen(base + "/api/history?mode=qto_cad", timeout=5).read().decode("utf-8"))["runs"]
+                h_boq_after = json.loads(urllib.request.urlopen(base + "/api/history?mode=boq_qto", timeout=5).read().decode("utf-8"))["runs"]
+                self.assertEqual(len(h_qto_after), 1)
+                self.assertEqual(len(h_boq_after), 0)
+            finally:
+                srv.shutdown()
+                srv.server_close()
+                wa.HISTORY_DB = orig_db
+                wa.CACHE_ROOT = orig_cache
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

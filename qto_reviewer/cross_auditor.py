@@ -8,11 +8,18 @@ from .models import AuditIssue, RebarRowSummary
 
 
 def load_rule_pack(pack_id: str) -> Dict[str, Any]:
-    path = os.path.join(os.path.dirname(__file__), "rules", f"{pack_id}.json")
+    safe_id = re.sub(r"[^a-zA-Z0-9_\-]", "", (pack_id or "").strip())
+    if not safe_id:
+        return {}
+    path = os.path.join(os.path.dirname(__file__), "rules", f"{safe_id}.json")
     if not os.path.exists(path):
         return {}
-    with open(path, "r", encoding="utf-8") as fp:
-        return json.load(fp)
+    try:
+        with open(path, "r", encoding="utf-8") as fp:
+            d = json.load(fp)
+        return d if isinstance(d, dict) else {}
+    except Exception:
+        return {}
 
 
 BUILTIN_PACK_IDS = {"common_ks", "pack_power_tunnel", "pack_bridge"}
@@ -20,24 +27,33 @@ BUILTIN_PACK_IDS = {"common_ks", "pack_power_tunnel", "pack_bridge"}
 
 def list_available_rule_packs() -> List[Dict[str, Any]]:
     rdir = os.path.join(os.path.dirname(__file__), "rules")
+    if not os.path.isdir(rdir):
+        return []
     packs: List[Dict[str, Any]] = []
     for fn in sorted(os.listdir(rdir)):
         if fn.endswith(".json"):
-            with open(os.path.join(rdir, fn), "r", encoding="utf-8") as fp:
-                d = json.load(fp)
-            pid = d.get("pack_id", fn[:-5])
+            try:
+                with open(os.path.join(rdir, fn), "r", encoding="utf-8") as fp:
+                    d = json.load(fp)
+                if not isinstance(d, dict):
+                    continue
+            except Exception:
+                continue
+            pid = str(d.get("pack_id") or fn[:-5])
+            raw_checks = d.get("companion_checks", [])
             checks = [
                 {
-                    "triggers": c.get("trigger_keywords", []),
-                    "expected": c.get("expected_keywords", []),
-                    "message": c.get("message", ""),
+                    "triggers": [str(x) for x in c.get("trigger_keywords", []) if str(x).strip()],
+                    "expected": [str(x) for x in c.get("expected_keywords", []) if str(x).strip()],
+                    "message": str(c.get("message", "")),
                 }
-                for c in d.get("companion_checks", [])
+                for c in (raw_checks if isinstance(raw_checks, list) else [])
+                if isinstance(c, dict)
             ]
             packs.append({
                 "pack_id": pid,
-                "pack_name": d.get("pack_name", fn[:-5]),
-                "is_custom": bool(d.get("is_custom")) or (pid not in BUILTIN_PACK_IDS),
+                "pack_name": str(d.get("pack_name") or fn[:-5]),
+                "is_custom": bool(d.get("is_custom")) or (pid.lower() not in BUILTIN_PACK_IDS),
                 "checks": checks,
             })
     return packs
@@ -76,9 +92,12 @@ class CrossAuditor:
         cad_rebar = [t for t in cad_tables if t.material_type == "REBAR" and t.cad_weight is not None]
 
         # Collect raw hits grouped by (cad_file, spec, cad_unit_weight) to de-noise cascading chains
+        struct_tag_re = re.compile(r"(#\d+|(?<![A-Za-z])A\d+(?!\d)|(?<![A-Za-z])P\d+(?!\d))")
         cad_copy_groups: Dict[Any, List[Any]] = defaultdict(list)
         for ex in excel_meta.get("rebar_totals", []):
             dia = ex["dia"]
+            ex_ctx = f"{ex.get('file', '')} {ex.get('sheet', '')} {ex.get('label', '')}"
+            ex_tags = set(struct_tag_re.findall(ex_ctx))
             for col_l, val in ex["values"]:
                 if not any(abs(val - uw) < 1e-4 for uw in ks_uw_vals):
                     continue
@@ -90,7 +109,15 @@ class CrossAuditor:
                     and abs(ct.cad_weight - val) > 0.05
                 ]
                 if matching_cad:
-                    ct = matching_cad[0]
+                    # Prefer CAD table sharing the same structure tag (#4, A1, P1) when available
+                    if ex_tags:
+                        tag_matched = [
+                            ct for ct in matching_cad
+                            if ex_tags & set(struct_tag_re.findall(f"{ct.drawing_file} {ct.drawing_title}"))
+                        ]
+                        ct = tag_matched[0] if tag_matched else matching_cad[0]
+                    else:
+                        ct = matching_cad[0]
                     cad_copy_groups[(ct.drawing_file, ct.spec, ct.cad_unit_weight)].append((ex, col_l, val, ct))
 
         for (_, _, _), hits in cad_copy_groups.items():
@@ -103,7 +130,7 @@ class CrossAuditor:
             issues.append(AuditIssue(
                 issue_id=self._next_id(),
                 severity="확정오류", source="CAD-EXCEL", category="CAD→엑셀이기오류",
-                file_name=ex0["file"], file_path="",
+                file_name=ex0["file"], file_path=ex0.get("file_path", ""),
                 sheet_or_drawing=ex0["sheet"], location=f"{col0}{ex0['row']}",
                 item_name=f"{ex0['label'] or ct0.spec} ({ct0.drawing_title})",
                 current_value=val0, expected_value=exp_w,
@@ -150,23 +177,22 @@ class CrossAuditor:
         # 2. Detect Major CAD Rebar Group Missing/Zero in Excel (e.g. #4 RC 360t in CAD vs PC 0t in Excel)
         # ------------------------------------------------------------------
         # Group CAD rebar sums by structure tag like '#1', '#2', '#4', 'A1', 'P1'
-        tag_re = re.compile(r"(#\d+|A\d+|P\d+)")
+        tag_re = re.compile(r"(#\d+|(?<![A-Za-z])A\d+(?!\d)|(?<![A-Za-z])P\d+(?!\d))")
         cad_by_tag: Dict[str, float] = defaultdict(float)
         cad_files_by_tag: Dict[str, str] = {}
         for ct in cad_rebar:
             m = tag_re.search(ct.drawing_title)
             if m:
                 tag = m.group(1)
-                cad_by_tag[tag] += ct.cad_weight or 0.0
+                w_ton = (ct.cad_weight or 0.0) / (1000.0 if str(ct.unit).lower() in ("kg", "kgf") else 1.0)
+                cad_by_tag[tag] += w_ton
                 cad_files_by_tag[tag] = ct.drawing_file
 
-        # Compare against Excel rebar totals mentioning the same tag (if CAD has >100t but Excel has 0 for that tag in structural sheet)
+        # Compare against Excel rebar totals mentioning the same tag
         excel_rebar_by_tag: Dict[str, float] = defaultdict(float)
-        excel_seen_tags = set()
         for ex in excel_meta.get("rebar_totals", []):
-            txt = f"{ex['sheet']} {ex['label']}"
+            txt = f"{ex['file']} {ex['sheet']} {ex['label']}"
             for m in tag_re.finditer(txt):
-                excel_seen_tags.add(m.group(1))
                 for _, v in ex["values"]:
                     excel_rebar_by_tag[m.group(1)] = max(excel_rebar_by_tag[m.group(1)], v)
 
@@ -174,8 +200,14 @@ class CrossAuditor:
         all_sheet_text = " ".join(tb for _, _, tb in excel_meta.get("sheet_texts", []))
         for tag, cad_tot in cad_by_tag.items():
             if cad_tot >= 100.0:
-                # If Excel has a PC sheet/item for this tag (e.g. '#4-PC' or 'PC 수직구') while CAD has massive RC rebar
-                if re.search(rf"{re.escape(tag)}\s*[-_]?\s*PC|PC\s*수직구", all_sheet_text, re.I):
+                tag_pc_direct = bool(re.search(rf"{re.escape(tag)}\s*[-_]?\s*PC|PC\s*수직구\s*[-_]?\s*{re.escape(tag)}", all_sheet_text, re.I))
+                excel_tag_rebar = excel_rebar_by_tag.get(tag, 0.0)
+                pc_shaft_with_missing_rebar = (
+                    tag.startswith("#")
+                    and bool(re.search(r"PC\s*수직구", all_sheet_text, re.I))
+                    and excel_tag_rebar < cad_tot * 0.25
+                )
+                if tag_pc_direct or pc_shaft_with_missing_rebar:
                     issues.append(AuditIssue(
                         issue_id=self._next_id(),
                         severity="확정오류", source="CAD-EXCEL", category="도면↔수량공법불일치",
@@ -195,26 +227,36 @@ class CrossAuditor:
         # ------------------------------------------------------------------
         full_blob = all_sheet_text.upper()
         for pack in self.packs:
-            if not pack:
+            if not pack or not isinstance(pack, dict):
                 continue
-            pname = pack.get("pack_name", "")
-            for comp in pack.get("companion_checks", []):
-                triggers = [t.upper() for t in comp.get("trigger_keywords", [])]
-                expected = [e.upper() for e in comp.get("expected_keywords", [])]
+            pname = str(pack.get("pack_name", ""))
+            raw_comps = pack.get("companion_checks", [])
+            if not isinstance(raw_comps, list):
+                continue
+            for comp in raw_comps:
+                if not isinstance(comp, dict):
+                    continue
+                triggers = [str(t).strip().upper() for t in (comp.get("trigger_keywords") or []) if str(t).strip()]
+                expected_orig = [str(e).strip() for e in (comp.get("expected_keywords") or []) if str(e).strip()]
+                expected = [e.upper() for e in expected_orig]
+                if not triggers or not expected:
+                    continue
                 if any(t in full_blob for t in triggers):
                     missing = [e for e in expected if e not in full_blob]
                     if len(missing) == len(expected):  # Only flag if ALL companion items are completely absent
+                        msg = str(comp.get("message") or f"{triggers[0]} 관련 연계 항목({', '.join(expected_orig[:3])}) 누락 여부 확인")
+                        src_ref = str(comp.get("source_ref") or pname)
                         issues.append(AuditIssue(
                             issue_id=self._next_id(),
                             severity="참고알림", source="RULE-PACK", category="연계공종누락확인",
                             file_name=pname, file_path="",
                             sheet_or_drawing="프로젝트 전체", location="-",
-                            item_name=f"{comp['trigger_keywords'][0]} 연계항목",
-                            current_value="미발견", expected_value=", ".join(comp["expected_keywords"][:3]),
+                            item_name=f"{str(comp.get('trigger_keywords', [triggers[0]])[0])} 연계항목",
+                            current_value="미발견", expected_value=", ".join(expected_orig[:3]),
                             diff_value="", unit="", formula_or_expr="",
-                            detail=comp["message"],
-                            instruction=f"수량산출서에 {', '.join(comp['expected_keywords'])} 항목이 누락되지 않았는지 확인할 것.",
-                            rule_ref=pname,
+                            detail=msg,
+                            instruction=f"수량산출서에 {', '.join(expected_orig)} 항목이 누락되지 않았는지 확인할 것.",
+                            rule_ref=src_ref,
                         ))
 
         return issues

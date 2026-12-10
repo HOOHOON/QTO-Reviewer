@@ -6,17 +6,61 @@ import os
 import re
 import shutil
 import subprocess
+import tempfile
 import time
 from collections import Counter, defaultdict
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
 from .models import AuditIssue, RebarRowSummary
 
-REBAR_DIA_RE = re.compile(r"\b(?:SHD|UHD|HD|SD|H|D)(10|13|16|19|22|25|29|32|35)\b", re.IGNORECASE)
-STEEL_SPEC_RE = re.compile(r"\b(H|LS|L|S)\s*-?\s*(\d+(?:\.\d+)?)\s*[x×\*]\s*(\d+(?:\.\d+)?)(?:\s*[x×\*]\s*(\d+(?:\.\d+)?))?(?:\s*[x×\*]\s*(\d+(?:\.\d+)?))?", re.IGNORECASE)
-BARE_HBEAM_RE = re.compile(r"\b(\d{3})\s*[x×\*]\s*(\d{3})\s*[x×\*]\s*(\d+(?:\.\d+)?)\s*[x×\*]\s*(\d+(?:\.\d+)?)\b", re.IGNORECASE)
+REBAR_DIA_RE = re.compile(r"(?<![A-Za-z])(?:SHD|UHD|HD|SD|H|D)(10|13|16|19|22|25|29|32|35|38|41)(?!\d)", re.IGNORECASE)
+STEEL_SPEC_RE = re.compile(r"(?<![A-Za-z])(H|LS|L|S)\s*-?\s*(\d+(?:\.\d+)?)\s*[x×\*]\s*(\d+(?:\.\d+)?)(?:\s*[x×\*]\s*(\d+(?:\.\d+)?))?(?:\s*[x×\*]\s*(\d+(?:\.\d+)?))?", re.IGNORECASE)
+BARE_HBEAM_RE = re.compile(r"(?<!\d)(\d{3})\s*[x×\*]\s*(\d{3})\s*[x×\*]\s*(\d+(?:\.\d+)?)\s*[x×\*]\s*(\d+(?:\.\d+)?)(?!\d)", re.IGNORECASE)
 SUBTITLE_TAG_RE = re.compile(r"(#\d+|A\d+|P\d+|발진|도달|분기구|환기구|집수정)")
 NUM_RE = re.compile(r"^-?\d{1,3}(?:,\d{3})*(?:\.\d+)?$|^-?\d+(?:\.\d+)?$")
+
+
+def is_cad_unit_weight_mismatch(material_type: str, cad_uw: Optional[float], ks_uw: Optional[float]) -> bool:
+    """Unified KS unit-weight mismatch criterion shared by CADAuditor and Excel exporter."""
+    if cad_uw is None or ks_uw is None or ks_uw <= 1e-6:
+        return False
+    rel_err = abs(cad_uw - ks_uw) / ks_uw
+    if material_type == "STEEL":
+        return rel_err > 0.03
+    return rel_err > 0.025 and abs(cad_uw - ks_uw) > 0.015
+
+
+def detect_dxf_encoding(dxf_path: str) -> str:
+    """Detect whether an ASCII DXF is UTF-8 or legacy Korean CP949 (ANSI_949)."""
+    try:
+        with open(dxf_path, "rb") as fb:
+            head = fb.read(65536)
+        if b"ANSI_949" in head:
+            try:
+                head.decode("utf-8")
+            except UnicodeDecodeError:
+                return "cp949"
+        try:
+            head.decode("utf-8")
+            return "utf-8"
+        except UnicodeDecodeError:
+            return "cp949"
+    except Exception:
+        return "utf-8"
+
+
+def _dxf_has_eof(dxf_path: str) -> bool:
+    """Verify converted DXF actually reached EOF (prevents caching truncated ODA outputs)."""
+    try:
+        sz = os.path.getsize(dxf_path)
+        if sz <= 100:
+            return False
+        with open(dxf_path, "rb") as fb:
+            fb.seek(max(0, sz - 128))
+            tail = fb.read(128)
+        return b"EOF" in tail
+    except Exception:
+        return False
 
 
 def load_common_rules() -> Dict[str, Any]:
@@ -71,14 +115,18 @@ def batch_convert_dwgs_to_dxf(
 
     for src in dwg_files:
         if src.lower().endswith(".dxf"):
-            result[src] = src
+            if os.path.isfile(src):
+                result[src] = src
             continue
-        st = os.stat(src)
+        try:
+            st = os.stat(src)
+        except OSError:
+            continue
         sig = hashlib.md5(f"{src}|{st.st_size}|{st.st_mtime}".encode("utf-8")).hexdigest()[:12]
         base = os.path.splitext(os.path.basename(src))[0]
         safe_base = re.sub(r'[<>:"/\\|?*]', "_", base)[:60]
         final_dxf = os.path.join(cache_dir, f"{safe_base}_{sig}.dxf")
-        if os.path.exists(final_dxf) and os.path.getsize(final_dxf) > 100:
+        if os.path.exists(final_dxf) and _dxf_has_eof(final_dxf):
             result[src] = final_dxf
         else:
             need_convert.append((src, f"{safe_base}_{sig}.dwg", final_dxf))
@@ -94,92 +142,117 @@ def batch_convert_dwgs_to_dxf(
     if not oda:
         return result
 
-    stage_in = os.path.join(cache_dir, "_stage_in")
-    stage_out = os.path.join(cache_dir, "_stage_out")
-    if os.path.exists(stage_in):
-        shutil.rmtree(stage_in, ignore_errors=True)
-    if os.path.exists(stage_out):
-        shutil.rmtree(stage_out, ignore_errors=True)
-    os.makedirs(stage_in, exist_ok=True)
-    os.makedirs(stage_out, exist_ok=True)
-
-    staged_to_src: Dict[str, str] = {}
-    for src, staged_dwg, _ in need_convert:
-        shutil.copy2(src, os.path.join(stage_in, staged_dwg))
-        staged_to_src[os.path.splitext(staged_dwg)[0].lower() + ".dxf"] = src
-
-    if progress_cb:
-        progress_cb(cached_cnt, total_dwgs, f"백그라운드 도면 변환 시작 (신규 {len(need_convert)}개 / 전체 {total_dwgs}개)")
+    stage_in = tempfile.mkdtemp(prefix="_stage_in_", dir=cache_dir)
+    stage_out = tempfile.mkdtemp(prefix="_stage_out_", dir=cache_dir)
 
     try:
-        si = None
-        if os.name == "nt":
-            si = subprocess.STARTUPINFO()
-            si.dwFlags |= subprocess.STARTF_USESHOWWINDOW
-            si.wShowWindow = 0  # SW_HIDE — suppresses ODA Qt GUI window cleanly!
+        staged_to_src: Dict[str, str] = {}
+        staged_need: List[Tuple[str, str, str]] = []
+        for src, staged_dwg, final_dxf in need_convert:
+            try:
+                shutil.copy2(src, os.path.join(stage_in, staged_dwg))
+                staged_to_src[os.path.splitext(staged_dwg)[0].lower() + ".dxf"] = src
+                staged_need.append((src, staged_dwg, final_dxf))
+            except OSError:
+                continue
 
-        proc = subprocess.Popen(
-            [oda, stage_in, stage_out, "ACAD2018", "DXF", "0", "1", "*.dwg"],
-            startupinfo=si,
-            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
-        )
-        t_start = time.time()
-        last_reported = -1
-        while proc.poll() is None:
-            _hide_process_windows(proc.pid)
-            if progress_cb:
+        if not staged_need:
+            return result
+
+        if progress_cb:
+            progress_cb(cached_cnt, total_dwgs, f"백그라운드 도면 변환 시작 (신규 {len(staged_need)}개 / 전체 {total_dwgs}개)")
+
+        try:
+            si = None
+            if os.name == "nt":
+                si = subprocess.STARTUPINFO()
+                si.dwFlags |= subprocess.STARTF_USESHOWWINDOW
+                si.wShowWindow = 0  # SW_HIDE — suppresses ODA Qt GUI window cleanly!
+
+            proc = subprocess.Popen(
+                [oda, stage_in, stage_out, "ACAD2018", "DXF", "0", "1", "*.dwg"],
+                startupinfo=si,
+                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+            )
+            t_start = time.time()
+            last_reported = -1
+            while proc.poll() is None:
+                _hide_process_windows(proc.pid)
+                if progress_cb:
+                    try:
+                        dxf_entries = [fn for fn in os.listdir(stage_out) if fn.lower().endswith(".dxf")]
+                        done_now = len(dxf_entries)
+                    except Exception:
+                        dxf_entries = []
+                        done_now = 0
+                    if done_now != last_reported:
+                        last_reported = done_now
+                        latest_hint = ""
+                        if dxf_entries:
+                            try:
+                                newest = max(dxf_entries, key=lambda fn: os.path.getmtime(os.path.join(stage_out, fn)))
+                                orig_p = staged_to_src.get(newest.lower(), "")
+                                if orig_p:
+                                    latest_hint = f" · 최근: {os.path.basename(orig_p)}"
+                            except Exception:
+                                pass
+                        progress_cb(
+                            min(cached_cnt + done_now, total_dwgs),
+                            total_dwgs,
+                            f"백그라운드 도면 변환 중 ({done_now}/{len(staged_need)}개 완료{latest_hint})",
+                        )
+                if time.time() - t_start > 300:
+                    try:
+                        proc.kill()
+                        proc.wait(timeout=5)
+                    except Exception:
+                        pass
+                    break
+                time.sleep(0.12)
+        except Exception:
+            pass
+
+        for src, staged_dwg, final_dxf in staged_need:
+            out_name = os.path.splitext(staged_dwg)[0] + ".dxf"
+            out_path = os.path.join(stage_out, out_name)
+            if os.path.exists(out_path) and _dxf_has_eof(out_path):
                 try:
-                    dxf_entries = [fn for fn in os.listdir(stage_out) if fn.lower().endswith(".dxf")]
-                    done_now = len(dxf_entries)
-                except Exception:
-                    dxf_entries = []
-                    done_now = 0
-                if done_now != last_reported:
-                    last_reported = done_now
-                    latest_hint = ""
-                    if dxf_entries:
-                        try:
-                            newest = max(dxf_entries, key=lambda fn: os.path.getmtime(os.path.join(stage_out, fn)))
-                            orig_p = staged_to_src.get(newest.lower(), "")
-                            if orig_p:
-                                latest_hint = f" · 최근: {os.path.basename(orig_p)}"
-                        except Exception:
-                            pass
-                    progress_cb(
-                        min(cached_cnt + done_now, total_dwgs),
-                        total_dwgs,
-                        f"백그라운드 도면 변환 중 ({done_now}/{len(need_convert)}개 완료{latest_hint})",
-                    )
-            if time.time() - t_start > 300:
-                try:
-                    proc.kill()
-                except Exception:
+                    shutil.move(out_path, final_dxf)
+                    result[src] = final_dxf
+                except OSError:
                     pass
-                break
-            time.sleep(0.12)
-    except Exception:
-        pass
 
-    for src, staged_dwg, final_dxf in need_convert:
-        out_name = os.path.splitext(staged_dwg)[0] + ".dxf"
-        out_path = os.path.join(stage_out, out_name)
-        if os.path.exists(out_path) and os.path.getsize(out_path) > 100:
-            shutil.move(out_path, final_dxf)
-            result[src] = final_dxf
-
-    if progress_cb:
-        progress_cb(len(result), total_dwgs, f"도면 변환 완료 ({len(result)}/{total_dwgs}개)")
-
-    shutil.rmtree(stage_in, ignore_errors=True)
-    shutil.rmtree(stage_out, ignore_errors=True)
+        if progress_cb:
+            progress_cb(len(result), total_dwgs, f"도면 변환 완료 ({len(result)}/{total_dwgs}개)")
+    finally:
+        shutil.rmtree(stage_in, ignore_errors=True)
+        shutil.rmtree(stage_out, ignore_errors=True)
     return result
 
 
 def _clean_dxf_text(s: str) -> str:
     if not s:
         return ""
-    s = s.replace("\\P", " ").replace("\\~", " ").replace("%%C", "Ø").replace("%%c", "Ø").replace("%%D", "°")
-    s = re.sub(r"\\[A-Za-z][^;]*;", "", s)
+    s = (
+        s.replace("\\P", " ")
+        .replace("\\~", " ")
+        .replace("%%C", "Ø").replace("%%c", "Ø")
+        .replace("%%D", "°").replace("%%d", "°")
+        .replace("%%P", "±").replace("%%p", "±")
+    )
+    # Strip AutoCAD underline/overline toggles (%%U, %%O) and MTEXT non-semicolon toggles (\L, \l, \O, \o, \K, \k)
+    s = re.sub(r"%%[UuOo]", "", s)
+    s = re.sub(r"\\[LlOoKk]", "", s)
+    # Decode AutoCAD \U+XXXX unicode escapes
+    s = re.sub(r"\\U\+([0-9A-Fa-f]{4})", lambda m: chr(int(m.group(1), 16)), s)
+    # Preserve stacked fractions/superscripts like m\S2^; -> m2, \S1/2; -> 1/2
+    s = re.sub(
+        r"\\S([^;^#/]*)[/^#]([^;]*);",
+        lambda m: (f"{m.group(1)}/{m.group(2)}" if (m.group(1) and m.group(2)) else (m.group(1) or m.group(2))),
+        s,
+    )
+    # Strip semicolon-terminated MTEXT formatting codes (\H0.8x;, \A1;, \f...;, \C...;, \W...;, \Q...;, \T...;, \p...;)
+    s = re.sub(r"\\[AaCcFfHhPpQqTtWw][^;]*;", "", s)
     s = s.replace("{", "").replace("}", "")
     return re.sub(r"\s+", " ", s).strip()
 
@@ -209,7 +282,8 @@ def fast_stream_dxf_texts_and_inserts(dxf_path: str) -> Tuple[List[Tuple[str, fl
     cur_type: Optional[str] = None
     cur_data: Dict[str, str] = {}
 
-    with open(dxf_path, "r", encoding="utf-8", errors="replace") as fp:
+    dxf_enc = detect_dxf_encoding(dxf_path)
+    with open(dxf_path, "r", encoding=dxf_enc, errors="replace") as fp:
         while True:
             cl = fp.readline()
             if not cl:
@@ -231,9 +305,17 @@ def fast_stream_dxf_texts_and_inserts(dxf_path: str) -> Tuple[List[Tuple[str, fl
                     clean_t = _clean_dxf_text(raw_t)
                     if clean_t:
                         try:
+                            # Per DXF spec, justified TEXT (72!=0 or 73!=0) uses alignment point (11, 21)
+                            use_align = (
+                                cur_type == "TEXT"
+                                and "11" in cur_data and "21" in cur_data
+                                and (int(float(cur_data.get("72", "0") or 0)) != 0 or int(float(cur_data.get("73", "0") or 0)) != 0)
+                            )
+                            tx = float(cur_data["11"]) if use_align else float(cur_data.get("10", 0))
+                            ty = float(cur_data["21"]) if use_align else float(cur_data.get("20", 0))
                             texts.append((
-                                float(cur_data.get("10", 0)),
-                                float(cur_data.get("20", 0)),
+                                tx,
+                                ty,
                                 clean_t,
                                 float(cur_data.get("40", 150)),
                             ))
@@ -254,21 +336,21 @@ def fast_stream_dxf_texts_and_inserts(dxf_path: str) -> Tuple[List[Tuple[str, fl
             elif cur_type is not None:
                 if code == "3" and cur_type == "MTEXT":
                     cur_data["3"] = cur_data.get("3", "") + val
-                elif code in ("1", "2", "10", "20", "40"):
+                elif code in ("1", "2", "10", "20", "11", "21", "40", "72", "73"):
                     cur_data[code] = val
 
     return inserts, texts
 
 
 def _normalize_steel_spec(txt: str, allow_bare_h: bool = False) -> Optional[str]:
-    clean = txt.upper().replace(" ", "")
-    m = STEEL_SPEC_RE.search(clean)
+    up = (txt or "").upper()
+    m = STEEL_SPEC_RE.search(up)
     if m:
         prefix = m.group(1).upper()
         dims = [g for g in m.groups()[1:] if g]
         return f"{prefix}-{'X'.join(dims)}"
     if allow_bare_h:
-        m2 = BARE_HBEAM_RE.search(clean)
+        m2 = BARE_HBEAM_RE.search(up)
         if m2:
             return f"H-{'X'.join(m2.groups())}"
     return None
@@ -372,7 +454,7 @@ class CADAuditor:
         # Works even when 57 drawings are in one DWG OR when title blocks are exploded!
         uw_anchors = [
             t for t in texts
-            if any(k in t[2].replace(" ", "") for k in ("단위중량", "단위무게"))
+            if any(k in t[2].replace(" ", "").upper() for k in ("단위중량", "단위무게", "단중", "UNITWT", "UNITWEIGHT"))
         ]
 
         if not uw_anchors:
@@ -398,28 +480,43 @@ class CADAuditor:
             ]
             col_x: Dict[str, float] = {"uw": ax}
             len_header_is_mm = False
+            len_header_is_cm = False
             for hx, hy, htxt, _ in hdr_band:
                 hc = htxt.replace(" ", "")
-                if any(k in hc for k in ("직경", "규격")):
+                hcl = hc.lower()
+                if any(k in hc for k in ("직경", "규격", "호칭", "치수")) or hcl in ("dia", "size", "spec"):
                     if "spec" not in col_x or abs(hx - ax) < abs(col_x["spec"] - ax):
                         col_x["spec"] = hx
-                elif "총길이" in hc:
+                elif any(k in hc for k in ("총길이", "전체길이", "합계길이")) or "totallen" in hcl:
                     if "tot_len" not in col_x or abs(hx - ax) < abs(col_x["tot_len"] - ax):
                         col_x["tot_len"] = hx
-                elif any(k in hc for k in ("총중량", "총무게")):
+                elif any(k in hc for k in ("총중량", "총무게", "정미중량", "중량합계")) or "totalwt" in hcl:
                     if "tot_w" not in col_x or abs(hx - ax) < abs(col_x["tot_w"] - ax):
                         col_x["tot_w"] = hx
-                elif any(k in hc for k in ("할증수량", "비고")):
+                elif any(k in hc for k in ("할증수량", "할증중량", "할증포함", "설계중량")):
                     if "add_w" not in col_x or abs(hx - ax) < abs(col_x["add_w"] - ax):
                         col_x["add_w"] = hx
-                elif hc.startswith("길이"):
+                elif hc.startswith("길이") or hcl in ("len", "length", "l(m)", "l(mm)"):
                     if "len" not in col_x or abs(hx - ax) < abs(col_x["len"] - ax):
                         col_x["len"] = hx
-                    if "mm" in hc.lower():
-                        len_header_is_mm = True
-                elif any(k in hc for k in ("개수", "갯수", "수량")):
+                        len_header_is_mm = ("mm" in hcl)
+                        len_header_is_cm = ("cm" in hcl)
+                elif any(k in hc for k in ("개수", "갯수", "수량", "본수")) or hcl in ("qty", "no.", "ea"):
                     if "qty" not in col_x or abs(hx - ax) < abs(col_x["qty"] - ax):
                         col_x["qty"] = hx
+
+            # Detect 2-line split '(mm)' or '(cm)' unit text directly beneath the '길이' header (A-4)
+            if "len" in col_x and not len_header_is_mm and not len_header_is_cm:
+                lx = col_x["len"]
+                for hx, hy, htxt, _ in hdr_band:
+                    if abs(hx - lx) <= ah * 3.0 and hy < ay:
+                        h_low = htxt.replace(" ", "").lower()
+                        if "(mm)" in h_low or h_low == "mm":
+                            len_header_is_mm = True
+                            break
+                        if "(cm)" in h_low or h_low == "cm":
+                            len_header_is_cm = True
+                            break
 
             xs_hdr = list(col_x.values())
             hdr_min = min(xs_hdr)
@@ -444,9 +541,10 @@ class CADAuditor:
                 "hdr_min": hdr_min, "hdr_max": hdr_max, "col_pitch": col_pitch,
                 "x_min": raw_xmin, "x_max": raw_xmax,
                 "len_header_is_mm": len_header_is_mm,
+                "len_header_is_cm": len_header_is_cm,
             })
 
-        # Pass 2: Strictly clip adjacent side-by-side tables at midpoint between their outer header edges (zero cross-table bleed!)
+        # Pass 2: Strictly clip adjacent SIDE-BY-SIDE tables (never clip vertically stacked tables!)
         for i, ts in enumerate(table_specs):
             ax, ay, ah = ts["ax"], ts["ay"], ts["ah"]
             for j, ospec in enumerate(table_specs):
@@ -454,10 +552,10 @@ class CADAuditor:
                     continue
                 ox, oy = ospec["ax"], ospec["ay"]
                 if abs(oy - ay) < ah * 38.0:
-                    if ox > ax:
+                    if ox > ax and ospec["hdr_min"] > ts["hdr_max"] - ah * 2.0:
                         mid_edge = (ts["hdr_max"] + ospec["hdr_min"]) / 2.0
                         ts["x_max"] = min(ts["x_max"], mid_edge)
-                    elif ox < ax:
+                    elif ox < ax and ospec["hdr_max"] < ts["hdr_min"] + ah * 2.0:
                         mid_edge = (ospec["hdr_max"] + ts["hdr_min"]) / 2.0
                         ts["x_min"] = max(ts["x_min"], mid_edge)
 
@@ -468,6 +566,7 @@ class CADAuditor:
             col_pitch = ts["col_pitch"]
             x_min, x_max = ts["x_min"], ts["x_max"]
             len_header_is_mm = ts["len_header_is_mm"]
+            len_header_is_cm = ts.get("len_header_is_cm", False)
             y_tol = max(ah * 0.58, 0.4)
 
             # Collect table body texts below header (scale-invariant vertical window!)
@@ -558,20 +657,23 @@ class CADAuditor:
                     seen_total = True
                     continue
 
-                # Helper: assign each numeric cell in row to its NEAREST header column (scale-invariant!)
-                col_nums: Dict[str, Tuple[float, str]] = {}
+                # Helper: assign each numeric cell in row to its NEAREST header column (closest cell wins, not leftmost!)
+                col_nums_best: Dict[str, Tuple[float, float, str]] = {}
                 max_col_gap = max(col_pitch * 0.75, ah * 4.5)
                 for cx, _, ctxt, _ in r_cells:
                     fv = _parse_float(ctxt)
                     if fv is None:
                         continue
                     best_k, best_hx = min(col_x.items(), key=lambda kv: abs(cx - kv[1]))
-                    if abs(cx - best_hx) <= max_col_gap:
-                        if best_k not in col_nums:
-                            col_nums[best_k] = (fv, ctxt)
+                    dist = abs(cx - best_hx)
+                    if dist <= max_col_gap:
+                        if best_k not in col_nums_best or dist < col_nums_best[best_k][0]:
+                            col_nums_best[best_k] = (dist, fv, ctxt)
+                col_nums: Dict[str, Tuple[float, str]] = {k: (v[1], v[2]) for k, v in col_nums_best.items()}
+                svg_half_h = max(ah * 22.0, (x_max - x_min) * 0.35)
 
-                # 1) Check individual rebar detail row: len * qty == tot_len (only when header is in meters, NOT mm!)
-                if not len_header_is_mm and "len" in col_nums and "qty" in col_nums and "tot_len" in col_nums:
+                # 1) Check individual rebar detail row: len * qty == tot_len (only when header is in meters, NOT mm/cm!)
+                if not len_header_is_mm and not len_header_is_cm and "len" in col_nums and "qty" in col_nums and "tot_len" in col_nums:
                     v_len, raw_len_s = col_nums["len"]
                     v_qty, _ = col_nums["qty"]
                     v_tlen, _ = col_nums["tot_len"]
@@ -594,7 +696,7 @@ class CADAuditor:
                                     detail=f"도면 재료표에서 길이({v_len}m)×개수({int(v_qty)})={round(prod,3)}m이나 표기 총길이가 {v_tlen}m로 불일치.",
                                     instruction=f"도면 재료표 해당 행의 길이·개수·총길이({v_tlen}m vs {round(prod,3)}m)를 검산 정정할 것.",
                                     rule_ref="CAD 재료표 사칙연산 검산",
-                                    meta={"dxf_path": dxf_path, "cx": (x_min + x_max) / 2.0, "cy": row_y, "half_w": (x_max - x_min) * 0.65, "half_h": max(ah * 22.0, 2200.0), "row_y": row_y},
+                                    meta={"dxf_path": dxf_path, "cx": (x_min + x_max) / 2.0, "cy": row_y, "half_w": (x_max - x_min) * 0.65, "half_h": svg_half_h, "row_y": row_y},
                                 ))
 
                 # 2) Check Steel section row (e.g. LS-90x90x10, H-300x305x15x15) using ordered arithmetic triple!
@@ -635,7 +737,7 @@ class CADAuditor:
                             cad_weight=cad_w, ks_expected_weight=exp_w, cad_add_weight=cad_add,
                             unit="kgf" if is_kgf_row else "ton", y_coord=row_y, x_coord=ax,
                         ))
-                        if abs(cad_uw - ks_uw) / ks_uw > 0.03:
+                        if is_cad_unit_weight_mismatch("STEEL", cad_uw, ks_uw):
                             issues.append(AuditIssue(
                                 issue_id=self._next_id(),
                                 severity="확정오류", source="CAD", category="CAD단위중량오기",
@@ -649,14 +751,14 @@ class CADAuditor:
                                 detail=f"도면 재료표에서 {steel_spec} 단위중량을 KS 표준({ks_uw} kg/m)이 아닌 {cad_uw} kg/m로 오기입하여 중량이 왜곡됨.",
                                 instruction=f"도면 재료표의 {steel_spec} 단위중량을 {ks_uw} kg/m로 정정(적정 중량 {exp_w}).",
                                 rule_ref="KS D 3502 형강 표준단위중량",
-                                meta={"dxf_path": dxf_path, "cx": (x_min + x_max) / 2.0, "cy": row_y, "half_w": (x_max - x_min) * 0.65, "half_h": max(ah * 22.0, 2200.0), "row_y": row_y},
+                                meta={"dxf_path": dxf_path, "cx": (x_min + x_max) / 2.0, "cy": row_y, "half_w": (x_max - x_min) * 0.65, "half_h": svg_half_h, "row_y": row_y},
                             ))
                     continue
 
                 # 3) Check Rebar Subtotal Row using scale- & alignment-invariant ordered arithmetic triple:
-                #    [tot_len, unit_weight (0.4..9.0), tot_weight (ton), optional add_weight]
-                #    Guard: middle number 'b' MUST be closer to 'uw' header than to 'qty' header (prevents mm_len * qty / 1000 = tot_len false match!)
+                #    [tot_len, unit_weight (0.4..11.5), tot_weight (ton or kg), optional add_weight]
                 cad_uw = cad_tlen = cad_w = cad_add = None
+                rebar_is_kg = False
                 qty_x = col_x.get("qty", -1e9)
                 for i in range(len(row_nums) - 2):
                     bx = row_nums[i + 1][0]
@@ -667,21 +769,29 @@ class CADAuditor:
                         continue
                     if abs(bx - col_x["uw"]) > abs(bx - qty_x):
                         continue
-                    if a > 0 and 0.4 <= b <= 9.0 and c > 0:
+                    if a > 0 and 0.4 <= b <= 11.5 and c > 0:
                         if abs(a * b / 1000.0 - c) <= max(0.05, c * 0.03):
                             cad_tlen, cad_uw, cad_w = a, b, c
-                            if i + 3 < len(row_nums) and row_nums[i + 3][1] >= c * 0.99:
+                            rebar_is_kg = False
+                            if i + 3 < len(row_nums) and c * 0.99 <= row_nums[i + 3][1] <= c * 1.25:
+                                cad_add = row_nums[i + 3][1]
+                            break
+                        elif abs(a * b - c) <= max(0.5, c * 0.03):
+                            cad_tlen, cad_uw, cad_w = a, b, c
+                            rebar_is_kg = True
+                            if i + 3 < len(row_nums) and c * 0.99 <= row_nums[i + 3][1] <= c * 1.25:
                                 cad_add = row_nums[i + 3][1]
                             break
 
-                # Validate this is truly a rebar subtotal row (unit weight in 0.4..9.0 kg/m and total length > 0)
-                if cad_uw is not None and 0.4 <= cad_uw <= 9.0 and cad_tlen is not None and cad_tlen > 0 and cad_w is not None:
-                    # Verify total_length * cad_uw / 1000 ~= cad_w (confirms this row IS a subtotal row!)
-                    calc_from_cad_uw = cad_tlen * cad_uw / 1000.0
-                    if abs(calc_from_cad_uw - cad_w) <= max(0.05, cad_w * 0.03):
+                # Validate this is truly a rebar subtotal row
+                if cad_uw is not None and 0.4 <= cad_uw <= 11.5 and cad_tlen is not None and cad_tlen > 0 and cad_w is not None:
+                    divisor = 1.0 if rebar_is_kg else 1000.0
+                    unit_lbl = "kgf" if rebar_is_kg else "ton"
+                    calc_from_cad_uw = cad_tlen * cad_uw / divisor
+                    if abs(calc_from_cad_uw - cad_w) <= max(0.5 if rebar_is_kg else 0.05, cad_w * 0.03):
                         dia_key = current_rebar_dia
                         ks_uw = self.ks_rebar.get(dia_key) if dia_key else None
-                        ks_exp_w = round(cad_tlen * ks_uw / 1000.0, 3) if ks_uw else None
+                        ks_exp_w = round(cad_tlen * ks_uw / divisor, 3) if ks_uw else None
 
                         summaries.append(RebarRowSummary(
                             drawing_file=fname, drawing_path=original_dwg_path,
@@ -689,11 +799,11 @@ class CADAuditor:
                             material_type="REBAR", spec=f"H{dia_key}" if dia_key else "H?",
                             total_length=cad_tlen, cad_unit_weight=cad_uw, ks_unit_weight=ks_uw,
                             cad_weight=cad_w, ks_expected_weight=ks_exp_w, cad_add_weight=cad_add,
-                            unit="ton", y_coord=row_y, x_coord=ax,
+                            unit=unit_lbl, y_coord=row_y, x_coord=ax,
                         ))
 
-                        # Check KS rebar unit weight mismatch! (Catches 06-083 H13 using 3.980 instead of 0.995!)
-                        if ks_uw is not None and abs(cad_uw - ks_uw) > 0.02:
+                        # Check KS rebar unit weight mismatch! (Unified with exporter.py!)
+                        if is_cad_unit_weight_mismatch("REBAR", cad_uw, ks_uw):
                             issues.append(AuditIssue(
                                 issue_id=self._next_id(),
                                 severity="확정오류", source="CAD", category="CAD단위중량오기",
@@ -701,19 +811,17 @@ class CADAuditor:
                                 sheet_or_drawing=drawing_title, location=f"표#{t_idx} H{dia_key} 소계",
                                 item_name=f"철근 H{dia_key} 단위중량",
                                 current_value=cad_w, expected_value=ks_exp_w,
-                                diff_value=round(ks_exp_w - cad_w, 3), unit="ton",
+                                diff_value=round(ks_exp_w - cad_w, 3), unit=unit_lbl,
                                 formula_or_expr=f"총길이 {cad_tlen}m × CAD단위중량 {cad_uw} (KS H{dia_key}={ks_uw})",
-                                detail=f"도면 철근재료표에서 H{dia_key} 총길이 {cad_tlen}m에 KS 표준 단위중량({ks_uw} kg/m) 대신 {cad_uw} kg/m를 잘못 적용 (표기 {cad_w}t vs 적정 {ks_exp_w}t).",
-                                instruction=f"도면 철근재료표 H{dia_key} 단위중량을 {ks_uw} kg/m로 정정(NET {ks_exp_w}t, 3% 할증 {round(ks_exp_w*1.03,3)}t).",
+                                detail=f"도면 철근재료표에서 H{dia_key} 총길이 {cad_tlen}m에 KS 표준 단위중량({ks_uw} kg/m) 대신 {cad_uw} kg/m를 잘못 적용 (표기 {cad_w}{unit_lbl} vs 적정 {ks_exp_w}{unit_lbl}).",
+                                instruction=f"도면 철근재료표 H{dia_key} 단위중량을 {ks_uw} kg/m로 정정(NET {ks_exp_w}{unit_lbl}, 3% 할증 {round(ks_exp_w*1.03,3)}{unit_lbl}).",
                                 rule_ref="KS D 3504 이형철근 표준단위중량",
-                                meta={"dxf_path": dxf_path, "cx": (x_min + x_max) / 2.0, "cy": row_y, "half_w": (x_max - x_min) * 0.65, "half_h": max(ah * 22.0, 2200.0), "row_y": row_y},
+                                meta={"dxf_path": dxf_path, "cx": (x_min + x_max) / 2.0, "cy": row_y, "half_w": (x_max - x_min) * 0.65, "half_h": svg_half_h, "row_y": row_y},
                             ))
 
-                        # Check surcharge arithmetic if cad_add is present (Korean bridge tables often mix 3% for <=H19 and 6% for >=H22 in one table!)
+                        # Check surcharge arithmetic if cad_add is present
                         if cad_add is not None and cad_w > 0:
-                            allowed_rates = [3.0, 5.0, 6.0]
-                            if table_surcharge_pct is not None and table_surcharge_pct not in allowed_rates:
-                                allowed_rates.append(table_surcharge_pct)
+                            allowed_rates = [table_surcharge_pct] if table_surcharge_pct is not None else [3.0, 5.0, 6.0]
                             best_rate = min(allowed_rates, key=lambda rt: abs(cad_w * (1 + rt / 100.0) - cad_add))
                             exp_add = round(cad_w * (1 + best_rate / 100.0), 3)
                             if abs(cad_add - exp_add) > max(0.015, cad_w * 0.005):
@@ -724,12 +832,12 @@ class CADAuditor:
                                     sheet_or_drawing=drawing_title, location=f"표#{t_idx} H{dia_key or '?'} 소계",
                                     item_name=f"철근 H{dia_key or '?'} {best_rate:g}% 할증",
                                     current_value=cad_add, expected_value=exp_add,
-                                    diff_value=round(exp_add - cad_add, 3), unit="ton",
+                                    diff_value=round(exp_add - cad_add, 3), unit=unit_lbl,
                                     formula_or_expr=f"{cad_w} × {1 + best_rate/100.0:.2f} = {exp_add} ≠ {cad_add}",
-                                    detail=f"도면 철근재료표 할증수량({cad_add}t)이 NET({cad_w}t)×{1+best_rate/100.0:.2f}({exp_add}t)과 불일치.",
-                                    instruction=f"도면 철근재료표 할증수량을 {exp_add}t로 검산 정정할 것.",
+                                    detail=f"도면 철근재료표 할증수량({cad_add}{unit_lbl})이 NET({cad_w}{unit_lbl})×{1+best_rate/100.0:.2f}({exp_add}{unit_lbl})과 불일치.",
+                                    instruction=f"도면 철근재료표 할증수량을 {exp_add}{unit_lbl}로 검산 정정할 것.",
                                     rule_ref=f"철근 {best_rate:g}% 할증 기준",
-                                    meta={"dxf_path": dxf_path, "cx": (x_min + x_max) / 2.0, "cy": row_y, "half_w": (x_max - x_min) * 0.65, "half_h": max(ah * 22.0, 2200.0), "row_y": row_y},
+                                    meta={"dxf_path": dxf_path, "cx": (x_min + x_max) / 2.0, "cy": row_y, "half_w": (x_max - x_min) * 0.65, "half_h": svg_half_h, "row_y": row_y},
                                 ))
 
             # Emit 1 grouped 참고알림 per table for <1m mm-in-m-column cosmetic unit notation
@@ -749,7 +857,7 @@ class CADAuditor:
                     detail=f"m 단위 길이 열에 1m 미만 철근({ex_vals} 등 {len(table_mm_mix_hits)}행)을 mm로 혼용 표기함 (총길이 계산 자체는 정상).",
                     instruction="도면 표기 통일 시 소수 m 단위(예: 0.621)로 정리 권장 (수량 변동 없음).",
                     rule_ref="CAD 재료표 단위 표기 통일",
-                    meta={"dxf_path": dxf_path, "cx": (x_min + x_max) / 2.0, "cy": first_y, "half_w": (x_max - x_min) * 0.65, "half_h": max(ah * 22.0, 2200.0), "row_y": first_y},
+                    meta={"dxf_path": dxf_path, "cx": (x_min + x_max) / 2.0, "cy": first_y, "half_w": (x_max - x_min) * 0.65, "half_h": max(ah * 22.0, (x_max - x_min) * 0.35), "row_y": first_y},
                 ))
 
         return issues, summaries, meta

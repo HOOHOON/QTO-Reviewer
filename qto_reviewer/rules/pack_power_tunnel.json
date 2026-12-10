@@ -43,7 +43,7 @@
       "trigger_keywords": [
         "방수SHEET",
         "방수시트",
-        "터널용"
+        "터널방수"
       ],
       "expected_keywords": [
         "보호재",
@@ -136,7 +136,7 @@
       "pdf_file": "01_전력구 설계·시공 편람_part_3.pdf",
       "page": 174,
       "citation": "01_전력구 설계·시공 편람_part_3.pdf p.174",
-      "snippet": "피복두께 예시(주철근 : 25mm"
+      "snippet": "피복두께 예시(주철근 : D25mm"
     },
     {
       "rule_key": "waterproof_spec",

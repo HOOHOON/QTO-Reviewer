@@ -9,17 +9,13 @@ import re
 from collections import Counter
 from typing import Any, Dict, List, Optional, Tuple
 
-AREA_ANNO_RE = re.compile(r"(?:A|면적|단면적)\s*=\s*(\d+(?:\.\d+)?)\s*(?:㎡|m2|m²)", re.IGNORECASE)
+from .cad_engine import _clean_dxf_text as _clean_text, detect_dxf_encoding
+
+AREA_ANNO_RE = re.compile(
+    r"(?<![A-Za-z])(?:A|면적|단면적)\s*=\s*(\d{1,3}(?:,\d{3})*(?:\.\d+)?|\d+(?:\.\d+)?)\s*(?:㎡|m2|m²)",
+    re.IGNORECASE,
+)
 TITLE_BLK_KEYS = ("도각", "도곽", "TITLE", "BORDER", "FRAME", "ARROW", "DIM", "_OBLIQUE", "_ARCHTICK", "_DOT")
-
-
-def _clean_text(s: str) -> str:
-    if not s:
-        return ""
-    s = s.replace("\\P", " ").replace("\\~", " ").replace("%%C", "Ø").replace("%%c", "Ø").replace("%%D", "°")
-    s = re.sub(r"\\[A-Za-z][^;]*;", "", s)
-    s = s.replace("{", "").replace("}", "")
-    return re.sub(r"\s+", " ", s).strip()
 
 
 def extract_dxf_geometry_summary(dxf_path: str, max_file_mb: float = 40.0) -> Dict[str, Any]:
@@ -44,8 +40,11 @@ def extract_dxf_geometry_summary(dxf_path: str, max_file_mb: float = 40.0) -> Di
     blk_counter: Counter = Counter()
     area_hits: List[Dict[str, Any]] = []
     closed_polys = 0
-    exploded_dim_re = re.compile(r"^(?:[LHBTDtØΦR]\s*=\s*)?\d{2,3}(?:,\d{3})*(?:\.\d+)?(?:\s*mm)?$")
+    exploded_dim_re = re.compile(
+        r"^(?:[LHBTDtØΦR]\s*=\s*)?(?:\d{1,3}(?:,\d{3})+|\d{2,6}|\d+(?:\.\d+))(?:\s*mm)?$"
+    )
 
+    used_ezdxf = False
     if size_mb <= max_file_mb:
         try:
             import ezdxf
@@ -85,7 +84,7 @@ def extract_dxf_geometry_summary(dxf_path: str, max_file_mb: float = 40.0) -> Di
                     ct = _clean_text(raw)
                     m_a = AREA_ANNO_RE.search(ct)
                     if m_a:
-                        area_hits.append({"text": ct[:40], "area_m2": float(m_a.group(1))})
+                        area_hits.append({"text": ct[:40], "area_m2": float(m_a.group(1).replace(",", ""))})
                     elif exploded_dim_re.fullmatch(ct):
                         exploded_dim_counter[ct] += 1
                 elif etype == "INSERT":
@@ -95,10 +94,12 @@ def extract_dxf_geometry_summary(dxf_path: str, max_file_mb: float = 40.0) -> Di
                 elif etype == "LWPOLYLINE":
                     if getattr(e, "closed", False):
                         closed_polys += 1
+            used_ezdxf = True
         except Exception:
-            pass
-    else:
-        # Fast streaming fallback for giant multi-sheet DXFs (>40MB)
+            used_ezdxf = False
+
+    if not used_ezdxf:
+        # Fast streaming fallback for giant multi-sheet DXFs (>40MB) or ezdxf failure
         from .cad_engine import fast_stream_dxf_texts_and_inserts
 
         inserts, texts = fast_stream_dxf_texts_and_inserts(dxf_path)
@@ -108,7 +109,9 @@ def extract_dxf_geometry_summary(dxf_path: str, max_file_mb: float = 40.0) -> Di
         for _, _, ct, _ in texts:
             m_a = AREA_ANNO_RE.search(ct)
             if m_a:
-                area_hits.append({"text": ct[:40], "area_m2": float(m_a.group(1))})
+                area_hits.append({"text": ct[:40], "area_m2": float(m_a.group(1).replace(",", ""))})
+            elif exploded_dim_re.fullmatch(ct):
+                exploded_dim_counter[ct] += 1
 
     use_dims = dim_counter if dim_counter else exploded_dim_counter
     result["dimensions_top"] = [{"value": k, "count": v} for k, v in use_dims.most_common(25)]
@@ -164,9 +167,16 @@ def render_dxf_region_svg(
             except Exception:
                 pass
         elif cur_type == "LWPOLYLINE" and len(poly_pts) >= 2:
-            if any(x_min <= px <= x_max and y_min <= py <= y_max for px, py in poly_pts):
+            # Check bounding-box intersection so table/frame polylines crossing the viewport are kept
+            pxs = [p[0] for p in poly_pts]
+            pys = [p[1] for p in poly_pts]
+            if not (max(pxs) < x_min or min(pxs) > x_max or max(pys) < y_min or min(pys) > y_max):
                 if len(polys) < 1200:
-                    if int(cur.get("70", 0)) & 1:
+                    try:
+                        flag70 = int(float(cur.get("70", 0)))
+                    except Exception:
+                        flag70 = 0
+                    if flag70 & 1:
                         poly_pts.append(poly_pts[0])
                     polys.append(poly_pts)
         elif cur_type == "CIRCLE":
@@ -179,7 +189,13 @@ def render_dxf_region_svg(
                 pass
         elif cur_type in ("TEXT", "MTEXT"):
             try:
-                tx, ty = float(cur.get("10", 0)), float(cur.get("20", 0))
+                use_align = (
+                    cur_type == "TEXT"
+                    and "11" in cur and "21" in cur
+                    and (int(float(cur.get("72", "0") or 0)) != 0 or int(float(cur.get("73", "0") or 0)) != 0)
+                )
+                tx = float(cur["11"]) if use_align else float(cur.get("10", 0))
+                ty = float(cur["21"]) if use_align else float(cur.get("20", 0))
                 if x_min <= tx <= x_max and y_min <= ty <= y_max:
                     raw = (cur.get("3", "") + cur.get("1", "")).strip()
                     ct = _clean_text(raw)
@@ -192,7 +208,8 @@ def render_dxf_region_svg(
         poly_pts = []
         poly_x_pending = None
 
-    with open(dxf_path, "r", encoding="utf-8", errors="replace") as fp:
+    dxf_enc = detect_dxf_encoding(dxf_path)
+    with open(dxf_path, "r", encoding=dxf_enc, errors="replace") as fp:
         while True:
             cl = fp.readline()
             if not cl:
@@ -230,7 +247,7 @@ def render_dxf_region_svg(
                         cur["70"] = val
                 elif code == "3" and cur_type == "MTEXT":
                     cur["3"] = cur.get("3", "") + val
-                elif code in ("1", "10", "20", "11", "21", "40"):
+                elif code in ("1", "10", "20", "11", "21", "40", "72", "73"):
                     cur[code] = val
 
     # Coordinate transform CAD (x_min..x_max, y_min..y_max) -> SVG (0..svg_w, svg_h..0)
@@ -284,10 +301,12 @@ def render_dxf_region_svg(
             f'<text x="{sx(tx):.1f}" y="{sy(ty):.1f}" fill="{fill}" font-size="{fsize:.1f}" '
             f'font-weight="{fw}" font-family="Malgun Gothic, sans-serif">{html.escape(ct[:42])}</text>'
         )
-    # Corner HUD badge
-    badge_txt = html.escape(highlight_label or os.path.basename(dxf_path))
+    # Corner HUD badge (account for prefix + CJK character width)
+    badge_raw = highlight_label or os.path.basename(dxf_path)
+    badge_txt = html.escape(badge_raw)
+    est_w = 148 + sum(11 if ord(ch) > 127 else 7 for ch in badge_raw)
     parts.append(
-        f'<rect x="10" y="10" width="{min(svg_w - 20, max(180, len(badge_txt) * 8 + 26))}" height="24" rx="5" fill="rgba(15,23,42,0.85)" stroke="#ef4444" stroke-width="1" />'
+        f'<rect x="10" y="10" width="{min(svg_w - 20, max(200, est_w))}" height="24" rx="5" fill="rgba(15,23,42,0.85)" stroke="#ef4444" stroke-width="1" />'
         f'<text x="18" y="26" fill="#fca5a5" font-size="11" font-weight="700" font-family="Malgun Gothic, sans-serif">CAD 위치 하이라이트: {badge_txt}</text>'
     )
     parts.append("</svg>")
